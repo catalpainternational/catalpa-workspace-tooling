@@ -6,8 +6,9 @@ the db container, how a script runs there, and how the hooks run, which are back
 
 1. refuse anything that isn't a ``pg_dump -Fc`` archive (the magic bytes), before touching anything;
 2. make sure db is running and copy the archive into the db container;
-3. ``pg_restore --list`` it there, which catches a truncated or corrupt archive that has a valid
-   header; refuse, with nothing touched and the app still running, if that fails;
+3. read all of it there with ``pg_restore -f /dev/null``, which catches a truncated or corrupt
+   archive that has a valid header (``--list`` reads only the table of contents and misses a
+   cut near the end); refuse, with nothing dropped, if that fails;
 3b. optionally stop the stack's writers (db stays);
 4. replace the database with an empty one, then ``pg_restore`` the archive;
 5. remove the copy, start the writers again, then run the post-restore hooks.
@@ -28,8 +29,8 @@ _LABEL = {"app": "app", "metabase": "Metabase"}
 
 
 def stage_archive(b: StackBackend, archive: Path) -> tuple[int, str | None]:
-    """Copy ``archive`` into the db container and ``pg_restore --list`` it there (output
-    discarded), before anything is dropped or stopped. Returns ``(rc, path in db)``: on a
+    """Copy ``archive`` into the db container and read all of it with ``pg_restore -f /dev/null``
+    there (output discarded), before anything is dropped. Returns ``(rc, path in db)``: on a
     non-zero ``rc`` the copy is already removed and the path is ``None``. The caller removes the
     copy otherwise (``unstage_archive``)."""
     prefix = b.config.ops.pgbackrest.restore_temp_prefix
@@ -43,11 +44,11 @@ def stage_archive(b: StackBackend, archive: Path) -> tuple[int, str | None]:
         print("db restore: copying the archive failed; nothing was touched", file=sys.stderr)
         unstage_archive(b, remote)
         return rc or 1, None
-    rc = b.db_sh(f"pg_restore --list {shlex.quote(remote)} >/dev/null")
+    rc = b.db_sh(f"pg_restore -f /dev/null {shlex.quote(remote)}")
     if rc != 0:
         print(
-            f"db restore: refusing: `pg_restore --list` can't read {archive} (truncated or corrupt?). "
-            f"Nothing was touched: {b.env_name}'s databases are as they were and its app is still running.",
+            f"db restore: refusing: pg_restore can't read all of {archive} (truncated or corrupt?). "
+            f"Nothing was dropped: {b.env_name}'s databases are as they were.",
             file=sys.stderr,
         )
         unstage_archive(b, remote)
@@ -106,12 +107,12 @@ def restore_archive(
         stopped = b.stop_writers() if stop_app else None  # db stays up
 
         print(f"db restore: replacing {label} database with an empty database before restore …", file=sys.stderr)
-        if dropped is not None:
-            dropped.append(target)
         postgis = config.native.reset_db.postgis if target == "app" else False
         rc = b.db_sh(drop_create_app_database_script(postgis=postgis, target=target))
         if rc != 0:
             return rc
+        if dropped is not None:
+            dropped.append(target)  # only once it is really empty: the failure message says so
 
         extras = compose_pg_restore_extras_for_config(config, list(extra_pg_restore_args))
         restore_as_super = config.native.reset_db.restore_as_super

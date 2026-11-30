@@ -406,7 +406,7 @@ def test_restore_archive_sequence(swlt, tmp_path) -> None:
     remote = up_argv[-1].split("cat > ")[1].split("'")[0]
     assert hashlib.sha256(dump.read_bytes()).hexdigest() in cmds[1] and remote in cmds[1]
     # The archive is checked in db before the app stops or anything is dropped.
-    assert cmds[2] == f"podman exec -i db sh -c 'pg_restore --list {remote} >/dev/null'"
+    assert cmds[2] == f"podman exec -i db sh -c 'pg_restore -f /dev/null {remote}'"
     assert cmds[3].startswith("systemctl --user stop ") and "db.service" not in cmds[3]
     assert "django.service" in cmds[3]
     if b._proxy_socket():  # the edge's socket stops first and starts last
@@ -437,7 +437,7 @@ def test_restore_archive_refuses_a_non_archive_and_cleans_up_on_failure(swlt, tm
     class FailList(FailRestore):
         def __call__(self, argv, *, input=None, tty=False):
             self.calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1 if "pg_restore --list" in argv[-1] else 0, b"", b"")
+            return subprocess.CompletedProcess(argv, 1 if "pg_restore -f /dev/null" in argv[-1] else 0, b"", b"")
 
     # Headed but corrupt: refused before the app stops or anything is dropped.
     r = FailList()
@@ -451,7 +451,7 @@ def test_restore_archive_refuses_a_non_archive_and_cleans_up_on_failure(swlt, tm
     class FailRestoreOnly(FailRestore):
         def __call__(self, argv, *, input=None, tty=False):
             self.calls.append(argv)
-            bad = "pg_restore" in argv[-1] and "--list" not in argv[-1]
+            bad = "pg_restore" in argv[-1] and "-f /dev/null" not in argv[-1]
             return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")
 
     r = FailRestoreOnly()
@@ -876,7 +876,7 @@ def test_dry_run_prints_the_plan_and_reports_that_a_real_run_would_be_refused(sw
 
 
 class _ListFails(Recorder):
-    """Fails ``pg_restore --list`` (or, with ``restore=True``, the real ``pg_restore``)."""
+    """Fails ``pg_restore -f /dev/null`` (or, with ``restore=True``, the real ``pg_restore``)."""
 
     def __init__(self, *, restore: bool = False) -> None:
         super().__init__()
@@ -886,9 +886,9 @@ class _ListFails(Recorder):
         self.calls.append(argv)
         last = argv[-1]
         if self.restore:
-            bad = "pg_restore" in last and "--list" not in last
+            bad = "pg_restore" in last and "-f /dev/null" not in last
         else:
-            bad = "pg_restore --list" in last
+            bad = "pg_restore -f /dev/null" in last
         return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")
 
 
@@ -904,11 +904,11 @@ def test_dump_restore_refuses_a_corrupt_headed_dump_before_stopping_or_dropping(
     b.uploader = lambda a, p: 0
     assert stack_commands.restore_dumps(b, [("app", _headed_dump(tmp_path))], yes=True, dry_run=False) == 1
     cmds = [c[-1] for c in r.calls]
-    assert any("pg_restore --list" in c for c in cmds)
+    assert any("pg_restore -f /dev/null" in c for c in cmds)
     assert not any("systemctl --user stop" in c or "dropdb" in c for c in cmds)
     assert cmds[-1].startswith("podman exec -u root -i db sh -c 'rm -f ")  # the copy is removed
     err = capsys.readouterr().err
-    assert "Nothing was touched" in err and "still running" in err
+    assert "Nothing was dropped" in err
     assert "left stopped" not in err
 
 
@@ -922,7 +922,7 @@ def test_dumps_with_a_corrupt_second_archive_touch_neither_database(swlt, tmp_pa
         def __call__(self, argv, *, input=None, tty=False):
             self.calls.append(argv)
             bad = False
-            if "pg_restore --list" in argv[-1]:
+            if "pg_restore -f /dev/null" in argv[-1]:
                 self.lists += 1
                 bad = self.lists == 2
             return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")

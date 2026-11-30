@@ -298,8 +298,8 @@ def restore_dumps(
             print(f"db restore: refusing before dropping anything: {archive_err}", file=sys.stderr)
             return 1
 
-    # Every archive is copied into db and `pg_restore --list`ed before the app stops or anything
-    # is dropped: a truncated or corrupt dump with a valid header is refused here, app running.
+    # Every archive is copied into db and read through by `pg_restore` before the app stops or anything
+    # is dropped: a truncated or corrupt dump with a valid header is refused here.
     staged: list[str] = []
     try:
         for _target, path in dumps:

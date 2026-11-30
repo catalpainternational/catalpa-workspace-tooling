@@ -221,7 +221,7 @@ def install_doctl_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
 def spy_compose_backend(monkeypatch: pytest.MonkeyPatch) -> list:
     """Replace ``ComposeBackend``'s db primitives with recorders and return the call log.
 
-    Entries: ``"ensure"``, ``("copy", archive)``, ``"check"`` (``pg_restore --list``), ``"drop_create"`` / ``"pg_restore"`` / ``"rm"`` (what a
+    Entries: ``"ensure"``, ``("copy", archive)``, ``"check"`` (``pg_restore -f /dev/null``), ``"drop_create"`` / ``"pg_restore"`` / ``"rm"`` (what a
     ``db_sh`` script does), ``"hooks:<target>"``.
     """
     from catalpa_tooling.stack_backend import ComposeBackend
@@ -231,7 +231,7 @@ def spy_compose_backend(monkeypatch: pytest.MonkeyPatch) -> list:
     def db_sh(self, script: str, *, root: bool = False) -> int:
         kind = (
             "check"
-            if "pg_restore --list" in script
+            if "pg_restore -f /dev/null" in script
             else "drop_create" if "dropdb" in script else "pg_restore" if "pg_restore" in script else "rm"
         )
         calls.append(kind)

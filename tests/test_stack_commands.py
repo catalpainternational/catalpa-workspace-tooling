@@ -92,7 +92,7 @@ def restored(monkeypatch) -> list:
         return 0
 
     monkeypatch.setattr(db_archive, "restore_archive", fake)
-    # Staging (copy into db + `pg_restore --list`) has its own tests; here it just succeeds.
+    # Staging (copy into db + `pg_restore -f /dev/null`) has its own tests; here it just succeeds.
     monkeypatch.setattr(db_archive, "stage_archive", lambda b, path: (0, "/tmp/staged.dump"))
     monkeypatch.setattr(db_archive, "unstage_archive", lambda b, remote: None)
     return seen

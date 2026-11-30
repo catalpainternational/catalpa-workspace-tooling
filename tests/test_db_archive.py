@@ -41,7 +41,7 @@ class FakeBackend:
     def db_sh(self, script: str, *, root: bool = False) -> int:
         kind = (
             "check"
-            if "pg_restore --list" in script
+            if "pg_restore -f /dev/null" in script
             else "drop_create" if "dropdb" in script else "pg_restore" if "pg_restore" in script else "rm"
         )
         self.calls.append((kind, root))
@@ -99,7 +99,7 @@ def test_a_failure_before_the_drop_touches_nothing_and_never_stops_the_app(
     assert ("rm" in kinds) == (fail != "ensure")
     if fail == "check":
         err = capsys.readouterr().err
-        assert "pg_restore --list" in err and "Nothing was touched" in err and "still running" in err
+        assert "pg_restore can't read all of" in err and "Nothing was dropped" in err
 
 
 def test_a_failed_pg_restore_says_the_database_is_now_empty(minimal_project, archive, capsys) -> None:
@@ -166,7 +166,7 @@ def test_compose_backend_db_primitives(monkeypatch: pytest.MonkeyPatch, minimal_
 def test_compose_backend_refuses_a_corrupt_headed_dump_before_dropping(
     monkeypatch: pytest.MonkeyPatch, minimal_project, archive, capsys
 ) -> None:
-    """Same refusal on the compose backend: `pg_restore --list` fails in db, nothing is dropped."""
+    """Same refusal on the compose backend: `pg_restore -f /dev/null` fails in db, nothing is dropped."""
     from catalpa_tooling import pgbackrest_db, stack_commands
     from catalpa_tooling.stack_backend import ComposeBackend
 
@@ -174,13 +174,13 @@ def test_compose_backend_refuses_a_corrupt_headed_dump_before_dropping(
 
     def fake_run_cmd(argv, **kwargs):
         seen.append(list(argv))
-        return SimpleNamespace(returncode=1 if "pg_restore --list" in argv[-1] else 0)
+        return SimpleNamespace(returncode=1 if "pg_restore -f /dev/null" in argv[-1] else 0)
 
     monkeypatch.setattr(pgbackrest_db, "run_cmd", fake_run_cmd)
     monkeypatch.setattr(pgbackrest_db, "ensure_db_service_running", lambda *a, **k: 0)
     b = ComposeBackend.from_parts(minimal_project, "dev", "compose.yml", {"COMPOSE_PROJECT_NAME": "p"})
     assert stack_commands.restore_dumps(b, [("app", archive)], yes=True, dry_run=False) == 1
     scripts = [a[-1] for a in seen]
-    assert any("pg_restore --list" in s for s in scripts)
+    assert any("pg_restore -f /dev/null" in s for s in scripts)
     assert not any("dropdb" in s for s in scripts)
-    assert "Nothing was touched" in capsys.readouterr().err
+    assert "Nothing was dropped" in capsys.readouterr().err
