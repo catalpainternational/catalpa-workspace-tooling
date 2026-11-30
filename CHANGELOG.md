@@ -12,6 +12,12 @@
 
 ## 2.0.0b5
 
+- **`db restore --file` / `--dumps` refuse a truncated or corrupt dump before dropping anything**
+  (#243). The magic-byte check let a dump with a valid header through, and the restore then
+  emptied the database before `pg_restore` failed. Each archive is now copied into `db` and
+  `pg_restore --list`ed there first, on compose and rendered hosts alike (and for `dk transfer`);
+  if that fails nothing is touched and the app keeps running. A `pg_restore` failure after the
+  drop now says the database is empty and what to do (restore again, or the pgBackRest restore).
 - **`dk <env> host`'s "docker_host differs from droplet" note no longer cries wolf** (found
   hand-testing #207). It stays quiet when the configured name resolves to the droplet's address
   (a compose `docker_host` written as a hostname), and for a rendered host, whose `docker_host`

@@ -39,7 +39,11 @@ class FakeBackend:
         return self._rc("copy")
 
     def db_sh(self, script: str, *, root: bool = False) -> int:
-        kind = "drop_create" if "dropdb" in script else "pg_restore" if "pg_restore" in script else "rm"
+        kind = (
+            "check"
+            if "pg_restore --list" in script
+            else "drop_create" if "dropdb" in script else "pg_restore" if "pg_restore" in script else "rm"
+        )
         self.calls.append((kind, root))
         return self._rc(kind)
 
@@ -62,7 +66,7 @@ def _kinds(b: FakeBackend) -> list:
 def test_sequence_without_stopping_writers(minimal_project, archive, capsys) -> None:
     b = FakeBackend(minimal_project)
     assert restore_archive(b, archive) == 0
-    assert _kinds(b) == ["ensure", "copy", "drop_create", "pg_restore", "rm", "hooks:app"]
+    assert _kinds(b) == ["ensure", "copy", "check", "drop_create", "pg_restore", "rm", "hooks:app"]
     assert ("rm", True) in b.calls  # the copy is removed as root
     assert "db restore: done." in capsys.readouterr().err
 
@@ -70,18 +74,41 @@ def test_sequence_without_stopping_writers(minimal_project, archive, capsys) -> 
 def test_stop_app_stops_before_and_starts_after_the_restore_but_before_hooks(minimal_project, archive) -> None:
     b = FakeBackend(minimal_project)
     assert restore_archive(b, archive, stop_app=True) == 0
-    assert _kinds(b) == ["stop", "ensure", "copy", "drop_create", "pg_restore", "rm", "start", "hooks:app"]
+    assert _kinds(b) == ["ensure", "copy", "check", "stop", "drop_create", "pg_restore", "rm", "start", "hooks:app"]
     assert ("start", ["w"]) in b.calls  # what stop_writers returned
 
 
-@pytest.mark.parametrize("fail", ["ensure", "copy", "drop_create", "pg_restore"])
+@pytest.mark.parametrize("fail", ["drop_create", "pg_restore"])
 def test_a_failed_step_stops_the_sequence_and_still_cleans_up(minimal_project, archive, fail, capsys) -> None:
     b = FakeBackend(minimal_project, fail=fail)
     assert restore_archive(b, archive, stop_app=True) == 1
     kinds = _kinds(b)
     assert kinds[-1] == "start" and "hooks:app" not in kinds  # writers back, no hooks on a failed restore
-    assert ("rm" in kinds) == (fail != "ensure")  # nothing copied yet when ensure fails
+    assert "rm" in kinds
     assert "db restore: done." not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fail", ["ensure", "copy", "check"])
+def test_a_failure_before_the_drop_touches_nothing_and_never_stops_the_app(
+    minimal_project, archive, fail, capsys
+) -> None:
+    b = FakeBackend(minimal_project, fail=fail)
+    assert restore_archive(b, archive, stop_app=True) == 1
+    kinds = _kinds(b)
+    assert not {"stop", "start", "drop_create", "pg_restore"} & set(kinds)
+    assert ("rm" in kinds) == (fail != "ensure")
+    if fail == "check":
+        err = capsys.readouterr().err
+        assert "pg_restore --list" in err and "Nothing was touched" in err and "still running" in err
+
+
+def test_a_failed_pg_restore_says_the_database_is_now_empty(minimal_project, archive, capsys) -> None:
+    b = FakeBackend(minimal_project, fail="pg_restore")
+    dropped: list[str] = []
+    assert restore_archive(b, archive, stop_app=True, dropped=dropped) == 1
+    err = capsys.readouterr().err
+    assert dropped == ["app"]
+    assert "now EMPTY" in err and "pgBackRest restore" in err and "app stays stopped" in err
 
 
 def test_a_non_archive_is_refused_before_anything_runs(minimal_project, tmp_path, capsys) -> None:
@@ -134,3 +161,26 @@ def test_compose_backend_db_primitives(monkeypatch: pytest.MonkeyPatch, minimal_
     assert seen[0][4:] == ["cp", str(archive.resolve()), "db:/tmp/x.dump"]
     assert "chown postgres:postgres /tmp/x.dump" in seen[1][-1]  # readable by postgres: root exec
     assert "-u" in seen[1] and "root" in seen[1]
+
+
+def test_compose_backend_refuses_a_corrupt_headed_dump_before_dropping(
+    monkeypatch: pytest.MonkeyPatch, minimal_project, archive, capsys
+) -> None:
+    """Same refusal on the compose backend: `pg_restore --list` fails in db, nothing is dropped."""
+    from catalpa_tooling import pgbackrest_db, stack_commands
+    from catalpa_tooling.stack_backend import ComposeBackend
+
+    seen: list[list[str]] = []
+
+    def fake_run_cmd(argv, **kwargs):
+        seen.append(list(argv))
+        return SimpleNamespace(returncode=1 if "pg_restore --list" in argv[-1] else 0)
+
+    monkeypatch.setattr(pgbackrest_db, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(pgbackrest_db, "ensure_db_service_running", lambda *a, **k: 0)
+    b = ComposeBackend.from_parts(minimal_project, "dev", "compose.yml", {"COMPOSE_PROJECT_NAME": "p"})
+    assert stack_commands.restore_dumps(b, [("app", archive)], yes=True, dry_run=False) == 1
+    scripts = [a[-1] for a in seen]
+    assert any("pg_restore --list" in s for s in scripts)
+    assert not any("dropdb" in s for s in scripts)
+    assert "Nothing was touched" in capsys.readouterr().err

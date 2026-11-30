@@ -253,7 +253,7 @@ def restore_dumps(
     the app never serves a half-restored cluster. If a restore fails the app stays stopped; if
     it does not start again afterwards, the command says so and fails.
     """
-    from catalpa_tooling.db_archive import restore_archive
+    from catalpa_tooling.db_archive import stage_archive, unstage_archive
 
     env = b.env_name
     problem = b.restore_hooks_problem(metabase=any(t == "metabase" for t, _ in dumps))
@@ -298,21 +298,55 @@ def restore_dumps(
             print(f"db restore: refusing before dropping anything: {archive_err}", file=sys.stderr)
             return 1
 
+    # Every archive is copied into db and `pg_restore --list`ed before the app stops or anything
+    # is dropped: a truncated or corrupt dump with a valid header is refused here, app running.
+    staged: list[str] = []
+    try:
+        for _target, path in dumps:
+            rc, remote = stage_archive(b, Path(path))
+            if rc != 0:
+                return rc
+            assert remote is not None
+            staged.append(remote)
+        return _restore_staged(b, dumps, staged)
+    finally:
+        for remote in staged:
+            unstage_archive(b, remote)
+
+
+def _restore_staged(
+    b: StackBackend, dumps: list[tuple[Literal["app", "metabase"], Path]], staged: list[str]
+) -> int:
+    from catalpa_tooling.db_archive import restore_archive, unstage_archive
+
+    env = b.env_name
     stopped = b.stop_writers() if b.dump_restore_stops_app else None
     restored = False
+    dropped: list[str] = []
     try:
-        for target, path in dumps:
-            rc = restore_archive(b, Path(path), target=target, stop_app=False, run_hooks=False)
+        for (target, path), remote in zip(dumps, staged):
+            rc = restore_archive(
+                b, Path(path), target=target, stop_app=False, run_hooks=False, staged=remote, dropped=dropped
+            )
             if rc != 0:
                 return rc
         restored = True
     finally:
+        for remote in staged:  # the copies go before the app starts and the hooks run
+            unstage_archive(b, remote)
+        staged.clear()
         # A failed or interrupted restore leaves the app stopped: better down than serving a
         # database that is dropped or half restored.
         if b.dump_restore_stops_app and not restored:
+            emptied = (
+                f"The {' and '.join(_LABEL[t] for t in dropped)} database was replaced with an empty one "
+                "and is not restored. "
+                if dropped
+                else ""
+            )
             print(
-                f"db restore failed: {env}'s app is left stopped. "
-                f"Fix the database, then run `dk {env} start`.",
+                f"db restore failed: {emptied}{env}'s app is left stopped. "
+                f"Fix the database (restore again, or run the pgBackRest restore), then run `dk {env} start`.",
                 file=sys.stderr,
             )
     start_rc = b.start_writers(stopped) if b.dump_restore_stops_app else 0
