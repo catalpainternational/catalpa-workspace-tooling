@@ -19,6 +19,10 @@
   and restarts it when what it reads changed; the TLS PSK goes through `secrets push` into a
   second env file. Needs `zabbix_docker_group_gid` under `env:` in `info.yaml`. `zabbix install`
   is refused on such an env. `diff` also redacts `*PSK*` lines of env files.
+- **Storage directories on a `render: true` compose env (M7 slice 4a).** `diff` checks each
+  `storage.volumes` path; `apply` creates a missing path-only directory and reports a
+  DigitalOcean-backed path that isn't mounted, without creating it. `storage ensure` then only
+  attaches and mounts DigitalOcean volumes. `db init` is unchanged for now.
 
 ## 2.0.0b6
 

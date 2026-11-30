@@ -106,7 +106,18 @@ def state_script(c: Committed) -> str:
     lines += [f"f {q(d)}" for d in c.manifest.get("merge_env") or {}]
     lines += [f"s {q(p)}" for p in c.manifest.get("secret_files") or {}]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
+    lines += [
+        "d() { if [ -d \"$1\" ]; then printf 'D\\t%s\\n' \"$1\"; else printf 'N\\t%s\\n' \"$1\"; fi; }",
+        "m() { if mountpoint -q \"$1\" 2>/dev/null; then printf 'T\\t%s\\n' \"$1\"; else printf 'U\\t%s\\n' \"$1\"; fi; }",
+    ]
+    for spec in storage_paths(c).values():
+        lines += [f"d {q(spec['path'])}", f"m {q(spec['path'])}"]
     return "\n".join(lines) + "\n"
+
+
+def storage_paths(c: Committed) -> dict[str, dict]:
+    """Volume key → ``{"path": …, "digitalocean": …}`` the render keeps on the host."""
+    return dict(((c.manifest.get("storage") or {}).get("volumes")) or {})
 
 
 @dataclass
@@ -114,6 +125,10 @@ class HostState:
     files: dict[str, HostFile | None]
     secret_files: dict[str, int | None]
     links: dict[str, str | None]
+    dirs: dict[str, bool] = field(default_factory=dict)
+    """Path → is it a directory."""
+    mounts: dict[str, bool] = field(default_factory=dict)
+    """Path → is it a mount point."""
 
 
 def parse_state(out: str) -> HostState:
@@ -134,6 +149,10 @@ def parse_state(out: str) -> HostState:
             s.links[p[1]] = p[2]
         elif p[0] == "X":
             s.links[p[1]] = None
+        elif p[0] in ("D", "N") and len(p) == 2:
+            s.dirs[p[1]] = p[0] == "D"
+        elif p[0] in ("T", "U") and len(p) == 2:
+            s.mounts[p[1]] = p[0] == "T"
     return s
 
 
@@ -209,6 +228,17 @@ def make_plan(c: Committed, state: HostState) -> Plan:
     for link, target in sorted(_timer_links(c).items()):
         if state.links.get(link) != target:
             p.links.append((link, target))
+    for key, vol in sorted(storage_paths(c).items()):
+        path = vol["path"]
+        if vol.get("digitalocean") is not None:
+            # A DigitalOcean volume is attached and mounted by `host create`. Making the directory
+            # here would put its data on the root disk, so only say it isn't there.
+            if not state.mounts.get(path, False):
+                p.dir_problems.append(
+                    f"{path} ({key}) is not a mount point: its DigitalOcean volume is not mounted here"
+                )
+        elif not state.dirs.get(path, False):
+            p.make_dirs.append((path, 0o755, 0))
     for path, spec in sorted((c.manifest.get("secret_files") or {}).items()):
         have_mode = state.secret_files.get(path)
         if have_mode is None:
@@ -262,6 +292,8 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
             f'mv -f "$t" {q(ch.dest)}',
             f"restorecon {q(ch.dest)} 2>/dev/null || true",
         ]
+    for path, mode, uid in p.make_dirs:
+        lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for dest in p.remove:
         if dest.endswith(".timer"):
             lines.append(f"systemctl disable --now {q(posixpath.basename(dest))} 2>/dev/null || true")

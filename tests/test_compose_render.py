@@ -469,3 +469,77 @@ def test_the_apply_script_removes_dropped_files_and_survives_odd_names(bero_zabb
     _run(ch.apply_script(c, plan, ch.restarts_for(c, plan)), tmp_path / "bin")
     assert not gone.exists()
     assert any(x.startswith("systemctl disable --now old timer's.timer") or "disable --now" in x for x in log.read_text(encoding="utf-8").splitlines())
+
+
+# --- Slice 4: storage directories ------------------------------------------------------------
+
+
+@pytest.fixture
+def bero_storage(bero_zabbix):
+    info = bero_zabbix.deploy_envs_dir / "staging" / "info.yaml"
+    info.write_text(
+        info.read_text(encoding="utf-8")
+        + "storage:\n  volumes:\n    caddy_data:\n      path: /srv/caddy\n"
+        + "    postgres_data:\n      path: /mnt/pg\n      digitalocean:\n        size_gib: 20\n",
+        encoding="utf-8",
+    )
+    return bero_zabbix
+
+
+def test_state_script_reads_directories_and_mounts(bero_storage) -> None:
+    c = _committed(bero_storage)
+    script = ch.state_script(c)
+    assert "d /srv/caddy" in script and "m /mnt/pg" in script
+    state = ch.parse_state("D\t/srv/caddy\nU\t/srv/caddy\nN\t/mnt/pg\nT\t/mnt/pg\n")
+    assert state.dirs == {"/srv/caddy": True, "/mnt/pg": False} and state.mounts == {"/srv/caddy": False, "/mnt/pg": True}
+
+
+def test_plan_makes_missing_directories_and_never_fakes_a_volume(bero_storage) -> None:
+    c = _committed(bero_storage)
+    plan = ch.make_plan(c, ch.parse_state(""))
+    assert plan.make_dirs == [("/srv/caddy", 0o755, 0)]  # a path-only entry: apply creates it
+    assert len(plan.dir_problems) == 1 and "/mnt/pg" in plan.dir_problems[0]  # DO-backed: not mounted
+    assert "not a mount point" in plan.dir_problems[0]
+    assert "install -d -m 755 -o 0 -g 0 /srv/caddy" in ch.apply_script(c, plan, ch.restarts_for(c, plan))
+    assert "/mnt/pg" not in ch.apply_script(c, plan, ch.restarts_for(c, plan))  # never made on the root disk
+    # Directory there and the volume mounted: nothing to do.
+    state = ch.parse_state("D\t/srv/caddy\nU\t/srv/caddy\nD\t/mnt/pg\nT\t/mnt/pg\n")
+    plan = ch.make_plan(c, state)
+    assert plan.make_dirs == [] and plan.dir_problems == []
+    # A directory that is there but not mounted is still a problem for a DO-backed entry.
+    state = ch.parse_state("D\t/srv/caddy\nD\t/mnt/pg\nU\t/mnt/pg\n")
+    assert len(ch.make_plan(c, state).dir_problems) == 1
+
+
+def test_the_apply_script_makes_the_directory_for_real(bero_storage, tmp_path) -> None:
+    orig = _committed(bero_storage)
+    c = _sandbox(orig, tmp_path / "host")
+    c.manifest["storage"]["volumes"] = {
+        k: {**v, "path": f"{tmp_path}/host{v['path']}"} for k, v in c.manifest["storage"]["volumes"].items()
+    }
+    _stubs(tmp_path / "bin", tmp_path / "calls.log")
+    state = _host_state(c)
+    plan = ch.make_plan(c, state)
+    (path, mode, _uid), = plan.make_dirs
+    # `install -o 0 -g 0` needs root; the sandbox isn't, so run the directory step as the current user.
+    script = ch.apply_script(c, plan, ch.restarts_for(c, plan)).replace("-o 0 -g 0", "")
+    _run(script, tmp_path / "bin")
+    assert Path(path).is_dir() and stat.S_IMODE(Path(path).stat().st_mode) == 0o755
+    assert not Path(f"{tmp_path}/host/mnt/pg").exists()
+
+
+def test_storage_ensure_only_attaches_digitalocean_volumes_with_render_on(bero_storage, monkeypatch, capsys) -> None:
+    import yaml
+
+    from catalpa_tooling import env_handlers
+    from catalpa_tooling.storage_config import parse_storage_volumes_from_info
+
+    info = yaml.safe_load((bero_storage.deploy_envs_dir / "staging" / "info.yaml").read_text(encoding="utf-8"))
+    specs = parse_storage_volumes_from_info(info, bero_storage)
+    seen: list = []
+    monkeypatch.setattr(
+        env_handlers, "ensure_do_block_volumes_for_specs", lambda cfg, env, i, sp, **k: seen.append(dict(sp)) or 0
+    )
+    assert env_handlers._storage_ensure_rendered(bero_storage, "staging", info, specs, dry_run=False) == 0
+    assert list(seen[0]) == ["postgres_data"]  # only the DO-backed entry
+    assert "`apply` makes its directories" in capsys.readouterr().err
