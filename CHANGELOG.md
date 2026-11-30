@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **`dns_origins` in `info.yaml`** (#246): extra hostnames dk manages DNS A records for, besides
+  `site_origin` and `redirect_origins`: created by `host create` and `host --sync-dns`, verified by
+  `dk <env> host`, removed by `host destroy`. DNS only: nothing reaches `DOMAIN` or Caddy.
+- **`host create --no-dns`** (#248): everything except the DNS records and the `docker_host`
+  rewrite, for pre-building a host without moving live names. `dk <env> host --sync-dns` is the
+  flip: it now lists each record it will create or change before doing so, and for a rendered
+  host also rewrites an IP `docker_host` and gives that name the droplet's host key.
+
 ## 2.0.0b5
 
 - **`dk <env> host`'s "docker_host differs from droplet" note no longer cries wolf** (found

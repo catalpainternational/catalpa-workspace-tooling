@@ -27,11 +27,11 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
    stanza. Compose prod is stopped (`dk <env> stop`) after the final backups and before the new
    host starts. *Not rehearsed with a real old host.*
 3. **DNS moves last.** `host create` repoints the env's records the moment it creates the
-   droplet, even with `--no-start` (#248). Until `--no-dns` exists, pre-build under temporary
-   origins (below), not the live names.
-4. **Every name needs a record.** dk manages records only for `site_origin` and
-   `redirect_origins` (#246); the other origins (here Django's and Metabase's) are flipped by
-   hand until then.
+   droplet, even with `--no-start` (#248). Pre-build with `host create --no-start --no-dns`: no
+   record and no `docker_host` moves. The flip is `dk <env> host --sync-dns` (it lists what it
+   changes first). *Not yet rehearsed* (the rehearsal used temporary origins).
+4. **Every name needs a record.** dk manages records only for `site_origin`,
+   `redirect_origins` and `dns_origins` (list the other names there, #246), which `--sync-dns` then flips together.
 5. **Caddy asks for certificates when it starts.** A name that doesn't resolve to the host yet
    fails the challenge and Caddy backs off for a long time. After the DNS change,
    `dk <env> restart caddy`; the certificates arrived within about a minute. *Rehearsed*, on

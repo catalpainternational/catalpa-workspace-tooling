@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -1025,13 +1026,28 @@ def cmd_env_host(
     if sync_dns:
         from catalpa_tooling.doctl_domains import sync_host_dns
 
-        return sync_host_dns(
+        rc = sync_host_dns(
             config,
             info,
             droplet_ip=ip,
             context=context,
             dry_run=dry_run,
         )
+        if rc == 0 and rendered:
+            # The other half of what `host create --no-dns` left for later.
+            from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+            _docker_host_ip_replaced(info_path, ip, dry_run=dry_run)
+            if not dry_run:
+                # The name now reaches this droplet: it gets the droplet's keys (a no-op when
+                # `host create` already registered them; skipped when docker_host names an IP).
+                from catalpa_tooling.fcos.host import Host
+                from catalpa_tooling.ssh_known_hosts import alias_known_host, ssh_host_from_docker_host
+
+                name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
+                if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+                    alias_known_host(name, ip, port=Host(ip).port)
+        return rc
 
     if verify_dns and not write:
         dns_rc = _run_host_dns_checks(

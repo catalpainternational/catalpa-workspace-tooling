@@ -216,6 +216,19 @@ def test_remove_host_dns_only_deletes_records_at_the_ip(monkeypatch) -> None:
     assert deleted == [1]
 
 
+def test_remove_host_dns_includes_dns_origins(monkeypatch) -> None:
+    from catalpa_tooling import doctl_domains as dd
+
+    monkeypatch.setattr(dd, "list_registered_domains", lambda **k: ["example.org"])
+    records = {"a": {"id": 1, "data": IP}, "admin": {"id": 3, "data": IP}, "stats": {"id": 4, "data": "198.51.100.1"}}
+    monkeypatch.setattr(dd, "find_a_record_exact", lambda zone, name, **k: records.get(name))
+    deleted = []
+    monkeypatch.setattr(dd, "_delete_domain_record", lambda zone, rid, **k: deleted.append(rid))
+    info = {"site_origin": "a.example.org", "dns_origins": "admin.example.org stats.example.org"}
+    assert dd.remove_host_dns(info, droplet_ip=IP, context=None) == 0
+    assert deleted == [1, 3]
+
+
 def test_dk_parses_and_routes_host_destroy(env, monkeypatch) -> None:
     """`dk staging host destroy --dry-run` and `dk staging --dry-run host destroy` reach the
     command the same way; unknown flags are still errors."""

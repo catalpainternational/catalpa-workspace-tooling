@@ -333,7 +333,7 @@ def verify_host_dns(
     context: str | None,
     project_id: str | None = None,
 ) -> int:
-    """Verify DO DNS zones and A/CNAME records for ``site_origin`` / ``redirect_origins``.
+    """Verify DO DNS zones and A/CNAME records for ``site_origin`` / ``redirect_origins`` / ``dns_origins``.
 
     Returns exit code.
     """
@@ -565,6 +565,19 @@ def _upsert_a_record(
         )
 
 
+def _describe_dns_change(target: HostDnsTarget, ip: str, ttl: int, *, context: str | None) -> str:
+    """One line on what ``_upsert_a_record`` is about to do for ``target`` (read-only)."""
+    if find_cname_record(target.zone, target.record_name, context=context) is not None:
+        return f"{target.hostname}: CNAME, left alone"
+    existing = find_a_record(target.zone, target.record_name, context=context)
+    if existing is None:
+        return f"{target.hostname}: create A -> {ip}"
+    actual = str(existing.get("data") or "").strip()
+    if actual == ip:
+        return f"{target.hostname}: already -> {ip}"
+    return f"{target.hostname}: change A {actual or '?'} -> {ip}"
+
+
 def sync_host_dns(
     config: ProjectConfig,
     info: dict[str, Any],
@@ -573,7 +586,7 @@ def sync_host_dns(
     context: str | None,
     dry_run: bool = False,
 ) -> int:
-    """Create or update A records for ``site_origin`` and ``redirect_origins`` hostnames."""
+    """Create or update A records for ``site_origin``, ``redirect_origins`` and ``dns_origins`` hostnames."""
     hostnames = dns_hostnames_from_info(info)
     if not hostnames:
         return 0
@@ -601,6 +614,23 @@ def sync_host_dns(
         print(str(e), file=sys.stderr)
         return 1
 
+    # Say what will change before changing it: a flip moves live names.
+    try:
+        plan = [_describe_dns_change(t, ip, ttl, context=context) for t in targets]
+    except Exception as e:
+        from catalpa_tooling.doctl_binary import DoctlCommandError
+
+        if isinstance(e, DoctlCommandError):
+            print(str(e), file=sys.stderr)
+            return e.returncode
+        raise
+    print(
+        f"DNS: {len(targets)} hostname(s) {'would be ' if dry_run else 'will be '}pointed at {ip}:",
+        file=sys.stderr,
+    )
+    for line in plan:
+        print(f"  {line}", file=sys.stderr)
+
     try:
         for target in targets:
             _upsert_a_record(target, ip, context=context, dry_run=dry_run, ttl=ttl)
@@ -623,7 +653,7 @@ def sync_host_dns(
 def host_dns_records_at(
     info: dict[str, Any], *, droplet_ip: str, context: str | None
 ) -> tuple[list[tuple[HostDnsTarget, dict[str, Any]]], list[str]]:
-    """The env's A records (``site_origin``/``redirect_origins``) that point at ``droplet_ip``,
+    """The env's A records (``site_origin``/``redirect_origins``/``dns_origins``) that point at ``droplet_ip``,
     and notes for those that point elsewhere: what ``remove_host_dns`` would delete."""
     hostnames = dns_hostnames_from_info(info)
     if not hostnames or not droplet_ip.strip():

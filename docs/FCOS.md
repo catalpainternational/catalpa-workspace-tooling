@@ -432,7 +432,15 @@ dk <env> host create             # then provisions it; on a new volume, restores
    out, only DNS, HTTP(S), NTP, mail, git over SSH and Zabbix (active checks, all a rendered
    host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more;
 5. points the env's DNS A records at it, and `docker_host` too when it names an IP (a hostname
-   stays);
+   stays). The records are one per hostname in `site_origin`, `redirect_origins` and
+   `dns_origins` (below). **`--no-dns` skips this step**: the records and `docker_host` stay as
+   they are, so a live name keeps pointing at the old host while the new one is pre-built
+   (`host create --no-start --no-dns`), and dk says what it left. The deliberate flip is
+   `dk <env> host --sync-dns`: it prints each record it will create or change (`A old -> new`),
+   then does it (add `--dry-run` to only look), and for a rendered host also points an IP
+   `docker_host` at the droplet and gives that name the droplet's SSH host key. Until then dk's
+   other commands for the env reach the host `docker_host` names; `host provision --host IP`
+   works on the new one by address;
 6. runs `host provision` against the new IP; `--no-provision` stops before it.
 7. **on a new data volume, restores before starting**: from `restore_from`'s backups, or the
    env's own (`backups:`), whatever the repositories hold (a repository with no backup yet is
@@ -442,6 +450,22 @@ dk <env> host create             # then provisions it; on a new volume, restores
    empty would make a cluster its own repository refuses. A reused volume keeps its data and
    gets no restore; `--empty` starts with no data on purpose; `--no-start` restores and stops
    there.
+
+**Names that need records (`dns_origins`).** dk manages A records only for the hostnames in
+`site_origin`, `redirect_origins` and `dns_origins`. A stack that serves more names through its
+own env origins (an admin or a dashboard origin set under `env:`) lists them in `info.yaml`:
+
+```yaml
+dns_origins: [admin.example.test, stats.example.test]   # or "a.example.test, b.example.test"
+```
+
+Hostnames or origin URLs, a YAML list or a comma/space-separated string (nested
+`env.dns_origins` is read only when the top-level key is empty). They are created by
+`host create` and `--sync-dns`, verified by `dk <env> host` (which reports one pointing
+elsewhere), and removed by `host destroy` when they point at the droplet. The key is **only about
+DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses, which come from the stack's own
+origins. Without a record Caddy's certificate request for a name fails (`NXDOMAIN`) and backs
+off; once the record exists, `dk <env> restart caddy` makes it ask again.
 
 `host ignition -o FILE` still compiles the Ignition on its own, for another provider.
 

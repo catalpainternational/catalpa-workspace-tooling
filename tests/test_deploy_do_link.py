@@ -1378,3 +1378,57 @@ def test_host_write_refuses_on_a_rendered_host(tmp_path: Path, capsys: pytest.Ca
     assert cmd_env_host(config, "staging", write=True) == 0
     assert "not for a rendered host" in capsys.readouterr().err
     assert info.read_text(encoding="utf-8") == text
+
+
+def _sync_dns_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_host: str, runtime: str):
+    config = _load_test_config(tmp_path)
+    env_dir = tmp_path / "docker" / "envs" / "prod"
+    env_dir.mkdir(parents=True)
+    info_path = env_dir / "info.yaml"
+    info_path.write_text(
+        f"runtime: {runtime}\ndocker_host: {docker_host}\nsite_origin: app.example.test\n", encoding="utf-8"
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_binary.try_resolve_doctl_binary", lambda: Path("/doctl"))
+    monkeypatch.setattr(
+        "catalpa_tooling.deploy_do_link.find_droplet_for_link", lambda *_a, **_k: _active_droplet("test-prod")
+    )
+    return config, info_path
+
+
+def test_host_sync_dns_on_a_rendered_host_also_moves_an_ip_docker_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host
+
+    config, info_path = _sync_dns_env(tmp_path, monkeypatch, "ssh://deploy@198.51.100.4/run/p.sock", "quadlet")
+    synced: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.sync_host_dns",
+        lambda config, info, *, droplet_ip, context, dry_run=False: synced.append((droplet_ip, dry_run)) or 0,
+    )
+    aliased: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.alias_known_host", lambda name, ip, **k: aliased.append((name, ip)) or 0
+    )
+    # --dry-run: records and docker_host untouched, nothing aliased
+    before = info_path.read_text()
+    assert cmd_env_host(config, "prod", sync_dns=True, dry_run=True) == 0
+    assert synced == [("203.0.113.5", True)] and info_path.read_text() == before and aliased == []
+    assert cmd_env_host(config, "prod", sync_dns=True) == 0
+    assert "ssh://deploy@203.0.113.5/run/p.sock" in info_path.read_text()
+    assert aliased == []  # docker_host named an IP: no name to give the key to
+    info_path.write_text(info_path.read_text().replace("203.0.113.5", "host.example.test"))
+    assert cmd_env_host(config, "prod", sync_dns=True) == 0
+    assert aliased == [("host.example.test", "203.0.113.5")]
+
+
+def test_host_sync_dns_leaves_a_compose_docker_host_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host
+
+    config, info_path = _sync_dns_env(tmp_path, monkeypatch, "ssh://root@198.51.100.4", "compose")
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.sync_host_dns", lambda *a, **k: 0)
+    before = info_path.read_text()
+    assert cmd_env_host(config, "prod", sync_dns=True) == 0
+    assert info_path.read_text() == before

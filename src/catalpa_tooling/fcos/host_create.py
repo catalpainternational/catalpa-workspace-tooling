@@ -11,8 +11,9 @@ The steps a person ran with ``doctl`` (tooling 2.0, M6), in one command:
 4. The droplet, with the volume attached at creation (so Ignition finds and mounts it), the
    Ignition as user data, and the image, size and region from ``digitalocean.*``; then its cloud
    firewall ``dk-<droplet>`` (``doctl_firewall``; ``digitalocean.firewall: false`` for none).
-5. DNS: the env's A records point at the new IP. ``docker_host`` is updated only when it names an
-   IP; a hostname stays right.
+5. DNS: the env's A records (``site_origin``, ``redirect_origins``, ``dns_origins``) point at the
+   new IP. ``docker_host`` is updated only when it names an IP; a hostname stays right.
+   ``--no-dns`` skips both and says what it left; ``dk <env> host --sync-dns`` does them later.
 6. ``host provision`` against the new IP: it waits for SSH, checks the files, pushes the
    secrets, logs in to the registry and starts the stack.
 7. On a **new** data volume, before the stack starts: restore the database and the media from
@@ -65,6 +66,13 @@ def _parser(env_name: str) -> argparse.ArgumentParser:
         "`host provision` starts it.",
     )
     p.add_argument("--no-provision", action="store_true", help="Stop once the droplet and DNS exist.")
+    p.add_argument(
+        "--no-dns",
+        action="store_true",
+        help="Do everything except the DNS records and the docker_host rewrite, so a live name "
+        "keeps pointing where it does (pre-building a host); `dk <env> host --sync-dns` does "
+        "them later.",
+    )
     p.add_argument(
         "--empty",
         action="store_true",
@@ -265,8 +273,13 @@ def cmd_quadlet_host_create(
     if dry_run:
         fw_note = "" if env_firewall_settings_dry(info) else " (no cloud firewall: digitalocean.firewall: false)"
         print(
-            f"dry-run: then put the cloud firewall dk-{link.droplet_name} on it{fw_note}, point the DNS "
-            f"records at the new IP and run `host provision` on it. {restore_note}",
+            f"dry-run: then put the cloud firewall dk-{link.droplet_name} on it{fw_note}, "
+            + (
+                "leave the DNS records and docker_host alone (--no-dns)"
+                if ns.no_dns
+                else "point the DNS records at the new IP"
+            )
+            + f" and run `host provision` on it. {restore_note}",
             file=sys.stderr,
         )
         print("dry-run: nothing changed; the plan above is what it would do.", file=sys.stderr)
@@ -291,11 +304,21 @@ def cmd_quadlet_host_create(
         return 1
 
     # 5. DNS and docker_host.
-    from catalpa_tooling.doctl_domains import sync_host_dns
+    if ns.no_dns:
+        print(
+            f"{label}: --no-dns: left the DNS records and docker_host as they were. The names "
+            f"still point where they did, and dk's other commands for this env still reach the "
+            f"host docker_host names. `dk {env_name} host provision --host {ip}` works on the "
+            f"new one by address; `dk {env_name} host --sync-dns` later points the names and "
+            f"docker_host at {ip} (it lists the changes first).",
+            file=sys.stderr,
+        )
+    else:
+        from catalpa_tooling.doctl_domains import sync_host_dns
 
-    if sync_host_dns(config, info, droplet_ip=ip, context=context, dry_run=False) != 0:
-        print(f"{label}: DNS failed; `dk {env_name} host --sync-dns` retries it.", file=sys.stderr)
-    _docker_host_ip_replaced(info_path, ip, dry_run=False)
+        if sync_host_dns(config, info, droplet_ip=ip, context=context, dry_run=False) != 0:
+            print(f"{label}: DNS failed; `dk {env_name} host --sync-dns` retries it.", file=sys.stderr)
+        _docker_host_ip_replaced(info_path, ip, dry_run=False)
 
     if ns.no_provision:
         print(f"Next: dk {env_name} host provision --host {ip}", file=sys.stderr)
@@ -311,7 +334,11 @@ def cmd_quadlet_host_create(
         print(f"The droplet exists; `dk {env_name} host provision --host {ip}` finishes it.", file=sys.stderr)
         return 1
     name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
-    if alias_known_host(name, ip, port=target.port) != 0:
+    if ns.no_dns:
+        # docker_host's name still names the old host: its entry keeps the old host's keys until
+        # `host --sync-dns` moves the name.
+        pass
+    elif alias_known_host(name, ip, port=target.port) != 0:
         print(
             f"{label}: couldn't copy {ip}'s host key to {name!r}; if ssh to {name} reports a changed "
             f"key, check it's {ip}'s and run `ssh-keygen -R {name}`.",
