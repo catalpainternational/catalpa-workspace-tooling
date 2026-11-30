@@ -13,6 +13,12 @@
   (reloads systemd, enables timers, restarts changed timers, never touches app containers), and
   `secrets push` writes the stanza and restic credentials to root-only `*.secret.env` files the
   units read. `install-systemd` and `db init --install-systemd` are refused on such an env.
+- **The Zabbix agent as committed files on a `render: true` compose env (M7 slice 3).** With
+  `monitoring: zabbix`, `render` writes the agent's unit, userparameters and the env keys dk
+  owns; `apply` merges those into the host's env file (other keys are kept), enables the unit
+  and restarts it when what it reads changed; the TLS PSK goes through `secrets push` into a
+  second env file. Needs `zabbix_docker_group_gid` under `env:` in `info.yaml`. `zabbix install`
+  is refused on such an env. `diff` also redacts `*PSK*` lines of env files.
 
 ## 2.0.0b6
 
