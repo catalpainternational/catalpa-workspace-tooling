@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from catalpa_tooling.bucket_names import BucketNameError, default_bucket_name, validate_bucket_name
 from catalpa_tooling.cli_confirm import confirm_yes_default_no
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.dc_backup.paths import (
@@ -158,7 +159,15 @@ def garage_backup_defaults(
         or str(dc_backup_data.get(KEY_REGION) or "").strip()
         or DEFAULT_GARAGE_REGION
     )
-    resolved_bucket = (bucket or "").strip() or f"{project}-backups"
+    try:
+        explicit_bucket = (bucket or "").strip()
+        resolved_bucket = (
+            validate_bucket_name(explicit_bucket, source="--bucket")
+            if explicit_bucket
+            else default_bucket_name(project, "-backups")
+        )
+    except BucketNameError as exc:
+        raise GarageProvisionError(str(exc)) from exc
     resolved_key = (key_name or "").strip() or f"{project}-{env_name}-backup"
     resolved_pgbr = (pgbr_repo_path or "").strip() or f"/{project}/{env_name}/pgbackrest"
     resolved_restic = (restic_prefix or "").strip() or f"{project}-{env_name}-media"
@@ -755,19 +764,23 @@ def cmd_dc_backup_provision(
         except (SopsNotFoundError, SopsCommandError):
             tls_data = {}
 
-    defaults = garage_backup_defaults(
-        config,
-        env_name,
-        endpoint=endpoint,
-        bucket=bucket,
-        key_name=key_name,
-        pgbr_repo_path=pgbr_repo_path,
-        restic_prefix=restic_prefix,
-        capacity=capacity,
-        info=info,
-        tls_data=tls_data,
-        dc_backup_data=dc_data,
-    )
+    try:
+        defaults = garage_backup_defaults(
+            config,
+            env_name,
+            endpoint=endpoint,
+            bucket=bucket,
+            key_name=key_name,
+            pgbr_repo_path=pgbr_repo_path,
+            restic_prefix=restic_prefix,
+            capacity=capacity,
+            info=info,
+            tls_data=tls_data,
+            dc_backup_data=dc_data,
+        )
+    except GarageProvisionError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     if not defaults.endpoint:
         print(
             "Could not resolve S3 endpoint. Pass --endpoint, or ensure "
