@@ -92,8 +92,11 @@ Existing hosts were installed imperatively, so the first `apply` must not fight 
 
 ## Slices
 
-1. **Seam + manifest**: extract the apply target interface; compose manifest and `render`/
-   `check`/`diff` with an empty-ish render (storage only). No host writes.
+1. **Opt-in + manifest** (built): `render: true`, `compose_render/`, `render`/`check` with a
+   storage-only manifest. No host writes. `diff` and `apply` answer "not built yet". The
+   apply-target seam moved to slice 2: slice 1 has nothing to install, so a seam would have
+   no consumer to shape it (`Committed` also assumes a rootless Podman host: `user`, `uid`,
+   `home`).
 2. **Backups**: compose emitter, env files, timers; `apply` for them; refuse
    `install-systemd` on opted-in envs. Hand-test on a project with a staging compose host.
 3. **Zabbix**: render + merge rule; refuse `zabbix install`.
