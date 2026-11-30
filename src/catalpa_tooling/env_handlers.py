@@ -27,6 +27,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     materialize_configs,
     postgres_image_from_env,
     remove_wipe_data_volumes,
+    wipe_data_volume_names,
     set_db_image_from_compose,
     should_materialize_for_compose,
 )
@@ -262,7 +263,12 @@ def _run_compose_path(
                     file=sys.stderr,
                 )
                 return 1
-            if not _confirm_deploy_wipe(env_name, site_origin, docker_host):
+            if not _confirm_deploy_wipe(
+                env_name,
+                site_origin,
+                docker_host,
+                wipe_data_volume_names(env_add, config=config),
+            ):
                 print("Wipe cancelled.", file=sys.stderr)
                 return 1
 

@@ -53,6 +53,10 @@ both `data_volume` and `data_volumes` is an error.
 - **systemd:** the volumes after the first go into `restic-files-backup.env` as
   `RESTIC_FILES_EXTRA_VOLUMES`. After changing the list, re-run `bkp_files install-systemd`
   on each host so the timer picks it up.
+- **compose deploy:** `ensure_volumes` (and so `up`) creates every listed volume when missing,
+  so a project can mark each of them `external: true`. `dk <env> wipe` removes every one of
+  them with PostgreSQL's data, and its confirmation prompt names them. `dk transfer` and
+  `fetch media` still carry only the first entry (#185).
 - **worktrees:** `dk worktree seed` copies these volumes as well
   ([docs/WORKTREES.md](docs/WORKTREES.md#seeding-more-than-one-file-volume)).
 

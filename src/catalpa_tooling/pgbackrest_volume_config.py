@@ -422,16 +422,47 @@ def _compose_volume_create_label_args(
     ]
 
 
+def _extra_data_volume_keys(config: ProjectConfig | None) -> tuple[str, ...]:
+    """``ops.restic.data_volumes`` after the primary media volume (issue #185)."""
+    if config is None or config.ops_optional is None:
+        return ()
+    primary = config.ops.restic.data_volume
+    return tuple(k for k in config.ops.restic.extra_volumes if k != primary)
+
+
+def _extra_data_volumes_with_compose_keys(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[tuple[str, str], ...]:
+    """``(docker_volume_name, compose_volume_key)`` for each non-primary ``data_volumes`` entry."""
+    project = _compose_project_name(env, config)
+    return tuple((f"{project}_{key}", key) for key in _extra_data_volume_keys(config))
+
+
+def _seed_volume_names(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[str, ...]:
+    """Docker names of the ``worktree.seed_volumes`` (issue #185)."""
+    if config is None:
+        return ()
+    project = _compose_project_name(env, config)
+    return tuple(f"{project}_{key}" for key in config.worktree.seed_volumes)
+
+
 def _stack_volumes_with_compose_keys(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> tuple[tuple[str, str], ...]:
-    """``(docker_volume_name, compose_volume_key)`` pairs for stack volume ensure."""
+    """``(docker_volume_name, compose_volume_key)`` pairs for stack volume ensure.
+
+    Every ``ops.restic.data_volumes`` entry is listed, not only the primary media volume
+    (issue #185): a project may mark each of them ``external: true``.
+    """
     pg_conf, pgb_conf = volume_names(env, config=config)
     pg_data_key = _postgres_data_volume_key(config)
     media_key = config.ops.restic.data_volume if config else "django_media"
     return (
         (postgres_data_volume_name(env, config=config), pg_data_key),
         (django_media_volume_name(env, config=config), media_key),
+        *_extra_data_volumes_with_compose_keys(env, config=config),
         (caddy_data_volume_name(env, config=config), CADDY_DATA_VOLUME_KEY),
         (pg_conf, "postgres_conf"),
         (pgb_conf, "pgbackrest_conf"),
@@ -827,14 +858,36 @@ def _ensure_volume(
 def external_stack_volume_names(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> tuple[str, ...]:
-    """Named volumes declared ``external: true`` in compose.yml (must exist before ``compose up``)."""
+    """Named volumes of the stack's namespace, for removing the whole of it.
+
+    The five stack volumes, then every other ``ops.restic.data_volumes`` entry and every
+    ``worktree.seed_volumes`` entry (issue #185), without duplicates. Absent volumes are
+    harmless to the callers (removal skips them).
+    """
     pg, pgb = volume_names(env, config=config)
+    return tuple(
+        dict.fromkeys(
+            (
+                postgres_data_volume_name(env, config=config),
+                django_media_volume_name(env, config=config),
+                caddy_data_volume_name(env, config=config),
+                pg,
+                pgb,
+                *(n for n, _k in _extra_data_volumes_with_compose_keys(env, config=config)),
+                *_seed_volume_names(env, config=config),
+            )
+        )
+    )
+
+
+def wipe_data_volume_names(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[str, ...]:
+    """Volumes ``dk <env> wipe`` removes: PGDATA and every ``ops.restic.data_volumes`` entry."""
     return (
         postgres_data_volume_name(env, config=config),
         django_media_volume_name(env, config=config),
-        caddy_data_volume_name(env, config=config),
-        pg,
-        pgb,
+        *(n for n, _k in _extra_data_volumes_with_compose_keys(env, config=config)),
     )
 
 
@@ -1038,10 +1091,11 @@ def _remove_volumes(
 
 
 def remove_wipe_data_volumes(env: dict[str, str], *, config: ProjectConfig | None = None) -> int:
-    """Remove external PGDATA and ``django_media`` volumes after ``compose down -v``.
+    """Remove external PGDATA and every ``ops.restic.data_volumes`` volume after ``compose down -v``.
 
     Compose does not delete ``external:`` volumes; this finishes a destructive wipe of database
-    PGDATA and Django/Wagtail uploads. Uses the same ``DOCKER_HOST`` as other deploy volume ops.
+    PGDATA and Django/Wagtail uploads (the primary media volume and the other data volumes,
+    issue #185). Uses the same ``DOCKER_HOST`` as other deploy volume ops.
 
     The conf volumes are deliberately kept: the env is reusable, and ``db configure`` rewrites
     them on the next ``up``. To destroy the whole namespace instead (an env that will never be
@@ -1049,13 +1103,7 @@ def remove_wipe_data_volumes(env: dict[str, str], *, config: ProjectConfig | Non
 
     Missing volumes (e.g. already removed) are treated as success.
     """
-    return _remove_volumes(
-        (
-            postgres_data_volume_name(env, config=config),
-            django_media_volume_name(env, config=config),
-        ),
-        env,
-    )
+    return _remove_volumes(wipe_data_volume_names(env, config=config), env)
 
 
 def remove_all_external_stack_volumes(
@@ -1065,6 +1113,7 @@ def remove_all_external_stack_volumes(
 
     For a stack whose ``COMPOSE_PROJECT_NAME`` is being retired, the conf volumes
     ``remove_wipe_data_volumes`` keeps are orphans too — nothing will ever mount them again.
+    ``worktree.seed_volumes`` go too (issue #185).
 
     Missing volumes (e.g. already removed) are treated as success.
     """
