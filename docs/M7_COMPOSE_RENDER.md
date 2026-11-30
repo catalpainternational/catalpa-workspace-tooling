@@ -112,11 +112,18 @@ compose project before it lands (swlt_ws2 is the reference for old compose hosts
    and host-generated tokens move to a separate file?
 3. **Secrets on compose hosts**: env files at 0600 root, pushed by `apply`/`secrets push`, as
    proposed, or keep them out of `apply` and leave secret installation to a separate verb?
-4. **`apply` and the app**: confirm `apply` never touches containers on compose (only host
-   files, timers, storage), unlike quadlet where it restarts changed units.
+4. **`apply` and the app**: `apply` never touches app containers on compose, but the Zabbix
+   agent is a long-running `docker run` under a systemd unit and only re-reads its env file on
+   restart, so `apply` must restart that unit and changed timers (backup services are
+   oneshot, no restart). Proposal: restart only those, and list them in `--dry-run`.
+   Undecided: automatic or opt-in.
 5. **Staleness check on bare `dk <env>`**: refuse, warn, or ignore for compose?
-6. **Where it lives**: new `compose_render/` package beside `fcos/`, or move shared pieces
-   out of `fcos/` first (the name is already wrong for a quadlet-on-Debian world, see
-   TOOLING_2 decision 4)?
+6. **Where it lives** (decided): new `compose_render/` package beside `fcos/`. No move-first
+   PR. The apply-target seam goes into `fcos/host.py` in slice 1 and `compose_render/` imports
+   the neutral pieces (`settings.runtime_of`, `render.generated_dir`/`compare_render`/
+   `write_render`, `host.Host`, the plan/describe code) from `fcos/` where they are. Once a
+   second consumer exists, a mechanical rename out of `fcos/` can follow with re-export
+   shims; the cycles through `fcos/cli.py` and the 16 test files importing `fcos` are why it
+   isn't done first.
 7. **Size/timing**: TOOLING_2 says M7 "may follow 2.0". Keep it after the 2.0.0 merge, or
    land slices 1–2 in a 2.0 beta so catalpa_bero's compose prod gets reviewable backup config?
