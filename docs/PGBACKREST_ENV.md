@@ -42,7 +42,7 @@ files. Two facts remove the need for values in files:
    which the quadlet render already sets.
 
 I have not run this on compose. The quadlet render depends on both facts and has been exercised
-(async archiving included), which is the evidence.
+(async archiving is on by default there), which is the evidence.
 
 ## Design
 
@@ -67,7 +67,7 @@ environment:
 A name with no value forwards the variable from the environment compose runs in (a shell, a
 `.env`, or what dk supplies), and leaves it **unset** in the container when it isn't defined. So
 one compose file serves an env with backups and one without, with no overlay file and no
-`${VAR:-}` (which would set an empty value, and pgBackRest rejects an empty option). A plain
+`${VAR:-}` (which would set an empty value, and I expect pgBackRest to reject an empty option; to confirm). A plain
 `docker compose up` with none of them runs a database that doesn't archive, as now.
 
 **Project `db` image (entrypoint).** The entrypoint (already project-owned, in
@@ -114,7 +114,7 @@ them up (or ignore them) once nothing mounts them.
 ## Trade-offs
 
 - **A change to any variable recreates `db`.** Today a rotated S3 key or a changed tuning value
-  takes effect without restarting Postgres, because pgBackRest rereads the files. With variables,
+  takes effect without restarting Postgres, because pgBackRest rereads its files on each run (my understanding; to confirm for the async archive process). With variables,
   `compose up` recreates the container, which is a brief database restart. Rotating the key is
   rare and tuning rarer. dk can say so before it does.
 - **Values show in `docker inspect`.** They also sit in a volume file readable by anything with
