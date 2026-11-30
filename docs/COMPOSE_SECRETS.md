@@ -78,7 +78,7 @@ rule ("resolve without this credential and expect compose to refuse", `required_
 longer works, because `config` doesn't refuse for a missing secret source (tested); the probe has
 to become `up --dry-run` or a check of the resolved `secrets:` instead.
 
-**Zabbix and restic on rendered compose hosts (slices 2-3).** The agent's `--env-file` puts the PSK
+**Zabbix and restic on rendered compose hosts (M7, catalpa-workspace-tooling#260 and #261).** The agent's `--env-file` puts the PSK
 in `Config.Env`. The agent image takes a PSK file (`ZBX_TLSPSKFILE`; to confirm), so the pushed
 `zabbix-agent2.secret.env` could become a pushed `zabbix-agent2.psk` mounted read-only, with only the
 non-secret identity in the env file. Restic reads `RESTIC_PASSWORD_FILE` and `RESTIC_REPOSITORY_FILE`

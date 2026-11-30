@@ -1,7 +1,8 @@
 # pgBackRest settings as environment variables on compose (design draft)
 
-Status: draft for review, nothing built. Follows from [M7_COMPOSE_RENDER.md](M7_COMPOSE_RENDER.md)
-(slice 4b: `db init` has nothing to render) and from the question of how well a rendered compose
+Status: draft for review, nothing built. Follows from the M7 rendered-compose-host work (the design is
+`docs/M7_COMPOSE_RENDER.md` once catalpa-workspace-tooling#259 merges; its slice 4b found that `db init`
+has nothing to render) and from the question of how well a rendered compose
 env serves a partner who keeps some, all or none of our tooling.
 
 ## Problem
@@ -18,7 +19,7 @@ credentials with a one-off container:
   `archive_command = 'pgbackrest --stanza=<name> archive-push %p'`.
 
 So plain `docker compose up` starts a database with **no archiving and no repository**, and the
-rendered backup units (M7 slice 2) have nothing to run against. A partner who keeps the units
+rendered backup units (M7, catalpa-workspace-tooling#260) have nothing to run against. A partner who keeps the units
 but not dk gets a half-working backup. The restic side has no such problem: its settings are
 in the unit's env files.
 
@@ -103,7 +104,7 @@ does, instead of a conf volume.
 
 **Partner, none of our tooling.** Set the variables you want in `.env`; leave them out for no
 backups. **Partner, backups only.** The same, plus the rendered units and scripts (which
-need only the env files, as in slice 2). **All.** As today, through dk.
+need only the env files, as in the M7 backup render). **All.** As today, through dk.
 
 ## What changes in dk
 
@@ -145,7 +146,7 @@ them up (or ignore them) once nothing mounts them.
 
 ## Alternatives
 
-- **Rendered host files, bind-mounted (the M7 pattern).** Commit the non-secret tuning and the
+- **Rendered host files, bind-mounted (the M7 rendered-host pattern).** Commit the non-secret tuning and the
   Postgres archive file as rendered files under `/etc/<project>/`, push a root-only secret conf file,
   and bind-mount them. A rotated key then needs no recreation. It puts absolute host paths in
   `compose.yaml` (the principle is that compose carries no deploy-target specifics) and a plain
@@ -177,5 +178,5 @@ On a throwaway compose host (or a local stack with a MinIO repository):
    as they update, or does dk need to cope with a project that hasn't yet (both modes at once)?
 3. **Drop the two conf volumes** from `compose.yaml` in the same change, or keep them, unused, for one
    release?
-4. **Order against slice 5.** This is the larger piece of work; slice 5 (docs, `--adopt`)
+4. **Order against the rest of M7.** This is the larger piece of work; M7's remaining docs slice (`--adopt`)
    doesn't depend on it.
