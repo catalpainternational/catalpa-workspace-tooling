@@ -1,0 +1,184 @@
+# pgBackRest settings as environment variables on compose (design draft)
+
+Status: draft for review, nothing built. Follows from the M7 rendered-compose-host work (the design is
+`docs/M7_COMPOSE_RENDER.md` once catalpa-workspace-tooling#259 merges; its slice 4b found that `db init`
+has nothing to render) and from the question of how well a rendered compose
+env serves a partner who keeps some, all or none of our tooling.
+
+## Problem
+
+On a compose env, pgBackRest's configuration is **written by dk, into Docker volumes, on every
+`up`**. `compose.yaml` mounts two named volumes into the `db` service (`postgres_conf` at
+`/etc/postgresql/conf.d`, `pgbackrest_conf` at `/etc/pgbackrest/conf.d`), and
+`materialize_configs` (run by every `dk <env>` that does an `up`) fills them from the
+credentials with a one-off container:
+
+- `pgbackrest_conf/50-managed.conf`: repository settings (bucket, path, **S3 key and secret**),
+  the stanza and its `pg1-path`, tuning.
+- `postgres_conf/30-pgbackrest-archive.conf`: `wal_level`, `archive_mode`,
+  `archive_command = 'pgbackrest --stanza=<name> archive-push %p'`.
+
+So plain `docker compose up` starts a database with **no archiving and no repository**, and the
+rendered backup units (M7, catalpa-workspace-tooling#260) have nothing to run against. A partner who keeps the units
+but not dk gets a half-working backup. The restic side has no such problem: its settings are
+in the unit's env files.
+
+A rendered quadlet host doesn't use volumes for this. It passes every `pgbr_s3_write_*`
+credential to `db` as the matching `PGBACKREST_*` variable (a Podman secret) and keeps only tuning
+in two files (`fcos/backups.py`). That path has run backups, a restore and a cutover rehearsal.
+
+## Why files were needed on compose (and why they may not be now)
+
+PostgreSQL reads `archive_mode` and `archive_command` from its configuration, not from the
+environment, and the pgBackRest repository settings are secret. The compose tooling put both in
+files. Two facts remove the need for values in files:
+
+1. **`archive_command` inherits the server's environment.** `postgres` runs it as a child, so
+   `pgbackrest` sees the container's `PGBACKREST_*` variables. The Postgres file then holds no
+   value at all: it is the same three lines on every env.
+2. **The stanza is an option like any other.** pgBackRest takes any option as
+   `PGBACKREST_<OPTION>` (`fcos/backups.py` maps `STANZA` to `stanza` this way). With
+   `PGBACKREST_STANZA` set, `archive_command` is `pgbackrest archive-push %p`, with no
+   `--stanza=` to template. `pg1-path`, which is a stanza option, is `PGBACKREST_PG1_PATH`,
+   which the quadlet render already sets.
+
+I have not run this on compose. The quadlet render depends on both facts and has been exercised
+(async archiving is on by default there), which is the evidence.
+
+## Design
+
+**Where settings come from.** (This follows catalpa-workspace-tooling#149: secrets as files, not
+environment variables.) Non-secret settings are `PGBACKREST_*` variables on the `db` service,
+pgBackRest's own documented names, so a partner needs nothing from us to know them. The two
+secret options (`PGBACKREST_REPO1_S3_KEY` and `_KEY_SECRET`) are **not** variables: they are
+Compose secrets (see [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md)), so they never reach
+`Config.Env`, `docker inspect` or any process environment: the entrypoint writes them to a config
+file pgBackRest reads, and nothing exports them.
+
+**Project `compose.yaml`.** The `db` service lists the non-secret variables as pass-through entries
+and mounts the two secrets:
+
+```yaml
+environment:
+  - PGBACKREST_STANZA
+  - PGBACKREST_REPO1_S3_BUCKET
+  - PGBACKREST_REPO1_S3_REGION
+  - PGBACKREST_REPO1_S3_ENDPOINT
+  - PGBACKREST_REPO1_PATH
+  # tuning: PGBACKREST_PROCESS_MAX, _ARCHIVE_ASYNC, _REPO1_BUNDLE, _REPO1_BLOCK,
+  # _REPO1_RETENTION_FULL(_TYPE), _COMPRESS_LEVEL, _START_FAST, _REPO1_STORAGE_CA_FILE
+secrets: [pgbackrest_s3_key, pgbackrest_s3_key_secret]
+```
+
+A name with no value forwards the variable from the environment compose runs in (a shell, a
+`.env`, or what dk supplies), and leaves it **unset** in the container when it isn't defined
+(tested with Compose 5.6.0: the name is listed bare in `Config.Env` and absent from the process
+environment). So one compose file serves an env with backups and one without, with no overlay and no
+`${VAR:-}`, which would set an empty value (and I expect pgBackRest to reject an empty option; to
+confirm). A plain `docker compose up` with none of them runs a database that doesn't archive, as now.
+
+**Project `db` image (entrypoint).** The entrypoint (already project-owned, in
+`bero/docker/postgres/`), when `PGBACKREST_STANZA` is set:
+
+1. writes `wal_level = replica`, `archive_mode = on`, `archive_command = 'pgbackrest archive-push %p'`
+   into `/etc/postgresql/conf.d` inside the container;
+2. writes `/etc/pgbackrest/conf.d/10-secret.conf` (mode 0600, owner postgres) with
+   `repo1-s3-key` and `repo1-s3-key-secret`, read from `/run/secrets/`;
+3. exports `PGBACKREST_PG1_PATH` from `PGDATA`.
+
+The secrets are written to a **config file**, not exported as variables, on purpose: the backup units
+and the Zabbix item run `docker exec db pgbackrest …`, and `docker exec` starts from the container's
+configured environment, not from variables an entrypoint exported afterwards. A file under
+`conf.d` is read by every `pgbackrest` process however it is started (`archive_command`,
+`exec`, a one-off). The file lives in the container's writable layer, not in a volume, and is
+rewritten on each start. The two named volumes go away. The image's own
+`/etc/pgbackrest/pgbackrest.conf` keeps the paths it already sets (lock, log, spool, CA bundle).
+
+**dk (all-tooling path).** dk maps `info.yaml` tuning and the non-secret credentials to the same
+variables in the process environment it gives compose, and the two secret credentials to the secrets'
+source variables (the `_PGBR_OPTION` table used by the quadlet render). `up` no longer
+materializes anything. `backups: [db]` still decides what an env does; the credentials still have
+to match it.
+
+**Read mode (`restore_from`).** Unchanged in spirit: `db` never gets the read keys. The restore's
+one-off container gets them as `PGBACKREST_*`, as the quadlet render's `restore_spec` already
+does, instead of a conf volume.
+
+**Partner, none of our tooling.** Set the variables you want in `.env`; leave them out for no
+backups. **Partner, backups only.** The same, plus the rendered units and scripts (which
+need only the env files, as in the M7 backup render). **All.** As today, through dk.
+
+## What changes in dk
+
+The conf-volume machinery is the bulk of it: `materialize_configs`, `volume_names`,
+`render_pgbackrest_ini`, `ensure_pgbackrest_conf_before_restore`,
+`pgbackrest_managed_conf_materialized`, `read_managed_pgbackrest_repo_settings`,
+`describe_pgbackrest_conf_status`, the conf volumes in `ensure_volumes` / `wipe` / worktree seeding,
+and `db configure verify`, which reads the managed file today and would read the container's
+environment. By a rough count, 34 source and 51 test references to `pgbackrest_conf` alone;
+I haven't scoped it past that.
+
+## Migration
+
+pgBackRest documents precedence as command line, then environment, then config file (to confirm
+on the version we run). If so, an existing host is safe to move in either order: with the new
+variables set, the old `50-managed.conf` in the volume is overridden, and the stale file can be
+removed later. The Postgres side needs more care: the old `30-pgbackrest-archive.conf` sets
+`archive_command` with `--stanza=`, and the entrypoint's file would set it too. Drop the volume mount
+in the same release that adds the entrypoint change, so only one of them is in `conf.d`.
+Removing the volumes from `compose.yaml` leaves them behind on existing hosts; `dk` would clean
+them up (or ignore them) once nothing mounts them.
+
+## Trade-offs
+
+- **A change to any variable recreates `db`.** Today a rotated S3 key or a changed tuning value
+  takes effect without restarting Postgres, because pgBackRest rereads its files on each run (my understanding; to confirm for the async archive process). With variables,
+  `compose up` recreates the container, which is a brief database restart. Rotating the key is
+  rare and tuning rarer. dk can say so before it does.
+- **Secrets stay out of `docker inspect`** (the design above). Settings that are not secret (bucket,
+  region, endpoint, path, stanza, tuning) do show there, as plain `PGBACKREST_*` values. Had the
+  secrets been variables too, the repository's write key (which can overwrite or delete backups) would
+  show to anyone with docker access, which is a step back from the volume file; hence the file.
+  Root on the host can still read the file and the process environment.
+- **The project's image and compose change.** The entrypoint and the `db` service are in the Bero base
+  (`bero/docker`) shared by projects; each one takes the change when it updates. A project
+  with its own `db` image needs the same entrypoint logic.
+- **One mechanism instead of two.** Compose and quadlet then configure pgBackRest the same way,
+  and `fcos/backups.py` and the compose path can share their option table.
+
+## Alternatives
+
+- **Rendered host files, bind-mounted (the M7 rendered-host pattern).** Commit the non-secret tuning and the
+  Postgres archive file as rendered files under `/etc/<project>/`, push a root-only secret conf file,
+  and bind-mount them. A rotated key then needs no recreation. It puts absolute host paths in
+  `compose.yaml` (the principle is that compose carries no deploy-target specifics) and a plain
+  `docker compose up` on a laptop fails on the missing files unless the mounts live in an
+  overlay. It also leaves a partner installing files by hand.
+- **Leave it, and document that backups need dk.** Cheapest, and honest about today's coupling,
+  but it fails the handover goal for the one backup the database needs.
+
+## Verify before building
+
+On a throwaway compose host (or a local stack with a MinIO repository):
+
+1. `PGBACKREST_*` only, no conf file: `stanza-create`, a backup, and `archive-push` from
+   `archive_command` with `archive-async=y`, through the entrypoint-written Postgres file.
+2. `docker exec` runs of `pgbackrest` inherit the variables (the units rely on it).
+3. A pass-through name with no value leaves the variable unset in the container, so a db with no
+   backups starts and doesn't archive.
+4. The precedence claim, with an old `50-managed.conf` present.
+5. How long `db` is down when `compose up` recreates it after a variable changes.
+6. The entrypoint-written `10-secret.conf` is read by `archive_command`, by `docker exec db
+   pgbackrest …` and by a one-off container, and an `archive-async` spool process started before a
+   key rotation picks up the new key (or is restarted by the recreate).
+
+## Open questions
+
+1. **Is the recreate-on-change cost acceptable** for a production database, with dk warning
+   first? (With secrets as files, a rotated key also recreates `db`: the secret's content changes.)
+2. **Where does the entrypoint change live?** In the Bero base only, with other projects taking it
+   as they update, or does dk need to cope with a project that hasn't yet (both modes at once)?
+3. **Drop the two conf volumes** from `compose.yaml` in the same change, or keep them, unused, for one
+   release?
+4. **Order against the rest of M7.** This is the larger piece of work; M7's remaining docs slice (`--adopt`)
+   doesn't depend on it.
