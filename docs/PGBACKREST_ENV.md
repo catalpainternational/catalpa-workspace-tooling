@@ -47,11 +47,13 @@ I have not run this on compose. The quadlet render depends on both facts and has
 
 ## Design
 
-**Where settings come from.** Non-secret settings are `PGBACKREST_*` variables on the `db` service,
+**Where settings come from.** (This follows catalpa-workspace-tooling#149: secrets as files, not
+environment variables.) Non-secret settings are `PGBACKREST_*` variables on the `db` service,
 pgBackRest's own documented names, so a partner needs nothing from us to know them. The two
 secret options (`PGBACKREST_REPO1_S3_KEY` and `_KEY_SECRET`) are **not** variables: they are
 Compose secrets (see [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md)), so they never reach
-`Config.Env` or `docker inspect`.
+`Config.Env`, `docker inspect` or any process environment: the entrypoint writes them to a config
+file pgBackRest reads, and nothing exports them.
 
 **Project `compose.yaml`.** The `db` service lists the non-secret variables as pass-through entries
 and mounts the two secrets:
