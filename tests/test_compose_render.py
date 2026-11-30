@@ -53,7 +53,7 @@ def test_render_enabled() -> None:
 def test_manifest_holds_the_storage_section(config) -> None:
     files = render_compose_env(config, "prod").files
     manifest = json.loads(files["manifest.json"])
-    assert manifest["runtime"] == "compose" and manifest["install"] == []
+    assert manifest["runtime"] == "compose" and [i["file"] for i in manifest["install"]] == ["manifest.json"]
     vol = manifest["storage"]["volumes"]["caddy_data"]
     assert vol == {"path": "/srv/caddy", "digitalocean": {"size_gib": 5, "filesystem": "ext4"}}
 
@@ -72,10 +72,10 @@ def test_render_then_check(config, capsys) -> None:
     assert "differs from a fresh render" in capsys.readouterr().err
 
 
-def test_diff_and_apply_say_they_are_not_built(config, capsys) -> None:
+def test_host_commands_wait_for_a_committed_render(config, capsys) -> None:
     for command in ("diff", "apply"):
-        assert handle(ns(command), config, "prod") == 2
-    assert "isn't built yet" in capsys.readouterr().err
+        assert handle(ns(command), config, "prod") == 1
+    assert "not touching the host until the render is committed" in capsys.readouterr().err
 
 
 def test_routed_from_the_env_command(config, capsys) -> None:
@@ -88,9 +88,139 @@ def test_routed_from_the_env_command(config, capsys) -> None:
 
     assert run("prod", "render") == 0
     assert run("prod", "check") == 0
-    assert run("prod", "apply") == 2
-    assert "isn't built yet" in capsys.readouterr().err
+    assert run("prod", "apply") == 1  # no ssh docker_host in this fixture: refused before the host
+    capsys.readouterr()
     info = config.deploy_envs_dir / "prod" / "info.yaml"
     info.write_text("name: prod\nrender: maybe\n", encoding="utf-8")
     assert run("prod", "check") == 1
     assert "true or false" in capsys.readouterr().err
+
+
+# --- Slice 2: the backup files ---------------------------------------------------------------
+
+import shutil  # noqa: E402
+
+from catalpa_tooling.compose_render import host as ch  # noqa: E402
+from catalpa_tooling.compose_render.backups import secret_env_text  # noqa: E402
+
+BERO = Path(__file__).resolve().parent / "fixtures" / "fcos" / "bero"
+
+
+@pytest.fixture
+def bero(tmp_path: Path):
+    root = tmp_path / "bero"
+    shutil.copytree(BERO, root, ignore=shutil.ignore_patterns("expected"))
+    info = root / "docker" / "envs" / "staging" / "info.yaml"
+    text = info.read_text(encoding="utf-8").replace("runtime: quadlet\n", "render: true\n")
+    text = text.split("fcos:\n")[0] + "backups: [db, files]\n"
+    text = text.replace("monitoring: zabbix\n", "")
+    info.write_text(text, encoding="utf-8")
+    return load_project_config(root)
+
+
+def test_backups_are_rendered_as_files(bero) -> None:
+    files = render_compose_env(bero, "staging").files
+    manifest = json.loads(files["manifest.json"])
+    dests = {i["dest"] for i in manifest["install"]}
+    assert "/etc/systemd/system/bero_shape-pgbackrest-backup-full.timer" in dests
+    assert "/etc/systemd/system/bero_shape-restic-files-backup.service" in dests
+    assert any(d.endswith("/pgbackrest-backup.sh") for d in dests)
+    assert manifest["timers"] == [
+        "bero_shape-pgbackrest-backup-full.timer",
+        "bero_shape-pgbackrest-backup-incr.timer",
+        "bero_shape-restic-files-backup.timer",
+    ]
+    assert sorted(v["kind"] for v in manifest["secret_files"].values()) == ["pgbackrest", "restic"]
+    assert all(v["mode"] == "0600" for v in manifest["secret_files"].values())
+    service = files["systemd/bero_shape-pgbackrest-backup-full.service"]
+    assert "EnvironmentFile=-/etc/bero_shape/pgbackrest-backup.secret.env" in service
+    assert "PGBR_DB_CONTAINER=bero_shape-db-1" in files["env/pgbackrest-backup.env"]
+    env_files = "".join(v for k, v in files.items() if k.startswith("env/"))  # unit comments name them
+    assert "RESTIC_PASSWORD" not in env_files and "RESTIC_REPOSITORY" not in env_files
+    assert "PGBR_STANZA" not in env_files
+
+
+def test_secret_env_text_needs_the_credentials() -> None:
+    text, problems = secret_env_text("pgbackrest", {"pgbr_s3_write_stanza": "app"})
+    assert problems == [] and "PGBR_STANZA=app" in text
+    _t, problems = secret_env_text("pgbackrest", {})
+    assert "stanza" in problems[0]
+    _t, problems = secret_env_text("restic", {"restic_write_repository": "s3:x"})
+    assert "restic_password" in problems[0]
+    text, problems = secret_env_text("restic", {"restic_write_repository": "s3:x", "restic_write_password": "pw"})
+    assert problems == [] and "RESTIC_REPOSITORY=s3:x" in text
+    _t, problems = secret_env_text("pgbackrest", {"pgbr_s3_write_stanza": "a\nb"})
+    assert "line break" in problems[0]
+
+
+def _committed(bero) -> ch.Committed:
+    render = render_compose_env(bero, "staging")
+    gen = generated_dir(bero, "staging")
+    from catalpa_tooling.fcos.render import write_render
+
+    write_render(gen, render.files)
+    return ch.load_committed(gen)
+
+
+def test_plan_on_an_empty_host_then_in_sync(bero) -> None:
+    c = _committed(bero)
+    empty = ch.parse_state("")
+    plan = ch.make_plan(c, empty)
+    assert len(plan.changes) == len(c.manifest["install"])
+    assert len(plan.links) == 3 and len(plan.secrets_missing) == 2
+    # A host that has everything.
+    state = ch.HostState(
+        files={
+            e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
+            for e in c.manifest["install"]
+        },
+        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        links=dict(ch._timer_links(c)),
+    )
+    plan = ch.make_plan(c, state)
+    assert plan.files_in_sync and plan.secrets_in_sync
+
+
+def test_plan_removes_files_a_render_dropped_and_restarts_changed_timers(bero) -> None:
+    c = _committed(bero)
+    state = ch.HostState(
+        files={
+            e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
+            for e in c.manifest["install"]
+        },
+        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        links=dict(ch._timer_links(c)),
+    )
+    timer = "/etc/systemd/system/bero_shape-restic-files-backup.timer"
+    old = state.files[timer]
+    state.files[timer] = ch.HostFile(mode=old.mode, owner="root", text=old.text + "OnBootSec=5min\n")
+    old_manifest = json.loads(state.files[c.manifest_dest].text)
+    old_manifest["install"].append({"dest": "/etc/systemd/system/old.timer"})
+    state.files[c.manifest_dest] = ch.HostFile(mode=0o644, owner="root", text=json.dumps(old_manifest))
+    plan = ch.make_plan(c, state)
+    assert plan.remove == ["/etc/systemd/system/old.timer"]
+    r = ch.restarts_for(c, plan)
+    assert r.timers == ["bero_shape-restic-files-backup.timer"] and r.reload
+    script = ch.apply_script(c, plan, r)
+    assert "systemctl disable --now old.timer" in script and "rm -f /etc/systemd/system/old.timer" in script
+    assert "systemctl daemon-reload" in script
+    assert "systemctl restart bero_shape-restic-files-backup.timer" in script
+    assert "enable --now" not in script
+    assert "docker" not in script  # never touches the app's containers
+
+
+def test_a_new_host_enables_its_timers(bero) -> None:
+    c = _committed(bero)
+    plan = ch.make_plan(c, ch.parse_state(""))
+    script = ch.apply_script(c, plan, ch.restarts_for(c, plan))
+    assert "systemctl enable --now bero_shape-pgbackrest-backup-full.timer" in script
+
+
+def test_install_systemd_is_refused_with_render_on(bero, capsys) -> None:
+    from types import SimpleNamespace
+
+    from catalpa_tooling import compose_backups
+
+    b = SimpleNamespace(config=bero, env_name="staging")
+    rc = compose_backups._install_systemd(b, SimpleNamespace(), dry_run=False, only="pgbackrest")
+    assert rc == 2 and "render: true" in capsys.readouterr().err

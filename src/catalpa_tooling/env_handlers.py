@@ -416,10 +416,12 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     except RenderSettingError as exc:
         print(f"{info_path}: {exc}", file=sys.stderr)
         return 1
-    if compose_rendered and env_command in ("render", "check", "diff", "apply"):
+    if compose_rendered:
         from catalpa_tooling.compose_render.cli import handle as handle_compose_render
+        from catalpa_tooling.compose_render.cli import is_compose_render_command
 
-        return handle_compose_render(ns, config, env_name)
+        if is_compose_render_command(ns):
+            return handle_compose_render(ns, config, env_name)
     from catalpa_tooling.fcos.cli import route as route_rendered_host
 
     rc = route_rendered_host(ns, config, env_name, runtime)
