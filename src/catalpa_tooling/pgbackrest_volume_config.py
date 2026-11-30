@@ -963,7 +963,7 @@ def ensure_postgres_data_volume(
 ) -> int:
     """Create the stack PGDATA named volume if missing (``docker volume create``). Idempotent.
 
-    Used by ``bkp_db restore`` so ``docker compose run db`` has a mount target for PGDATA.
+    Used by ``db restore`` so ``docker compose run db`` has a mount target for PGDATA.
     Uses the same ``DOCKER_HOST`` as ``ensure_volumes`` and other deploy volume ops.
     """
     volume_hosts = volume_hosts or {}
@@ -1273,7 +1273,7 @@ def stanza_create_allowed(env: dict[str, str]) -> bool:
 
 
 def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
-    """Preflight for ``bkp_db configure verify``: ``pgbackrest version`` against the conf volume.
+    """Preflight for ``db configure verify``: ``pgbackrest version`` against the conf volume.
 
     Online ``pgbackrest check`` requires a running PostgreSQL and must run in the ``db`` container
     (see ``run_configure_verify_online_check`` in ``pgbackrest_db``); a throwaway ``docker run``
@@ -1459,7 +1459,7 @@ def run_pgbackrest_stanza_create(
         log(
             "pgBackRest stanza-create: PostgreSQL PGDATA is missing or not initialized "
             f"(no global/pg_control in Docker volume {vol_data!r}). "
-            "Run `dk <env> bkp_db init` or `dk <env> bkp_db configure stanza-create` "
+            "Run `dk <env> db init` or `dk <env> db configure stanza-create` "
             "(starts `db` automatically), or `dk <env> compose up -d db` then retry."
         )
         return 1

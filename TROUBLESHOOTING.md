@@ -127,7 +127,7 @@ uv run dk <env> db restore --file docker/dumps/app.custom   # app DB only
 uv run dk <env> db restore --dumps
 ```
 
-`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#bkp_db-subcommands).
+`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#db-subcommands).
 
 **Media.** Ansible restic snapshots store host paths (e.g. `/var/www/app/public/media`). `files restore` filters `--path /backup/<volume>` (or `ops.restic.backup_path`), so those snapshots miss, extract under the old prefix, and need a second full-size staging volume — a metadata failure then discards the extract. Copy the live tree instead:
 
@@ -236,7 +236,7 @@ Manual check on the host: `docker info --format '{{.LoggingDriver}}'`, `cat /etc
 | ------------------------------------------------------------------------------------------ | -------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                                                             | First local run, droplet create, first deploy      |
 | [README.md](README.md)                                                                     | Completion, DO/GHCR scopes, `site_origin`, storage |
-| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db` / `bkp_db`, S3 keys, `pg1_path`, stanza       |
+| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db`, S3 keys, `pg1_path`, stanza       |
 | [README_RESTIC.md](README_RESTIC.md)                                                       | Media file backups                                 |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                                                     | Timers and host env files                          |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)                                                 | Private Garage / CA / `DOCKER_ADD_HOST`            |

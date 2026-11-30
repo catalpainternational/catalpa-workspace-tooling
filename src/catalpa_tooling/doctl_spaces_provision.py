@@ -1,4 +1,4 @@
-"""Auto-provision DigitalOcean Spaces credentials for ``bkp_db`` / ``bkp_files``."""
+"""Auto-provision DigitalOcean Spaces credentials for ``db`` / ``files``."""
 
 from __future__ import annotations
 
@@ -183,7 +183,7 @@ def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackup
 
 
 def needs_pgbr_write(sub: str, tail: list[str]) -> bool:
-    """True when a ``bkp_db`` subcommand should auto-provision WRITE-mode S3 credentials.
+    """True when a ``db`` subcommand should auto-provision WRITE-mode S3 credentials.
 
     Restore and ``configure verify`` accept READ-mode credentials (``pgbr_s3_read_*``);
   they must not trigger Spaces bucket creation.

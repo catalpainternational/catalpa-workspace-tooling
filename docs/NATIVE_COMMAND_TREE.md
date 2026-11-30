@@ -98,7 +98,7 @@ native:
 | `-o`, `--output` | `paths.fetch_db_dump` | Custom-format dump path |
 | `--env` | `native.fetch_media.dk_env` | Passed to `fetch_db.sh` as `FETCH_DK_ENV` |
 
-Requires `uv`, `bash`, and network/SSH access to the remote stack (same as `dk <env> bkp_db pgdump`).
+Requires `uv`, `bash`, and network/SSH access to the remote stack (same as `dk <env> db pgdump`).
 
 ## `fetch media`
 

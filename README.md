@@ -212,7 +212,7 @@ Create a [personal access token](https://docs.digitalocean.com/reference/api/cre
 | `dk <env> host create` (DNS sync after droplet create)                    | above, plus `domain:write` (or granular domain record create/update)                                                                                                                                                      |
 | `dk <env> host create` (the droplet's cloud firewall `dk-<droplet>`)  | above, plus `firewall:read`, `firewall:create`, `firewall:update` (add a droplet to an existing one); none with `digitalocean.firewall: false` |
 | `dk <env> host destroy`                                                   | above, plus `droplet:delete`, `droplet:update` (the shutdown action before the delete), `block_storage:delete`, `block_storage_action:create` (detach), domain record delete (`domain:write`, or the granular delete scope), and `firewall:read` + `firewall:delete` for the droplet's `dk-<droplet>` firewall (without them it's left, with a note) |
-| `dk <env> bkp_db` / `bkp_files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
+| `dk <env> db` / `files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
 
 `droplet:read`, `droplet:create`, and domain/spaces scopes require companion read scopes (`regions:read`, `sizes:read`, `actions:read`, `image:read`, etc.); the [custom scopes picker](https://cloud.digitalocean.com/account/api/tokens) adds these when you select those scopes. See [Scopes for API tokens](https://docs.digitalocean.com/reference/api/scopes/) for the full list.
 
@@ -280,7 +280,7 @@ Topic guides (run `dk <env> …` from the application repo root):
 
 | Topic                                  | Guide                                        |
 | -------------------------------------- | -------------------------------------------- |
-| pgBackRest (S3, `bkp_db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
+| pgBackRest (S3, `db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
 | Restic (media files, `bkp_files`)      | [README_RESTIC.md](README_RESTIC.md)         |
 | Closed-DC Garage backup (`dc-backup`)  | [README_DC_BACKUP.md](README_DC_BACKUP.md)   |
 | Systemd timers on deploy hosts         | [README_SYSTEMD.md](README_SYSTEMD.md)       |
@@ -370,7 +370,7 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |
 | [docs/TYPER_MIGRATION.md](docs/TYPER_MIGRATION.md)       | Typer migration audit and low-risk refactor targets                                             |
-| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `bkp_db`                                           |
+| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `db`                                           |
 | [README_RESTIC.md](README_RESTIC.md)                     | `restic_*` credentials, `bkp_files`                                                             |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)               | `DOCKER_ADD_HOST` / `DC_BACKUP_CA_FILE`, `dc_backup_docker_host`, `dk dc-backup`                |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                   | `ops.systemd_units`, `install-systemd` on deploy hosts                                          |
