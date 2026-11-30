@@ -74,15 +74,15 @@ room for per-target renders):
    a database action (`db configure stanza-create`). So the order for a new rendered compose
    host is: `apply` (directories, units, agent), `secrets push`, `dk <env>` (volumes, configs,
    start), `db configure stanza-create`. Options:
-   - **A. Keep `db init` as it is** (recommended): an idempotent greenfield convenience that
+   - **A. Keep `db init` as it is**: an idempotent greenfield convenience that
      does 1-4 in one go; it writes no host file, so the render doesn't conflict. `db init
      --install-systemd` and `db install-systemd` stay refused.
-   - **B. Refuse `db init`** on a `render: true` env with that sequence as the hint. Matches
+   - **B. Refuse `db init`** (chosen) on a `render: true` env with that sequence as the hint. Matches
      "replacing `db init`" in the milestone, but removes a working shortcut for nothing the
      render does.
 
-   Either way, a first `dk <env>` before `apply` fails on a missing storage directory (the up's
-   path check); on a `render: true` env that error should say "run `dk <env> apply`".
+   A first `dk <env>` before `apply` fails on a missing storage directory (the up's path check);
+   on a `render: true` env that failure now adds "run `dk <env> apply`".
 5. **Docs and UPGRADING_2**: per-command mapping, `--adopt` walkthrough.
 
 Each slice lands on `dev-2.0` as its own PR and is tried through an editable install in a

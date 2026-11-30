@@ -543,3 +543,14 @@ def test_storage_ensure_only_attaches_digitalocean_volumes_with_render_on(bero_s
     assert env_handlers._storage_ensure_rendered(bero_storage, "staging", info, specs, dry_run=False) == 0
     assert list(seen[0]) == ["postgres_data"]  # only the DO-backed entry
     assert "`apply` makes its directories" in capsys.readouterr().err
+
+
+def test_db_init_is_refused_with_render_on(bero, capsys) -> None:
+    from types import SimpleNamespace
+
+    from catalpa_tooling import compose_backups
+
+    b = SimpleNamespace(config=bero, env_name="staging", env={}, ctx=SimpleNamespace(compose_file="c.yml"))
+    assert compose_backups.pgbackrest(b, "init", SimpleNamespace(), dry_run=False) == 2
+    err = capsys.readouterr().err
+    assert "`db init` is refused" in err and "apply" in err and "stanza-create" in err

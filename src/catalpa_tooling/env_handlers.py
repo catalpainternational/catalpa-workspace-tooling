@@ -175,7 +175,7 @@ def _ensure_stack_volumes(
     dry_run: bool = False,
 ) -> int:
     if storage_volumes:
-        return ensure_host_storage(
+        rc = ensure_host_storage(
             config,
             env_name,
             info,
@@ -183,6 +183,13 @@ def _ensure_stack_volumes(
             env_add=env_add,
             dry_run=dry_run,
         )
+        if rc != 0 and info.get("render") is True:
+            print(
+                f"dk {env_name}: `render: true`: `dk {env_name} apply` creates the storage "
+                "directories (run it first on a new host).",
+                file=sys.stderr,
+            )
+        return rc
     return ensure_external_stack_volumes(env_add, dry_run=dry_run, config=config)
 
 
