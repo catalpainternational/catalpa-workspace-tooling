@@ -28,9 +28,13 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
    host starts. *Not rehearsed with a real old host.*
 3. **DNS moves last.** `host create` repoints the env's records the moment it creates the
    droplet, even with `--no-start` (#248). Pre-build with `host create --no-start --no-dns`: no
-   record moves, and give the env an IP `docker_host` so `dk <env> restore` and the other commands
-   reach the new host (a hostname `docker_host` stays where it is). The flip is `dk <env> host --sync-dns` (it lists what it
-   changes first). *Not yet rehearsed* (the rehearsal used temporary origins).
+   record moves. Do it under **its own env name**, not the one that still runs the live compose
+   stack: give that env an IP `docker_host` and it follows the new droplet, so `dk <env> restore`
+   and the other commands reach the new host, while compose prod's commands (final backups,
+   stop, rollback) keep going through their own env. A hostname `docker_host` stays where it is
+   (and then `restore` would reach whatever that name points at). The flip is
+   `dk <env> host --sync-dns` (it lists what it changes first). *Not yet rehearsed* (the
+   rehearsal used temporary origins).
 4. **Every name needs a record.** dk manages records only for `site_origin`,
    `redirect_origins` and `dns_origins` (list the other names there, #246), which `--sync-dns` then flips together.
 5. **Caddy asks for certificates when it starts.** A name that doesn't resolve to the host yet
@@ -53,11 +57,11 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
   new env that replaces it) is a decision for the project. Keep the way back: the compose
   `docker_host` stays reachable until the rollback window ends.
 - Lower the TTL of every live name (here 300 s) a day ahead.
-- **Pre-build the host a day ahead**: `dk <env> host create --no-start`, under temporary origins
-  so no live record moves. It makes the volume, droplet, firewall and secrets, and restores the
+- **Pre-build the host a day ahead**: `dk <env> host create --no-start --no-dns`, so no live
+  record moves (the rehearsal used temporary origins instead, before `--no-dns` existed). It makes the volume, droplet, firewall and secrets, and restores the
   database and media from the repository, then leaves everything stopped: **4 min**
-  (3m58s). *Rehearsed*, with temporary origins. The switch to the live origins (re-render,
-  `apply`) is *not yet*.
+  (3m58s). *Rehearsed*, with temporary origins. Pre-building under the live origins with
+  `--no-dns` is *not yet rehearsed*.
 - Reboot the new host once so it is on the current OS image (the custom image can lag the staged
   update); `dk <env> host` shows it.
 - Read the new env's `check` and `host` output: nothing failed, the volume is mounted.
@@ -75,7 +79,7 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
    **34 s** (media 17 s). *Rehearsed.*
 5. **Start**: `dk <env> host provision`. `db` is healthy once WAL replay ends, then the app:
    **1 min 4 s**. *Rehearsed.*
-6. **Flip DNS** for every live name (rule 4), then `dk <env> restart caddy` (rule 5). *Not yet
+6. **Flip DNS** for every live name with `dk <env> host --sync-dns` (rule 4), then `dk <env> restart caddy` (rule 5). *Not yet
    with live names.*
 7. Check: the app and its media, the admin origin, Metabase with a dashboard showing data,
    `dk <env> db check` (archives WAL on the new timeline), `dk <env> db backup`,
@@ -105,7 +109,7 @@ wait, the flip, and the certificates.
 
 - The real old host: stopping it, its archiving, its rollback.
 - The live names: DNS flip, certificate latency, and TTL behaviour.
-- Switching a pre-built host from temporary to live origins.
+- A pre-build under the live origins with `--no-dns` (the rehearsal used temporary origins).
 - A restore that succeeds but whose app fails to restart (unit tests only).
 - Restoring with the project's post-restore hooks (they weren't enabled for the rehearsal env,
   as prod isn't in their list).

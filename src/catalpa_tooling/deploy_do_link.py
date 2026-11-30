@@ -1038,15 +1038,23 @@ def cmd_env_host(
             from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
 
             _docker_host_ip_replaced(info_path, ip, dry_run=dry_run)
-            if not dry_run:
-                # The name now reaches this droplet: it gets the droplet's keys (a no-op when
-                # `host create` already registered them; skipped when docker_host names an IP).
-                from catalpa_tooling.fcos.host import Host
-                from catalpa_tooling.ssh_known_hosts import alias_known_host, ssh_host_from_docker_host
+            from catalpa_tooling.ssh_known_hosts import alias_known_host, ssh_host_from_docker_host
 
-                name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
-                if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
-                    alias_known_host(name, ip, port=Host(ip).port)
+            name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
+            if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+                if dry_run:
+                    print(f"dry-run: would give {name!r} the SSH host key of {ip}", file=sys.stderr)
+                else:
+                    # The name now reaches this droplet: it gets the droplet's keys (a no-op when
+                    # `host create` already registered them; skipped when docker_host names an IP).
+                    from catalpa_tooling.fcos.host import Host
+
+                    if alias_known_host(name, ip, port=Host(ip).port) != 0:
+                        print(
+                            f"couldn't copy {ip}'s host key to {name!r}; if ssh to {name} reports a "
+                            f"changed key, check it's {ip}'s and run `ssh-keygen -R {name}`.",
+                            file=sys.stderr,
+                        )
         return rc
 
     if verify_dns and not write:
