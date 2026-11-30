@@ -636,3 +636,56 @@ def test_nothing_is_rendered_beside_an_env_with_nothing_to_install(config) -> No
     (bare / "info.yaml").write_text("name: bare\nrender: true\n", encoding="utf-8")
     files = render_compose_env(config, "bare").files
     assert set(files) == {"manifest.json"}
+
+
+_ALPINE = "alpine:3.21"
+_LINUX_SCRIPT = r"""
+set -eu
+mkdir -p /stubs /tmp/active
+cat > /stubs/systemctl <<'STUB'
+#!/bin/sh
+echo "systemctl $*" >> /tmp/calls.log
+case "$1" in
+  is-active) shift; [ "$1" = "--quiet" ] && shift; [ -f "/tmp/active/$1" ] ;;
+  enable) shift; [ "$1" = "--now" ] && shift; touch "/tmp/active/$1" ;;
+esac
+STUB
+printf '#!/bin/sh\n' > /stubs/restorecon; chmod +x /stubs/systemctl /stubs/restorecon
+PATH=/stubs:$PATH; export PATH
+cp -r /render /work && cd /work
+sh install.sh >/dev/null 2>&1
+echo "first: $(grep -c restart /tmp/calls.log || true)"; : > /tmp/calls.log
+sh install.sh >/dev/null 2>&1
+echo "again: $(grep -c restart /tmp/calls.log || true)"; : > /tmp/calls.log
+printf '# drift\nOnBootSec=1\n' >> /etc/systemd/system/bero_shape-restic-files-backup.timer
+printf 'ZBX_LOCAL=mine\nZBX_SERVER_HOST=stale\n' >> /etc/bero_shape/zabbix-agent2.docker.env
+sh install.sh >/dev/null 2>&1
+grep restart /tmp/calls.log | sed 's/^/drift: /'
+grep -c '^ZBX_SERVER_HOST=' /etc/bero_shape/zabbix-agent2.docker.env | sed 's/^/owned lines: /'
+grep -c '^ZBX_LOCAL=mine' /etc/bero_shape/zabbix-agent2.docker.env | sed 's/^/kept lines: /'
+stat -c 'mode %a %U' /etc/bero_shape/zabbix-agent2.docker.env /opt/bero_shape/pgbackrest-backup.sh
+"""
+
+
+@pytest.mark.skipif(
+    subprocess.run(["docker", "image", "inspect", _ALPINE], capture_output=True).returncode != 0
+    if shutil.which("docker")
+    else True,
+    reason=f"needs docker and the local {_ALPINE} image (never pulled by the tests)",
+)
+def test_install_sh_as_root_on_linux_with_systemctl_stubbed(bero_storage, tmp_path) -> None:
+    render = _render_dir(bero_storage, tmp_path)
+    script = tmp_path / "t.sh"
+    script.write_text(_LINUX_SCRIPT, encoding="utf-8")
+    out = subprocess.run(
+        ["docker", "run", "--rm", "--pull=never", "-v", f"{render}:/render:ro", "-v", f"{script}:/t.sh:ro", _ALPINE, "sh", "/t.sh"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    assert "first: 0" in out and "again: 0" in out  # a new unit is started by enable --now, not restarted
+    drift = [ln for ln in out if ln.startswith("drift: ")]
+    assert sorted(drift) == [
+        "drift: systemctl restart bero_shape-restic-files-backup.timer",
+        "drift: systemctl restart bero_shape-zabbix-agent2.service",
+    ]
+    assert "owned lines: 1" in out and "kept lines: 1" in out
+    assert "mode 600 root" in out and "mode 755 root" in out

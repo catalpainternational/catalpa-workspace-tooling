@@ -114,16 +114,20 @@ def install_script(manifest: dict) -> str:
             'if [ -z "$D" ] && command -v systemctl >/dev/null 2>&1; then',
             "  systemctl daemon-reload",
         ]
-        for unit in [*timers, *services]:
-            lines.append(f"  systemctl enable --now {q(unit)}")
         reads = manifest.get("service_files") or {}
-        for unit in timers:
-            dest = f"/etc/systemd/system/{unit}"
-            lines.append(f'  case "$changed " in *" {dest} "*) systemctl restart {q(unit)} ;; esac')
-        for unit in services:
-            paths = [f"/etc/systemd/system/{unit}", *reads.get(unit, [])]
+        for unit in [*timers, *services]:
+            paths = (
+                [f"/etc/systemd/system/{unit}"]
+                if unit in timers
+                else [f"/etc/systemd/system/{unit}", *reads.get(unit, [])]
+            )
             alts = "|".join(f'*" {p} "*' for p in paths)
-            lines.append(f'  case "$changed " in {alts}) systemctl restart {q(unit)} ;; esac')
+            # Restart only a unit that was already running: a new one is started by `enable --now`.
+            lines += [
+                f"  a=0; systemctl is-active --quiet {q(unit)} && a=1",
+                f"  systemctl enable --now {q(unit)}",
+                f'  if [ "$a" = 1 ]; then case "$changed " in {alts}) systemctl restart {q(unit)} ;; esac; fi',
+            ]
         lines.append("fi")
     if secrets:
         lines.append('[ "$missing" = 0 ] || echo "Some secret files are missing: see above." >&2')
