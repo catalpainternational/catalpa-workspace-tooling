@@ -224,3 +224,15 @@ def test_install_systemd_is_refused_with_render_on(bero, capsys) -> None:
     b = SimpleNamespace(config=bero, env_name="staging")
     rc = compose_backups._install_systemd(b, SimpleNamespace(), dry_run=False, only="pgbackrest")
     assert rc == 2 and "render: true" in capsys.readouterr().err
+
+
+def test_diff_never_shows_secrets_from_an_old_env_file(bero) -> None:
+    c = _committed(bero)
+    env = "/etc/bero_shape/restic-files-backup.env"
+    old = "RESTIC_PASSWORD=hunter2\nRESTIC_S3_SECRET_ACCESS_KEY=abc123\nRESTIC_REPOSITORY=s3:bucket/path\n"
+    state = ch.parse_state("")
+    state.files[env] = ch.HostFile(mode=0o600, owner="root", text=old)
+    plan = ch.make_plan(c, state)
+    shown = "\n".join(ch.describe(plan))
+    assert "hunter2" not in shown and "abc123" not in shown
+    assert "RESTIC_PASSWORD=<redacted>" in shown

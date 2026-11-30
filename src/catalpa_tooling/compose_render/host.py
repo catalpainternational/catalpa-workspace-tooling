@@ -128,6 +128,16 @@ def read_host(host: ComposeHost, c: Committed) -> HostState:
     return parse_state(host.root_script(state_script(c)))
 
 
+def _shown(dest: str, text: str) -> str:
+    """The host's text as ``diff`` may show it: an older ``install-systemd`` put secret values in
+    the env files, so their sensitive lines are redacted. Only for display."""
+    if not dest.endswith(".env"):
+        return text
+    from catalpa_tooling.systemd_remote_install import redact_env_file_content
+
+    return redact_env_file_content(text)
+
+
 def make_plan(c: Committed, state: HostState) -> Plan:
     p = Plan()
     for e in sorted(c.manifest["install"], key=lambda e: e["dest"]):
@@ -140,7 +150,7 @@ def make_plan(c: Committed, state: HostState) -> Plan:
         elif have.text != new:
             same = have.mode == want_mode and have.owner == e["owner"]
             why = COMMENTS_ONLY if same and comments_only(have.text, new) else "changed"
-            p.changes.append(Change(why=why, old=have.text, **args))
+            p.changes.append(Change(why=why, old=_shown(e["dest"], have.text), **args))
         elif have.mode != want_mode:
             p.changes.append(Change(why=f"mode {have.mode:o} → {want_mode:o}", old=have.text, **args))
         elif have.owner != e["owner"]:
