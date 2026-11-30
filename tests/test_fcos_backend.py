@@ -311,19 +311,52 @@ def test_db_restore_file_dispatches(swlt, tmp_path, monkeypatch) -> None:
 def test_files_restore(swlt) -> None:
     rc, r = run_sub(swlt, "files", "restore", snapshot="latest", yes=True)
     assert rc == 0
-    lines = r.calls[-1][-1].splitlines()
-    cmd = shlex.split(lines[1])
-    assert cmd[:3] == ["podman", "run", "--rm"]
-    i = cmd.index("restore")
-    assert cmd[i:] == [
+    script = r.calls[-1][-1]
+    restores = [shlex.split(ln.strip().removeprefix("*'\"id\"'*) ").removesuffix(" ;;"))
+                for ln in script.splitlines() if " restore latest:/backup/django_media" in ln]
+    host_cmd, path_cmd = restores[:2]
+    assert host_cmd[:3] == ["podman", "run", "--rm"]
+    i = host_cmd.index("restore")
+    assert host_cmd[i:] == [
         "restore", "latest:/backup/django_media", "--target", "/backup/django_media",
         "--delete", "--host", "swlt-shape-staging", "--exclude-xattr", "security.selinux",
     ]  # fmt: skip
+    assert path_cmd[path_cmd.index("--delete"):][:3] == ["--delete", "--path", "/backup/django_media"]
     # The media mount is writable for the restore (the backup unit mounts it read-only).
-    media = [a for a in cmd if a.endswith(":/backup/django_media") or ":/backup/django_media:" in a]
+    media = [a for a in host_cmd if a.endswith(":/backup/django_media") or ":/backup/django_media:" in a]
     assert media and not any(",ro" in m or ":ro" in m for m in media)
     rc, r = run_sub(swlt, "files", "restore", snapshot="abc123", yes=True)
     assert "--host" not in r.calls[-1][-1]
+
+
+@pytest.mark.parametrize(
+    ("snapshots_json", "expect"),
+    [('[{"id":"abc"}]', "--host swlt-shape-staging"), ("[]", "--path /backup/django_media")],
+)
+def test_files_restore_latest_by_host_else_by_path(swlt, tmp_path, monkeypatch, snapshots_json, expect) -> None:
+    """The host's own snapshots win; a repository a compose host wrote (random hostnames) has none
+    with this host's name, so `latest` falls back to the path, and says so (#245). Runs the script
+    with a fake podman."""
+    import subprocess
+
+    rc, r = run_sub(swlt, "files", "restore", snapshot="latest", yes=True)
+    assert rc == 0
+    log = tmp_path / "podman.log"
+    fake = tmp_path / "bin" / "podman"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "case \"$*\" in *' snapshots '*) echo '%s' ;; esac\n" % snapshots_json
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
+    done = subprocess.run(["sh", "-c", r.calls[-1][-1]], capture_output=True, text=True, check=True)
+    restores = [ln for ln in log.read_text().splitlines() if " restore latest:" in ln]
+    assert len(restores) == 2  # one per backed-up directory
+    assert all(expect.split()[0] in ln and "--delete" in ln for ln in restores)
+    assert expect in next(ln for ln in restores if "latest:/backup/django_media" in ln)
+    assert ("No snapshot from" in done.stderr) == (expect.startswith("--path"))
 
 
 def test_read_write_drops_only_ro() -> None:

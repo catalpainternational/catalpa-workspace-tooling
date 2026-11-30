@@ -771,21 +771,45 @@ class Backend:
         paths = list(source_of)
         if not paths:
             raise Usage("the restic unit mounts no backed-up directory")
-        host_filter = []
-        if snapshot == "latest" and self.restore.get("restic"):
-            pass  # The source's repository: compose snapshots carry random hostnames; by path.
-        elif snapshot == "latest" and self.committed.manifest.get("hostname"):
-            host_filter = ["--host", str(self.committed.manifest["hostname"])]
-        steps = []
-        for i, path in enumerate(paths):
-            path_filter = ["--path", path] if snapshot == "latest" and not host_filter else []
-            cmd = shlex.join(
+        # `latest` on the source's repository (read mode) is by path: compose snapshots carry
+        # random hostnames. On an env's own repository it is this host's snapshots, by its fixed
+        # name, unless it has none yet (a repository a compose host wrote, as when a prod moves
+        # to this host: #245), when it is by path too, said aloud.
+        own_host = ""
+        if snapshot == "latest" and not self.restore.get("restic"):
+            own_host = str(self.committed.manifest.get("hostname") or "")
+        by_path = snapshot == "latest" and not own_host
+
+        def restore_cmd(path: str, *filters: str) -> str:
+            return shlex.join(
                 ["podman", "run", "--rm", *run_args, *self._restic_lock_flag(), "restore", f"{snapshot}:{path}",
-                 "--target", path, "--delete", *host_filter, *path_filter,
+                 "--target", path, "--delete", *filters,
                  # The :z mount labels the files; a snapshot's labels (or an Ubuntu host's lack
                  # of them) mustn't be written back, which SELinux refuses inside the container.
                  "--exclude-xattr", "security.selinux"]
             )  # fmt: skip
+
+        steps = []
+        for i, path in enumerate(paths):
+            if own_host:
+                probe = shlex.join(
+                    ["podman", "run", "--rm", *run_args, *self._restic_lock_flag(), "snapshots", "--json",
+                     "--latest", "1", "--host", own_host, "--path", path]
+                )  # fmt: skip
+                note = (
+                    f"No snapshot from {own_host} yet: restoring the latest by path "
+                    "(compose hosts write snapshots under their own names)."
+                )
+                cmd = (
+                    f"out=$({probe})\n"
+                    f"case \"$out\" in\n"
+                    f"  *'\"id\"'*) {restore_cmd(path, '--host', own_host)} ;;\n"
+                    f"  *) echo {shlex.quote(note)} >&2\n"
+                    f"     {restore_cmd(path, '--path', path)} ;;\n"
+                    f"esac"
+                )
+            else:
+                cmd = restore_cmd(path, *(["--path", path] if by_path else []))
             # A path added after the snapshot was taken isn't in it: keep that one as it is.
             steps.append(cmd if i == 0 else f"{cmd} || echo 'Snapshot has no {path}: left as it is.' >&2")
         # The edge serves some of these read-only from its own ID range, so to it they are
