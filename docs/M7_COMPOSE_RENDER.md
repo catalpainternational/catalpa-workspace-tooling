@@ -56,16 +56,33 @@ room for per-target renders):
    set `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent
    image other than the default via `zabbix_image`. `zabbix install` is refused with
    `render: true` (`enable`, `disable`, `restart`, `logs` still work).
-4. **Storage** (4a built; 4b to design): `diff` and `apply` cover each `storage.volumes`
-   path. A path-only entry that is missing is created by `apply` (`install -d`, 0755, root). A
-   DigitalOcean-backed entry is never created: if it isn't a mount point, `diff` and `apply`
-   report it (a directory made there would put the data on the root disk). `storage ensure` on
-   a `render: true` env only attaches and mounts DigitalOcean volumes (for an existing host; a
-   new host gets them from `host create`); it no longer checks paths. `ensure_volumes` (the
-   Docker volumes) is unchanged. **4b, `db init`**: it writes pgBackRest config files into
-   Docker volumes with a helper container, which isn't host-file state; design where those
-   files live on a compose host and how `apply` writes them before building it. Until then
-   `db init` stays the one imperative step.
+4. **Storage** (4a built; 4b is a decision, below): `diff` and `apply` cover each
+   `storage.volumes` path. A path-only entry that is missing is created by `apply` (`install
+   -d`, 0755, root). A DigitalOcean-backed entry is never created: if it isn't a mount point,
+   `diff` and `apply` report it (a directory made there would put the data on the root disk).
+   `storage ensure` on a `render: true` env only attaches and mounts DigitalOcean volumes (for
+   an existing host; a new host gets them from `host create`); it no longer checks paths.
+   `ensure_volumes` (the Docker volumes) is unchanged.
+
+   **4b, `db init`: nothing to render.** `db init` is four steps: (1) create the external Docker
+   volumes, (2) `materialize_configs`: write the pgBackRest and Postgres archive config into
+   the `postgres_conf` and `pgbackrest_conf` Docker volumes from the credentials (the S3 key
+   and secret included), (3) start `db`, (4) `stanza-create`. Steps 1 and 2 already run on every
+   `dk <env>` that does a compose `up` (`should_materialize_for_compose`): the config files are
+   rewritten from the credentials on each deploy, in Docker volumes, so they can't drift and
+   aren't host files a render could describe. Only 3 and 4 are specific to `db init`, and 4 is
+   a database action (`db configure stanza-create`). So the order for a new rendered compose
+   host is: `apply` (directories, units, agent), `secrets push`, `dk <env>` (volumes, configs,
+   start), `db configure stanza-create`. Options:
+   - **A. Keep `db init` as it is** (recommended): an idempotent greenfield convenience that
+     does 1-4 in one go; it writes no host file, so the render doesn't conflict. `db init
+     --install-systemd` and `db install-systemd` stay refused.
+   - **B. Refuse `db init`** on a `render: true` env with that sequence as the hint. Matches
+     "replacing `db init`" in the milestone, but removes a working shortcut for nothing the
+     render does.
+
+   Either way, a first `dk <env>` before `apply` fails on a missing storage directory (the up's
+   path check); on a `render: true` env that error should say "run `dk <env> apply`".
 5. **Docs and UPGRADING_2**: per-command mapping, `--adopt` walkthrough.
 
 Each slice lands on `dev-2.0` as its own PR and is tried through an editable install in a
