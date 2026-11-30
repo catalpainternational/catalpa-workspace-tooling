@@ -90,12 +90,16 @@ def _parse_env_argv(parser: argparse.ArgumentParser, env_argv: list[str]) -> arg
     argparse gives a REMAINDER positional nothing that starts with ``-`` when it comes first,
     so ``dk staging host create --ssh-key aa`` or ``dk staging docker --version`` were refused
     as unrecognised (#154). Those leftovers always precede what the REMAINDER did take, so
-    they go back on its front; a subcommand without a passthrough still rejects them.
+    they go back on its front; a subcommand without a passthrough still rejects them, and so
+    does an option that is not directly after the passthrough's name.
     """
     ns, unknown = parser.parse_known_args(env_argv)
     if unknown:
         dest = _passthrough_dest(parser, ns)
-        if dest is None:
+        forwarded = unknown + list(getattr(ns, dest) or []) if dest is not None else []
+        # Only options sitting directly after the passthrough's name are its own; one from any
+        # other level of the line (`dk staging --dryrun compose up`) belongs nowhere (#161).
+        if dest is None or forwarded != env_argv[len(env_argv) - len(forwarded) :]:
             message = "unrecognized arguments: " + " ".join(unknown)
             if "--dry-run" in unknown and env_argv and not env_argv[0].startswith("-"):
                 rest = [a for a in env_argv[1:] if a != "--dry-run"]
@@ -103,7 +107,7 @@ def _parse_env_argv(parser: argparse.ArgumentParser, env_argv: list[str]) -> arg
                     f"\n--dry-run goes after the env name: dk {env_argv[0]} --dry-run {' '.join(rest)}".rstrip()
                 )
             parser.error(message)
-        setattr(ns, dest, unknown + list(getattr(ns, dest) or []))
+        setattr(ns, dest, forwarded)
     return ns
 
 

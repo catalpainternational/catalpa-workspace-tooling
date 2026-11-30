@@ -477,7 +477,10 @@ def _attach_env_command_parsers(
         "--user",
         metavar="USER",
         default=None,
-        help="Exec as this user instead of stack.manage_user (e.g. root for a one-off).",
+        help=(
+            "Exec as this user instead of stack.manage_user (e.g. root for a one-off). "
+            "Give it before manage.py options."
+        ),
     )
     p_manage.add_argument("manage_args", nargs=argparse.REMAINDER)
 
