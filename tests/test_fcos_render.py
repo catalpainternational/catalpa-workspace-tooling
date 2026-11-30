@@ -105,6 +105,26 @@ def test_render_holds_no_secret_value_and_names_secrets() -> None:
 
 
 @needs_compose
+def test_pgbr_start_fast_is_written_only_when_asked_for(monkeypatch) -> None:
+    """`PGBR_START_FAST=y` adds `start-fast=y` to the pgBackRest drop-in (#250); unset, the golden
+    renders (which don't have it) stay byte for byte."""
+    from catalpa_tooling.fcos import render as render_mod
+
+    _config, plain = _render("bero")
+    assert "start-fast" not in plain.files["backup/pgbackrest.conf"]
+    real = render_mod._read_info
+
+    def with_start_fast(config, env_name):
+        info = real(config, env_name)
+        info.setdefault("env", {})["PGBR_START_FAST"] = "y"
+        return info
+
+    monkeypatch.setattr(render_mod, "_read_info", with_start_fast)
+    _config, fast = _render("bero")
+    assert "\nstart-fast=y\n" in fast.files["backup/pgbackrest.conf"]
+
+
+@needs_compose
 def test_render_is_reproducible() -> None:
     _config, first = _render("site")
     _config, second = _render("site")

@@ -283,6 +283,8 @@ def backup_files(
 
     if plan.pgbackrest:
         pg = ops.pgbackrest
+        # Only when asked for, so a render that doesn't set it is unchanged (#250).
+        start_fast = "start-fast=y\n" if _yn(env, "PGBR_START_FAST", False) == "y" else ""
         add(
             "backup/pgbackrest.conf",
             header
@@ -295,6 +297,7 @@ def backup_files(
             f"repo1-bundle={_yn(env, 'PGBR_REPO1_BUNDLE', True)}\n"
             f"repo1-block={_yn(env, 'PGBR_REPO1_BLOCK', True)}\n"
             f"process-max={env.get('PGBR_PROCESS_MAX') or '2'}\n"
+            f"{start_fast}"
             f"archive-async={_yn(env, 'PGBR_ARCHIVE_ASYNC', True)}\n"
             f"repo1-retention-full-type={env.get('PGBR_REPO1_RETENTION_FULL_TYPE') or 'time'}\n"
             f"repo1-retention-full={env.get('PGBR_REPO1_RETENTION_FULL') or '30'}\n"

@@ -614,6 +614,8 @@ def render_pgbackrest_ini(
     lines.append(f"repo1-bundle={_env_yn(env, 'PGBR_REPO1_BUNDLE', default=True)}")
     lines.append(f"repo1-block={_env_yn(env, 'PGBR_REPO1_BLOCK', default=True)}")
     lines.append(f"process-max={_env_str(env, 'PGBR_PROCESS_MAX', '2')}")
+    if _env_yn(env, "PGBR_START_FAST", default=False) == "y":  # only when asked for (#250)
+        lines.append("start-fast=y")
     lines.append(f"archive-async={_env_yn(env, 'PGBR_ARCHIVE_ASYNC', default=True)}")
     lines.append(
         f"repo1-retention-full-type={_env_str(env, 'PGBR_REPO1_RETENTION_FULL_TYPE', 'time')}"
