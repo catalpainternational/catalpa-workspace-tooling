@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`db restore --file` / `--dumps` refuse a truncated or corrupt dump before dropping anything**
+  (#243). The magic-byte check let a dump with a valid header through, and the restore then
+  emptied the database before `pg_restore` failed. Each archive is now copied into `db` and
+  read through by `pg_restore -f /dev/null` there first (a full read: `--list` reads only the table of contents and misses a dump cut near its end), on compose and rendered hosts alike (and for `dk transfer`);
+  if that fails nothing is dropped. A `pg_restore` failure after the
+  drop now says the database is empty and what to do (restore again, or the pgBackRest restore).
 - **`dns_origins` in `info.yaml`** (#246): extra hostnames dk manages DNS A records for, besides
   `site_origin` and `redirect_origins`: created by `host create` and `host --sync-dns`, verified by
   `dk <env> host`, removed by `host destroy`. DNS only: nothing reaches `DOMAIN` or Caddy.
@@ -12,12 +18,6 @@
 
 ## 2.0.0b5
 
-- **`db restore --file` / `--dumps` refuse a truncated or corrupt dump before dropping anything**
-  (#243). The magic-byte check let a dump with a valid header through, and the restore then
-  emptied the database before `pg_restore` failed. Each archive is now copied into `db` and
-  read through by `pg_restore -f /dev/null` there first (a full read: `--list` reads only the table of contents and misses a dump cut near its end), on compose and rendered hosts alike (and for `dk transfer`);
-  if that fails nothing is touched and the app keeps running. A `pg_restore` failure after the
-  drop now says the database is empty and what to do (restore again, or the pgBackRest restore).
 - **`dk <env> host`'s "docker_host differs from droplet" note no longer cries wolf** (found
   hand-testing #207). It stays quiet when the configured name resolves to the droplet's address
   (a compose `docker_host` written as a hostname), and for a rendered host, whose `docker_host`
