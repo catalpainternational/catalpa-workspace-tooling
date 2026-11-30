@@ -18,7 +18,21 @@ def _named(config, name: str):
 def test_default_bucket_name_cleans_underscores_and_case() -> None:
     assert default_bucket_name("birth_registration", "-backups") == "birth-registration-backups"
     assert default_bucket_name("Birth_Registration") == "birth-registration"
-    assert default_bucket_name("my.app_x!") == "myapp-x"
+    assert default_bucket_name("my.app_x!") == "my.app-x"
+
+
+def test_default_bucket_name_keeps_a_valid_dotted_name() -> None:
+    """A project `foo.bar` defaulted to the valid `foo.bar-backups` before; a different name would
+    be a different, empty bucket."""
+    assert default_bucket_name("foo.bar", "-backups") == "foo.bar-backups"
+    assert default_bucket_name("foo..bar-.baz") == "foo.bar.baz"
+    assert default_bucket_name("a-.-b") == "a.b"
+
+
+def test_validate_rejects_dot_next_to_hyphen() -> None:
+    for bad in ("my.-site", "my-.site", "my..site"):
+        with pytest.raises(BucketNameError):
+            validate_bucket_name(bad)
 
 
 def test_default_bucket_name_hyphen_only_is_unchanged() -> None:
