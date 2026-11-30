@@ -63,7 +63,12 @@ def merge_env_text(host: str | None, owned: dict[str, str]) -> str:
 
 
 def monitoring_files(
-    config: ProjectConfig, env: dict[str, str], zbx_env: dict[str, str], *, config_dir: str
+    config: ProjectConfig,
+    env: dict[str, str],
+    zbx_env: dict[str, str],
+    *,
+    config_dir: str,
+    restic_secret_file: str | None = None,
 ) -> MonitoringFiles:
     from catalpa_tooling import zabbix_systemd as z
 
@@ -117,7 +122,11 @@ def monitoring_files(
         docker_group_gid=int(gid_raw),
         secret_env_file=Path(secret_dest) if secret_keys else None,
     )
-    userparams = z.render_userparams_conf({**env, **zbx_env}, target="app")
+    userparams = _userparams(
+        z.render_userparams_conf({**env, **zbx_env}, target="app"),
+        restic_env_file=z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE,
+        restic_secret_file=restic_secret_file,
+    )
     for file, dest, text in (
         (f"zabbix/{unit_name}", unit_dest, unit),
         (f"zabbix/{Path(userparams_dest).name}", userparams_dest, userparams),
@@ -134,6 +143,24 @@ def monitoring_files(
     out.services.append(unit_name)
     out.service_files[unit_name] = reads
     return out
+
+
+def _userparams(text: str, *, restic_env_file: str, restic_secret_file: str | None) -> str:
+    """The userparameters file as a rendered host has it: its header says who manages it, and the
+    restic item reads the pushed secret file too (the repository and password are no longer in
+    the committed env file)."""
+    out = []
+    for line in text.splitlines():
+        if line.startswith("# Managed by `uv run dk <env> zabbix install`."):
+            line = "# Managed by dk (docs/M7_COMPOSE_RENDER.md): `dk <env> render` and `apply`."
+        elif line.startswith("# Regenerate after changing"):
+            continue
+        elif restic_secret_file and line.startswith("UserParameter=restic.snapshots,"):
+            line = line.replace(
+                f"--env-file {restic_env_file} ", f"--env-file {restic_env_file} --env-file {restic_secret_file} ", 1
+            )
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
 def secret_keys_marked(values: dict[str, str]) -> list[str]:

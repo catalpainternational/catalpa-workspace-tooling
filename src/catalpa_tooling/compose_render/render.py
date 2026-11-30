@@ -73,7 +73,10 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         from catalpa_tooling.compose_render.monitoring import monitoring_files
         from catalpa_tooling.remote_deploy import _zabbix_env_defaults
 
-        m = monitoring_files(config, env, _zabbix_env_defaults(info, env), config_dir=config_dir)
+        restic_secret = next((d for d, spec in b.secret_files.items() if spec["kind"] == "restic"), None)
+        m = monitoring_files(
+            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_file=restic_secret
+        )
         files.update(m.files)
         install += m.install
         merge_env, secret_files = m.merge_env, {**secret_files, **m.secret_files}

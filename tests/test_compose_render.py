@@ -267,6 +267,12 @@ def test_zabbix_files_are_rendered(bero_zabbix) -> None:
     assert secret == {"kind": "zabbix", "mode": "0600", "keys": ["ZBX_TLSPSK", "ZBX_TLSPSKIDENTITY"]}
     assert manifest["services"] == ["bero_shape-zabbix-agent2.service"]
     assert list(manifest["merge_env"]) == ["/etc/bero_shape/zabbix-agent2.docker.env"]
+    up = files["zabbix/99-bero_shape-userparams.conf"] if "zabbix/99-bero_shape-userparams.conf" in files else next(
+        v for k, v in files.items() if k.startswith("zabbix/") and k.endswith(".conf")
+    )
+    restic_item = next(ln for ln in up.splitlines() if ln.startswith("UserParameter=restic.snapshots,"))
+    assert "--env-file /etc/bero_shape/restic-files-backup.env --env-file /etc/bero_shape/restic-files-backup.secret.env" in restic_item
+    assert "zabbix install" not in up and "docs/M7_COMPOSE_RENDER.md" in up
 
 
 def test_zabbix_needs_the_docker_group_id(bero_zabbix) -> None:
