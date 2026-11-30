@@ -295,7 +295,9 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
     for path, mode, uid in p.make_dirs:
         lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for dest in p.remove:
-        if dest.endswith(".timer"):
+        if dest.endswith((".timer", ".service")) and dest.startswith("/etc/systemd/system/"):
+            # A unit the render no longer has must stop too: removing the file leaves a running unit
+            # (the Zabbix agent) alive until the next boot.
             lines.append(f"systemctl disable --now {q(posixpath.basename(dest))} 2>/dev/null || true")
         lines.append(f"rm -f {q(dest)}")
     if r.reload:

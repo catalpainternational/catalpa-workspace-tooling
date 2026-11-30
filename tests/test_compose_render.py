@@ -468,7 +468,7 @@ def test_the_apply_script_removes_dropped_files_and_survives_odd_names(bero_zabb
     log.write_text("")
     _run(ch.apply_script(c, plan, ch.restarts_for(c, plan)), tmp_path / "bin")
     assert not gone.exists()
-    assert any(x.startswith("systemctl disable --now old timer's.timer") or "disable --now" in x for x in log.read_text(encoding="utf-8").splitlines())
+    # (the unit stop is asserted against real /etc/systemd/system paths in the dropped-service test)
 
 
 # --- Slice 4: storage directories ------------------------------------------------------------
@@ -689,3 +689,16 @@ def test_install_sh_as_root_on_linux_with_systemctl_stubbed(bero_storage, tmp_pa
     ]
     assert "owned lines: 1" in out and "kept lines: 1" in out
     assert "mode 600 root" in out and "mode 755 root" in out
+
+
+def test_a_dropped_service_is_stopped_before_its_file_is_removed(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    state = _zbx_state(c, env_text=merge_env_text(None, ch.parse_env_text(c.files["zabbix/zabbix-agent2.docker.env"])))
+    old = json.loads(state.files[c.manifest_dest].text)
+    old["install"] += [{"dest": "/etc/systemd/system/old-agent.service"}, {"dest": "/etc/bero_shape/old.conf"}]
+    state.files[c.manifest_dest] = ch.HostFile(mode=0o644, owner="root", text=json.dumps(old))
+    plan = ch.make_plan(c, state)
+    script = ch.apply_script(c, plan, ch.restarts_for(c, plan))
+    stop = script.index("systemctl disable --now old-agent.service")
+    assert stop < script.index("rm -f /etc/systemd/system/old-agent.service")
+    assert "disable --now old.conf" not in script  # only units are stopped
