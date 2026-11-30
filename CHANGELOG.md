@@ -26,6 +26,12 @@
   (`apply`, `secrets push`, `dk <env>`, `db configure stanza-create`): a deploy already creates
   the volumes and writes the pgBackRest config. A failed storage check on `dk <env>` now says to
   run `apply`.
+- **A render can be installed without dk (M7 slice 5).** Beside a `render: true` env's files, `render` writes
+  `install.sh` (installs the units, scripts and directories, merges the Zabbix env file, enables the
+  timers and services and restarts the ones whose files changed; `DESTDIR` to look first), a `README.md`
+  listing every file, and a `secrets/*.example` for each secret file. The generated headers no longer
+  refer to dk's internals. New docs: `docs/HANDOVER.md` (what works without dk) and `UPGRADING_2.md`
+  section 6 (turning `render: true` on).
 
 ## 2.0.0b6
 

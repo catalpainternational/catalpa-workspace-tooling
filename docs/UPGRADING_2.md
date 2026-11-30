@@ -138,7 +138,45 @@ hand along the lines of section 3.
   the feature. See [FCOS.md](FCOS.md) (Principles).
 - **`dk <env> restore`** restores the database and the media together, with one confirmation.
 
-## 6. Check
+## 6. Optional: commit a compose host's files (`render: true`)
+
+A compose env can keep its host files (backup units and timers, the Zabbix agent, storage
+directories) in the repository, as a quadlet env does. It is opt-in per env; an env without the key
+works as before.
+
+```yaml
+# docker/envs/prod/info.yaml
+render: true
+monitoring: zabbix                  # only if the host runs the Zabbix agent
+env:
+  zabbix_docker_group_gid: "988"    # with monitoring: `getent group docker` on the host
+```
+
+```bash
+uv run dk prod render        # writes docker/envs/prod/generated/compose/; commit it
+uv run dk prod check         # the committed files match a fresh render
+uv run dk prod diff          # read-only: what differs on the host (secret lines are redacted)
+uv run dk prod secrets push  # writes the root-only *.secret.env files from credentials.yaml
+uv run dk prod apply         # installs what differs; restarts only the agent and changed timers
+```
+
+What to know before the first `apply` on a host that already runs backups or the agent:
+
+- **Run `diff` first.** The first `apply` replaces what `install-systemd` and `zabbix install` wrote. Expect
+  every backup unit to differ (they read a second, pushed env file), the env files to lose their
+  credentials (those move to `*.secret.env`), and the bundled backup script, and with it the restic
+  image default, to be the current one. The Zabbix env file is merged, not replaced: the keys dk owns
+  are set and every other key on the host is kept.
+- **Push the secrets before `apply`.** `apply` replaces the old env files, which hold the stanza and the
+  restic credentials today. `secrets push` doesn't change a running unit.
+- **Refused on such an env:** `install-systemd`, `db init --install-systemd`, `db init`, `zabbix install`.
+  The message names what to run instead (`render`, `apply`, `secrets push`; for a new host, then `dk <env>`
+  and `db configure stanza-create`). `storage ensure` only attaches and mounts DigitalOcean volumes.
+- **`apply` never touches the application's containers.** Deploying is still a bare `dk <env>`.
+- **No dk on the host side:** the render directory has an `install.sh` and a README, so a host can be
+  set up without dk ([HANDOVER.md](HANDOVER.md)).
+
+## 7. Check
 
 ```bash
 uv run dk dev                          # starts as before

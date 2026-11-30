@@ -83,7 +83,11 @@ room for per-target renders):
 
    A first `dk <env>` before `apply` fails on a missing storage directory (the up's path check);
    on a `render: true` env that failure now adds "run `dk <env> apply`".
-5. **Docs and UPGRADING_2**: per-command mapping, `--adopt` walkthrough.
+5. **Docs and handover** (built): `UPGRADING_2.md` section 6, `HANDOVER.md`, a neutral header in
+   every generated file, and beside each render an `install.sh` (units, scripts, directories, the
+   merged Zabbix env file; `DESTDIR` to look first), a `README.md` and an example for each secret
+   file. **No `--adopt`** (Peter, 2026-11-30): `diff` already shows what the first `apply` replaces,
+   with secrets redacted, so a separate adopt mode adds a second state for little.
 
 Each slice lands on `dev-2.0` as its own PR and is tried through an editable install in a
 compose project before it lands (swlt_ws2 is the reference for old compose hosts).

@@ -383,6 +383,7 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | [README_RESTIC.md](README_RESTIC.md)                     | `restic_*` credentials, `bkp_files`                                                             |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)               | `DOCKER_ADD_HOST` / `DC_BACKUP_CA_FILE`, `dc_backup_docker_host`, `dk dc-backup`                |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                   | `ops.systemd_units`, `install-systemd` on deploy hosts                                          |
+| [docs/HANDOVER.md](docs/HANDOVER.md)                     | What works without dk when a project is handed over; `render: true` host files and `install.sh` |
 | [ZABBIX_README.md](ZABBIX_README.md)                     | `dk <env> zabbix`, UserParameters                                                               |
 
 New application repos: start with [QUICKSTART.md](QUICKSTART.md). Fixtures under `tests/fixtures/` remain the machine-checked examples. A full `CONFIG_REFERENCE.md` is still planned. Add [Cursor agent guardrails](docs/AGENTS_AND_SECRETS.md) when onboarding a new repo.

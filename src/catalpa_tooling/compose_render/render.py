@@ -98,6 +98,13 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         "install": install,
     }
     files[MANIFEST] = json.dumps(manifest, indent=2) + "\n"
+    if len(install) > 1 or volumes or merge_env:
+        # Beside the render, for a host set up without dk (see handover.py); dk doesn't read them.
+        from catalpa_tooling.compose_render.handover import install_script, readme, secret_examples
+
+        files["install.sh"] = install_script(manifest)
+        files["README.md"] = readme(manifest, env_name=env_name)
+        files.update(secret_examples(manifest))
     return Render(files=files, compose_file="")
 
 
