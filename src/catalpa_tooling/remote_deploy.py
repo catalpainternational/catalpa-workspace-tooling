@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from catalpa_tooling.cli.dk_argv import normalize_dk_env_argv as _normalize_dk_env_argv
@@ -214,14 +215,25 @@ def _dry_run_exits_before_compose_env(peek: list[str]) -> bool:
     return True
 
 
-def _confirm_deploy_wipe(env_name: str, site_origin: str, docker_host: str) -> bool:
-    """Interactive guard: user must type the environment name."""
+def _confirm_deploy_wipe(
+    env_name: str,
+    site_origin: str,
+    docker_host: str,
+    volumes: Sequence[str] = (),
+) -> bool:
+    """Interactive guard: user must type the environment name.
+
+    ``volumes`` are the Docker volumes the wipe removes (PostgreSQL data and every
+    ``ops.restic.data_volumes`` entry); they are named so the prompt matches what is deleted.
+    """
     print(
         "WARNING: This will run `docker compose down -v` on the deployment host, then remove "
         "external volumes for PostgreSQL data and Django media (database + uploads). "
         "Other external volumes (caddy_data, postgres_conf, pgbackrest_conf) are not removed.",
         file=sys.stderr,
     )
+    if volumes:
+        print(f"  Volumes removed: {', '.join(volumes)}", file=sys.stderr)
     print(f"  Environment: {env_name}", file=sys.stderr)
     print(f"  Site origin: {site_origin or '(none)'}", file=sys.stderr)
     print(f"  DOCKER_HOST: {docker_host or '(default local socket)'}", file=sys.stderr)

@@ -12,6 +12,14 @@
 
 ## 2.0.0b5
 
+- **Every `ops.restic.data_volumes` entry is a stack volume on compose hosts** (#185). Before,
+  only the first (primary media) volume was: a project that marked its other file volumes
+  `external: true` failed its first `up` on a new host (Compose refuses a missing external
+  volume), and `dk <env> wipe` left them holding the previous deployment's uploads under a fresh
+  database. `ensure_volumes` now creates all of them, `wipe` removes all of them, and the wipe
+  confirmation lists the volumes it removes. `dk worktree remove --wipe` also removes the
+  `worktree.seed_volumes`. Rendered (quadlet) hosts are unchanged. `fetch media` and `transfer`
+  still carry only the first entry.
 - **`dk <env> host`'s "docker_host differs from droplet" note no longer cries wolf** (found
   hand-testing #207). It stays quiet when the configured name resolves to the droplet's address
   (a compose `docker_host` written as a hostname), and for a rendered host, whose `docker_host`
