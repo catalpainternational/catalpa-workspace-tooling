@@ -74,7 +74,7 @@ room for per-target renders):
 | `render`, `check`, `diff` | Write / compare the committed render. `check` runs in CI like the quadlet one |
 | `apply [--dry-run]` | Install files, `daemon-reload`, enable timers, create storage dirs. Never restarts the app |
 | `secrets push` | Writes credential values into the env files on the host |
-| bare `dk <env>` | Unchanged for compose (`up -d`); optionally warns when `check` is stale (open question) |
+| bare `dk <env>` | Unchanged for compose (`up -d`); optionally warns when `check` is stale (decided: warn and deploy) |
 | `install-systemd`, `zabbix install`, `storage ensure`, `db init` | Refused with a hint on envs that opted in. `db init` keeps the pgBackRest stanza creation (`db configure stanza-create`), which is a database action, not host config |
 
 ## Opt-in and migration
@@ -104,26 +104,23 @@ Existing hosts were installed imperatively, so the first `apply` must not fight 
 Each slice lands on `dev-2.0` as its own PR and is tried through an editable install in a
 compose project before it lands (swlt_ws2 is the reference for old compose hosts).
 
-## Open questions for review
+## Decisions (Peter, 2026-11-30)
 
-1. **Opt-in key**: a boolean per env, or does `runtime: compose` imply it from 2.1? (Proposal:
-   opt-in in 2.0.x, default later.)
-2. **Zabbix env merge**: render owns named keys only, as above, or render owns the whole file
-   and host-generated tokens move to a separate file?
-3. **Secrets on compose hosts**: env files at 0600 root, pushed by `apply`/`secrets push`, as
-   proposed, or keep them out of `apply` and leave secret installation to a separate verb?
-4. **`apply` and the app**: `apply` never touches app containers on compose, but the Zabbix
-   agent is a long-running `docker run` under a systemd unit and only re-reads its env file on
-   restart, so `apply` must restart that unit and changed timers (backup services are
-   oneshot, no restart). Proposal: restart only those, and list them in `--dry-run`.
-   Undecided: automatic or opt-in.
-5. **Staleness check on bare `dk <env>`**: refuse, warn, or ignore for compose?
-6. **Where it lives** (decided): new `compose_render/` package beside `fcos/`. No move-first
-   PR. The apply-target seam goes into `fcos/host.py` in slice 1 and `compose_render/` imports
-   the neutral pieces (`settings.runtime_of`, `render.generated_dir`/`compare_render`/
-   `write_render`, `host.Host`, the plan/describe code) from `fcos/` where they are. Once a
-   second consumer exists, a mechanical rename out of `fcos/` can follow with re-export
-   shims; the cycles through `fcos/cli.py` and the 16 test files importing `fcos` are why it
-   isn't done first.
-7. **Size/timing**: TOOLING_2 says M7 "may follow 2.0". Keep it after the 2.0.0 merge, or
-   land slices 1–2 in a 2.0 beta so catalpa_bero's compose prod gets reviewable backup config?
+1. **Opt-in**: a per-env boolean in `info.yaml` (working name `render: true`). Making it the
+   default for `runtime: compose` is a later breaking change.
+2. **Zabbix env file**: the render owns a fixed list of named keys and overwrites them; other
+   keys on the host (such as generated metadata tokens) are kept.
+3. **Secrets**: values go into root-owned 0600 env files via `secrets push`. `apply` installs
+   only committed files, so `check` and `diff` never see values.
+4. **Restarts**: `apply` never touches app containers. It restarts the Zabbix agent unit and
+   changed timers automatically, and lists them in `--dry-run`.
+5. **Stale render**: a bare `dk <env>` on an opted-in compose env warns and deploys.
+   `apply` and `secrets push` refuse when the render is stale, as the quadlet ones do.
+6. **Layout**: new `compose_render/` package beside `fcos/`. No move-first PR. The apply-target
+   seam goes into `fcos/host.py` in slice 1 and `compose_render/` imports the neutral pieces
+   (`settings.runtime_of`, `render.generated_dir`/`compare_render`/`write_render`, `host.Host`,
+   the plan/describe code) from `fcos/` where they are. Once a second consumer exists, a
+   mechanical rename out of `fcos/` can follow with re-export shims; the cycles through
+   `fcos/cli.py` and the 16 test files importing `fcos` are why it isn't done first.
+7. **Timing**: all five slices land before the 2.0.0 merge, in betas, each as its own PR into
+   `dev-2.0`.
