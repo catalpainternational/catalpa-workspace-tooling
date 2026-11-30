@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.0.0b6
+
 - **`db restore --file` / `--dumps` refuse a truncated or corrupt dump before dropping anything**
   (#243). The magic-byte check let a dump with a valid header through, and the restore then
   emptied the database before `pg_restore` failed. Each archive is now copied into `db` and
@@ -23,6 +25,24 @@
   confirmation lists the volumes it removes. `dk worktree remove --wipe` also removes the
   `worktree.seed_volumes`. Rendered (quadlet) hosts are unchanged. `fetch media` and `transfer`
   still carry only the first entry.
+- **`files restore` finds a compose host's snapshots** (#245). On a rendered env with its own
+  `backups:`, `latest` filtered by the new host's fixed name, so a repository a compose host
+  wrote (random container hostnames) matched nothing and `host create` failed after building the
+  host. It now restores this host's latest snapshot, or the latest by path when none carries its
+  name yet, and says so. This is the path of a compose prod moving to a rendered host.
+- **`PGBR_START_FAST=y`** (#250) writes pgBackRest's `start-fast=y`, so a backup forces its
+  checkpoint instead of waiting for the next one (minutes on a quiet database; a host move's
+  final backup is taken with the app stopped). Unset writes nothing: existing renders are
+  unchanged.
+- **`dk <env>` refuses stray options** (#161). An option that belongs nowhere, such as a mistyped
+  `--dryrun` before a passthrough, was silently forwarded to it since #155 instead of exiting 2;
+  it exits 2 again. Options directly after a passthrough's name are still forwarded.
+- **Default S3 bucket names are valid** (#166). A project name with an underscore gave
+  `birth_registration-backups`, which S3, Spaces and Garage reject. Derived defaults are
+  lowercased with `_` as `-` (dots kept, so `foo.bar` still gives `foo.bar-backups`); an explicit
+  `--bucket` or `digitalocean.spaces.bucket` is validated and rejected, never rewritten.
+- **Docs say `db`, not `bkp_db`** (#152), and a runbook for moving a compose prod to a rendered
+  host: `docs/CUTOVER_COMPOSE_TO_FCOS.md`, from a rehearsal on a copy of a real prod's backups.
 
 ## 2.0.0b5
 
