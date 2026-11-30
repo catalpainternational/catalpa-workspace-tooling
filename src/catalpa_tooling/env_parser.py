@@ -435,7 +435,9 @@ def _attach_env_command_parsers(
     p_host.add_argument(
         "--sync-dns",
         action="store_true",
-        help="Create or update DigitalOcean A records for site_origin hostnames.",
+        help="Create or update DigitalOcean A records for every managed hostname (site_origin, "
+        "redirect_origins, dns_origins), printing what changes first; for a rendered host "
+        "also points an IP docker_host at the droplet.",
     )
     p_host.add_argument(
         "--cloud-only",

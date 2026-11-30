@@ -208,7 +208,7 @@ Create a [personal access token](https://docs.digitalocean.com/reference/api/cre
 | `dk digoc droplets create`, `dk <env> host create`                        | above, plus `droplet:create`, **`project:update`** (assign droplet to project after create; doctl `--project-id` uses a second API call), **`ssh_key:read`** (lists keys via `GET /v2/account/keys` — not `account:read`) |
 | `dk <env> host create` with `storage.volumes.*.digitalocean` in info.yaml (compose) | above, plus `block_storage:read`, `block_storage:create` (create volume), **`block_storage_action:create`** (attach/detach; not `block_storage:update`)                                                                   |
 | `dk <env> host create` for a rendered host (`runtime: quadlet`; its `storage.data_volume`) | above, plus `block_storage:read` (find a kept volume), `block_storage:create` (a new one), `project:update` (assign the new volume to the project too). The volume is attached by `droplet create` itself, not a separate attach action: a 403 there names the scope it wants |
-| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins`)       | above, plus `domain:read`                                                                                                                                                                                                 |
+| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins` / `dns_origins`) | above, plus `domain:read`                                                                                                                                                                                                 |
 | `dk <env> host create` (DNS sync after droplet create)                    | above, plus `domain:write` (or granular domain record create/update)                                                                                                                                                      |
 | `dk <env> host create` (the droplet's cloud firewall `dk-<droplet>`)  | above, plus `firewall:read`, `firewall:create`, `firewall:update` (add a droplet to an existing one); none with `digitalocean.firewall: false` |
 | `dk <env> host destroy`                                                   | above, plus `droplet:delete`, `droplet:update` (the shutdown action before the delete), `block_storage:delete`, `block_storage_action:create` (detach), domain record delete (`domain:write`, or the granular delete scope), and `firewall:read` + `firewall:delete` for the droplet's `dk-<droplet>` firewall (without them it's left, with a note) |
@@ -316,6 +316,15 @@ redirect_origins:
 ```
 
 Nested `env.redirect_origins` is used only when the top-level field is empty.
+
+### `dns_origins` in `info.yaml`
+
+Optional **`dns_origins`** (hostname, URL, YAML list, or a comma/space-separated string) lists extra names dk keeps DigitalOcean A records for, when the stack serves them through its own env origins rather than `site_origin` (an admin or dashboard origin, say). They are created by `host create` / `dk <env> host --sync-dns`, verified by `dk <env> host`, and removed by `host destroy`, together with `site_origin` and `redirect_origins`. The key is **only about DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses. Nested `env.dns_origins` is used only when the top-level field is empty.
+
+```yaml
+site_origin: https://example.org
+dns_origins: [admin.example.org, stats.example.org]
+```
 
 ### Local dev HTTPS proxy (`local_proxy` in `info.yaml`)
 
