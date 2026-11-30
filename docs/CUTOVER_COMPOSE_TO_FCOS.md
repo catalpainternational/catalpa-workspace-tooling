@@ -28,7 +28,8 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
    host starts. *Not rehearsed with a real old host.*
 3. **DNS moves last.** `host create` repoints the env's records the moment it creates the
    droplet, even with `--no-start` (#248). Pre-build with `host create --no-start --no-dns`: no
-   record and no `docker_host` moves. The flip is `dk <env> host --sync-dns` (it lists what it
+   record moves, and give the env an IP `docker_host` so `dk <env> restore` and the other commands
+   reach the new host (a hostname `docker_host` stays where it is). The flip is `dk <env> host --sync-dns` (it lists what it
    changes first). *Not yet rehearsed* (the rehearsal used temporary origins).
 4. **Every name needs a record.** dk manages records only for `site_origin`,
    `redirect_origins` and `dns_origins` (list the other names there, #246), which `--sync-dns` then flips together.

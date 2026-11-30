@@ -433,9 +433,11 @@ dk <env> host create             # then provisions it; on a new volume, restores
    host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more;
 5. points the env's DNS A records at it, and `docker_host` too when it names an IP (a hostname
    stays). The records are one per hostname in `site_origin`, `redirect_origins` and
-   `dns_origins` (below). **`--no-dns` skips this step**: the records and `docker_host` stay as
-   they are, so a live name keeps pointing at the old host while the new one is pre-built
-   (`host create --no-start --no-dns`), and dk says what it left. The deliberate flip is
+   `dns_origins` (below). **`--no-dns` skips the records**, so a live name keeps pointing at
+   the old host while the new one is pre-built (`host create --no-start --no-dns`); an IP
+   `docker_host` still follows the droplet (it is this env's own address, no live name), so
+   `restore` and the other commands reach the new host, and a hostname one stays. dk says what it
+   left. The deliberate flip is
    `dk <env> host --sync-dns`: it prints each record it will create or change (`A old -> new`),
    then does it (add `--dry-run` to only look), and for a rendered host also points an IP
    `docker_host` at the droplet and gives that name the droplet's SSH host key. Until then dk's

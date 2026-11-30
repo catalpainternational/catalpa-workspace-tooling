@@ -13,7 +13,8 @@ The steps a person ran with ``doctl`` (tooling 2.0, M6), in one command:
    firewall ``dk-<droplet>`` (``doctl_firewall``; ``digitalocean.firewall: false`` for none).
 5. DNS: the env's A records (``site_origin``, ``redirect_origins``, ``dns_origins``) point at the
    new IP. ``docker_host`` is updated only when it names an IP; a hostname stays right.
-   ``--no-dns`` skips both and says what it left; ``dk <env> host --sync-dns`` does them later.
+   ``--no-dns`` skips the records and a hostname's key alias (an IP ``docker_host`` still follows
+   the droplet) and says what it left; ``dk <env> host --sync-dns`` does the rest later.
 6. ``host provision`` against the new IP: it waits for SSH, checks the files, pushes the
    secrets, logs in to the registry and starts the stack.
 7. On a **new** data volume, before the stack starts: restore the database and the media from
@@ -69,9 +70,9 @@ def _parser(env_name: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--no-dns",
         action="store_true",
-        help="Do everything except the DNS records and the docker_host rewrite, so a live name "
-        "keeps pointing where it does (pre-building a host); `dk <env> host --sync-dns` does "
-        "them later.",
+        help="Do everything except the DNS records (and the host-key alias for a hostname docker_host), "
+        "so a live name keeps pointing where it does (pre-building a host); an IP docker_host "
+        "still follows the new droplet. `dk <env> host --sync-dns` does the rest later.",
     )
     p.add_argument(
         "--empty",
@@ -275,7 +276,7 @@ def cmd_quadlet_host_create(
         print(
             f"dry-run: then put the cloud firewall dk-{link.droplet_name} on it{fw_note}, "
             + (
-                "leave the DNS records and docker_host alone (--no-dns)"
+                "leave the DNS records alone (--no-dns)"
                 if ns.no_dns
                 else "point the DNS records at the new IP"
             )
@@ -305,12 +306,17 @@ def cmd_quadlet_host_create(
 
     # 5. DNS and docker_host.
     if ns.no_dns:
+        # An IP docker_host is this env's own address for the host (no live name involved), so it
+        # follows the new droplet and dk's later commands for the env (`restore`, `db check`)
+        # reach it; a hostname one is a name that may still be the old host's, and stays.
+        _docker_host_ip_replaced(info_path, ip, dry_run=False)
         print(
-            f"{label}: --no-dns: left the DNS records and docker_host as they were. The names "
-            f"still point where they did, and dk's other commands for this env still reach the "
-            f"host docker_host names. `dk {env_name} host provision --host {ip}` works on the "
-            f"new one by address; `dk {env_name} host --sync-dns` later points the names and "
-            f"docker_host at {ip} (it lists the changes first).",
+            f"{label}: --no-dns: left the DNS records alone; the names still point where they did. "
+            f"docker_host follows {ip} when it names an IP, and stays when it names a host: then "
+            f"dk's other commands for this env still reach that host, and "
+            f"`dk {env_name} host provision --host {ip}` works on the new one by address. "
+            f"`dk {env_name} host --sync-dns` later points the names (and docker_host) at {ip}, "
+            f"listing the changes first.",
             file=sys.stderr,
         )
     else:

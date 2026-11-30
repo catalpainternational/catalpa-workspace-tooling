@@ -434,7 +434,7 @@ digitalocean:
 
 ### Provision
 
-7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins` / `dns_origins`; `--no-dns` leaves DNS and `docker_host` alone):
+7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins` / `dns_origins`; `--no-dns` leaves DNS alone (an IP `docker_host` still follows the droplet)):
 
 ```bash
 uv run dk staging --dry-run host create
