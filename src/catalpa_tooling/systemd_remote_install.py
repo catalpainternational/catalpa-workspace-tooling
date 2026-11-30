@@ -268,7 +268,7 @@ def cmd_install_systemd_backups(
     except ValueError as e:
         print(str(e), file=sys.stderr)
         if fixed_only == "pgbackrest":
-            usage = "bkp_db install-systemd [--dry-run] [--enable]"
+            usage = "db install-systemd [--dry-run] [--enable]"
         elif fixed_only == "restic":
             usage = "bkp_files install-systemd [--dry-run] [--enable]"
         else:

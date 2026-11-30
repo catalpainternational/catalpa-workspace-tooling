@@ -1,4 +1,4 @@
-"""pgBackRest helpers for ``dk <env> bkp_db`` (see README_PGBACKREST.md)."""
+"""pgBackRest helpers for ``dk <env> db`` (see README_PGBACKREST.md)."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def validate_pgbackrest_env(env: dict[str, str]) -> str | None:
     if not resolve_stanza(env):
         return (
             "pgBackRest: set PGBR_STANZA or PGBR_S3_WRITE_STANZA / PGBR_S3_READ_STANZA "
-            "(and full PGBR_S3_* repo vars after `bkp_db configure`)."
+            "(and full PGBR_S3_* repo vars after `db configure`)."
         )
     return None
 
@@ -199,7 +199,7 @@ def ensure_db_service_running(
     if rc != 0:
         return rc
     print(
-        "bkp_db: `db` service is not running; starting it with "
+        "db: `db` service is not running; starting it with "
         "`docker compose up -d db --wait` …",
         file=sys.stderr,
     )
@@ -222,10 +222,10 @@ def ensure_db_service_running(
         print_cmd=True,
     )
     if r.returncode != 0:
-        print("bkp_db: could not start `db` service.", file=sys.stderr)
+        print("db: could not start `db` service.", file=sys.stderr)
         return r.returncode
     if not db_service_responds(compose_file, env):
-        print("bkp_db: `db` service did not become ready.", file=sys.stderr)
+        print("db: `db` service did not become ready.", file=sys.stderr)
         return 1
     return 0
 
@@ -625,7 +625,7 @@ def run_configure_verify_online_check(compose_file: str, env: dict[str, str]) ->
     if not db_service_responds(compose_file, env):
         print(
             "pgBackRest verify: `db` service is not running; skipped online `pgbackrest check`. "
-            "Start the stack, then run `dk <env> bkp_db check` or re-run `bkp_db configure verify`.",
+            "Start the stack, then run `dk <env> db check` or re-run `db configure verify`.",
             file=sys.stderr,
         )
         return 0
