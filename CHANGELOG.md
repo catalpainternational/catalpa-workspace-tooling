@@ -9,9 +9,6 @@
   follows the new droplet, a hostname one stays), for pre-building a host without moving live names. `dk <env> host --sync-dns` is the
   flip: it now lists each record it will create or change before doing so, and for a rendered
   host also rewrites an IP `docker_host` and gives that name the droplet's host key.
-
-## 2.0.0b5
-
 - **Every `ops.restic.data_volumes` entry is a stack volume on compose hosts** (#185). Before,
   only the first (primary media) volume was: a project that marked its other file volumes
   `external: true` failed its first `up` on a new host (Compose refuses a missing external
@@ -20,6 +17,9 @@
   confirmation lists the volumes it removes. `dk worktree remove --wipe` also removes the
   `worktree.seed_volumes`. Rendered (quadlet) hosts are unchanged. `fetch media` and `transfer`
   still carry only the first entry.
+
+## 2.0.0b5
+
 - **`dk <env> host`'s "docker_host differs from droplet" note no longer cries wolf** (found
   hand-testing #207). It stays quiet when the configured name resolves to the droplet's address
   (a compose `docker_host` written as a hostname), and for a rendered host, whose `docker_host`

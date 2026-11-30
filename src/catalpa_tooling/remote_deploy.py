@@ -228,7 +228,8 @@ def _confirm_deploy_wipe(
     """
     print(
         "WARNING: This will run `docker compose down -v` on the deployment host, then remove "
-        "external volumes for PostgreSQL data and Django media (database + uploads). "
+        "external volumes for PostgreSQL data, Django media and any other ops.restic.data_volumes "
+        "(database + uploads). "
         "Other external volumes (caddy_data, postgres_conf, pgbackrest_conf) are not removed.",
         file=sys.stderr,
     )
