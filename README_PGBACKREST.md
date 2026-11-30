@@ -308,6 +308,7 @@ Stack volumes are ensured (including host binds from `storage.volumes` when conf
 Not part of `pgbr_s3_write_*`; set in credentials or `info.yaml` env (uppercase):
 
 - `PGBR_REPO1_BUNDLE`, `PGBR_REPO1_BLOCK`, `PGBR_ARCHIVE_ASYNC` — `y`/`n`
+- `PGBR_START_FAST` — `y` writes `start-fast=y`: a backup forces its checkpoint instead of waiting for the next regular one (minutes on a quiet database). Unset (the default) writes nothing, as before. Worth it when a backup is taken with the app stopped, such as the final backup of a host move ([docs/CUTOVER_COMPOSE_TO_FCOS.md](docs/CUTOVER_COMPOSE_TO_FCOS.md)); costs one immediate checkpoint's I/O
 - `PGBR_PROCESS_MAX`, `PGBR_COMPRESS_LEVEL`
 - `PGBR_REPO1_RETENTION_FULL_TYPE`, `PGBR_REPO1_RETENTION_FULL`
 

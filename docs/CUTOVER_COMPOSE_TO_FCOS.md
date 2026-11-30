@@ -66,8 +66,13 @@ buckets. Every step says whether it was **rehearsed** or **not yet**. Times are 
 1. Announce; stop writes on compose prod (stop the app, keep `db` up).
 2. **Final backups on compose prod**: `dk <env> db backup` (incr), `dk <env> files backup`.
    Media: **19 s** for 2.6 GiB. The database incremental waited about 4 minutes for a
-   checkpoint on the rehearsal host: force one first (`CHECKPOINT;` in the database) or set
-   pgBackRest's `start-fast` so the freeze isn't spent waiting. *Not yet.*
+   checkpoint on the rehearsal host. Set `PGBR_START_FAST=y` in the env (README_PGBACKREST.md,
+   tuning) before the day, so pgBackRest forces its checkpoint and the freeze isn't spent
+   waiting (#250). It is written into the backup configuration, so it reaches compose prod at
+   a deploy that rewrites it (the next `dk <env>` that materialises the configs), not by
+   itself: do that ahead of the day, and read the configuration on the host to be sure. It
+   applies to every backup from then on, the nightly ones too. The one-off form
+   (`db backup --start-fast`) isn't implemented. *Not yet rehearsed.*
 3. Stop compose prod entirely: nothing archives after this (rule 2).
 4. **Restore the delta onto the stopped new host**: `dk <env> restore` (confirm the env name).
    The database picks the newest backup and replays WAL; media takes the final snapshot:
