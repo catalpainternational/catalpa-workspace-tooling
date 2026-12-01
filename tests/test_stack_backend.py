@@ -288,7 +288,7 @@ def test_compose_dump_db_checks_the_archive_and_only_the_asked_minimum(site, tmp
     seen = {}
     body = b"PGDMP" + b"\0" * 10
 
-    def fake(compose_file, env, d, extra, *, database=None):
+    def fake(compose_file, env, d, extra, *, database=None, service="db"):
         seen.update(extra=extra, database=database)
         d.write_bytes(body)
         return 0

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **dk no longer assumes a Django project in four places (part of #241, found setting up a Laravel app).**
+  `dk --version` prints the version outside a project instead of a traceback. `dk <env> db restore`
+  starts and runs in the service named by `stack.services.db` (also for `ops.post_db_restore`
+  `db_psql` hooks), not a service literally called `db`. The build-label override only stamps services
+  that have a `build:`, so a role that pulls a public image no longer gets an empty build section.
+  A `pg_restore` that exits 1 only because it ignored errors ("errors ignored on restore") counts as a
+  finished restore, with a warning, so `ops.post_db_restore` runs; any other failure still stops. Still
+  open: `dk <env>` creating volumes the stack doesn't declare (`django_media`, `caddy_data`,
+  `postgres_conf`, `pgbackrest_conf`), and the pgBackRest, `worktree` and `transfer` paths that still use
+  `db` as the service name.
 - **`render: true` on a compose env (tooling 2.0, M7 slice 1; [docs/M7_COMPOSE_RENDER.md](docs/M7_COMPOSE_RENDER.md)).** The
   env's host-side files are rendered to `docker/envs/<env>/generated/compose/` and compared with
   `dk <env> check`. So far the render holds only a manifest and the `storage.volumes` section;
