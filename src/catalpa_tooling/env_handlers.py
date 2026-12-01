@@ -422,6 +422,15 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
         if is_compose_render_command(ns):
             return handle_compose_render(ns, config, env_name)
+    if compose_rendered and env_command == "zabbix" and getattr(ns, "zabbix_command", None) == "install":
+        print(
+            f"dk {env_name}: `zabbix install` is refused: this env has `render: true`, so the "
+            f"agent's unit, userparameters and env file are committed files. Set `monitoring: "
+            f"zabbix`, run `dk {env_name} render`, commit, then `dk {env_name} apply` and "
+            f"`dk {env_name} secrets push`.",
+            file=sys.stderr,
+        )
+        return 2
     from catalpa_tooling.fcos.cli import route as route_rendered_host
 
     rc = route_rendered_host(ns, config, env_name, runtime)

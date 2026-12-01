@@ -66,11 +66,16 @@ def restic_env_text(config: ProjectConfig, env: dict[str, str], project: str) ->
     return "\n".join(lines) + "\n"
 
 
-def secret_env_text(kind: str, credentials: dict) -> tuple[str, list[str]]:
+def secret_env_text(kind: str, credentials: dict, keys: list[str] | None = None) -> tuple[str, list[str]]:
     """(the ``*.secret.env`` text, problems) from the decrypted credentials. Never printed."""
     by_key = {str(k).upper(): str(v) for k, v in credentials.items() if k != "sops" and not isinstance(v, dict | list)}
     lines = [HEADER.rstrip("\n")]
-    if kind == "pgbackrest":
+    if kind == "zabbix":
+        missing = [k for k in keys or [] if not _clean(by_key.get(k))]
+        if missing:
+            return "", [f"credentials.yaml has no {', '.join(m.lower() for m in missing)}"]
+        lines += [f"{k}={_clean(by_key.get(k))}" for k in sorted(keys or [])]
+    elif kind == "pgbackrest":
         stanza = _clean(by_key.get("PGBR_S3_WRITE_STANZA") or by_key.get("PGBR_STANZA"))
         if not stanza:
             return "", ["credentials.yaml has no pgbr_s3_write_stanza (`db configure stanza-create` makes it)"]

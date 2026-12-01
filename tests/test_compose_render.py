@@ -233,6 +233,118 @@ def test_diff_never_shows_secrets_from_an_old_env_file(bero) -> None:
     state = ch.parse_state("")
     state.files[env] = ch.HostFile(mode=0o600, owner="root", text=old)
     plan = ch.make_plan(c, state)
-    shown = "\n".join(ch.describe(plan))
+    shown = "\n".join(ch.describe_plan(plan))
     assert "hunter2" not in shown and "abc123" not in shown
     assert "RESTIC_PASSWORD=<redacted>" in shown
+
+
+# --- Slice 3: the Zabbix agent ---------------------------------------------------------------
+
+from catalpa_tooling.compose_render.monitoring import merge_env_text  # noqa: E402
+from catalpa_tooling.fcos.render import RenderError  # noqa: E402
+
+
+@pytest.fixture
+def bero_zabbix(bero):
+    info = bero.deploy_envs_dir / "staging" / "info.yaml"
+    text = info.read_text(encoding="utf-8")
+    text = text.replace("env:\n", "monitoring: zabbix\nenv:\n  zabbix_docker_group_gid: \"988\"\n", 1)
+    info.write_text(text, encoding="utf-8")
+    return bero
+
+
+def test_zabbix_files_are_rendered(bero_zabbix) -> None:
+    files = render_compose_env(bero_zabbix, "staging").files
+    manifest = json.loads(files["manifest.json"])
+    unit = files["zabbix/bero_shape-zabbix-agent2.service"]
+    assert unit.count("--env-file") == 2 and "zabbix-agent2.secret.env" in unit
+    assert "--group-add 988" in unit
+    env = files["zabbix/zabbix-agent2.docker.env"]
+    assert "ZBX_HOSTNAME=bero-staging.example" in env and "ZBX_TLSCONNECT=psk" in env
+    assert "ZBX_METADATA=docker app" in env
+    assert "@@dk-secret" not in "".join(files.values())
+    secret = manifest["secret_files"]["/etc/bero_shape/zabbix-agent2.secret.env"]
+    assert secret == {"kind": "zabbix", "mode": "0600", "keys": ["ZBX_TLSPSK", "ZBX_TLSPSKIDENTITY"]}
+    assert manifest["services"] == ["bero_shape-zabbix-agent2.service"]
+    assert list(manifest["merge_env"]) == ["/etc/bero_shape/zabbix-agent2.docker.env"]
+    up = files["zabbix/99-bero_shape-userparams.conf"] if "zabbix/99-bero_shape-userparams.conf" in files else next(
+        v for k, v in files.items() if k.startswith("zabbix/") and k.endswith(".conf")
+    )
+    restic_item = next(ln for ln in up.splitlines() if ln.startswith("UserParameter=restic.snapshots,"))
+    assert "--env-file /etc/bero_shape/restic-files-backup.env --env-file /etc/bero_shape/restic-files-backup.secret.env" in restic_item
+    assert "zabbix install" not in up and "docs/M7_COMPOSE_RENDER.md" in up
+
+
+def test_zabbix_needs_the_docker_group_id(bero_zabbix) -> None:
+    info = bero_zabbix.deploy_envs_dir / "staging" / "info.yaml"
+    info.write_text(info.read_text(encoding="utf-8").replace('  zabbix_docker_group_gid: "988"\n', ""), encoding="utf-8")
+    with pytest.raises(RenderError, match="docker group id"):
+        render_compose_env(bero_zabbix, "staging")
+
+
+def test_merge_env_text_keeps_the_hosts_other_keys() -> None:
+    host = "# mine\nZBX_SERVER_HOST=old\nZBX_EXTRA=keep\nZBX_SERVER_HOST=dup\nZBX_TLSPSK=oldpsk\n"
+    merged = merge_env_text(host, {"ZBX_SERVER_HOST": "new", "ZBX_HOSTNAME": "h"})
+    assert merged == "# mine\nZBX_SERVER_HOST=new\nZBX_EXTRA=keep\nZBX_TLSPSK=oldpsk\nZBX_HOSTNAME=h\n"
+    assert merge_env_text(merged, {"ZBX_SERVER_HOST": "new", "ZBX_HOSTNAME": "h"}) == merged  # idempotent
+    assert merge_env_text(None, {"A": "1"}) == "A=1\n"
+
+
+def _zbx_state(c: ch.Committed, *, env_text: str | None):
+    state = ch.HostState(
+        files={
+            e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
+            for e in c.manifest["install"]
+        },
+        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        links=dict(ch._timer_links(c)),
+    )
+    for dest in c.manifest["merge_env"]:
+        state.files[dest] = None if env_text is None else ch.HostFile(mode=0o600, owner="root", text=env_text)
+    return state
+
+
+def test_zabbix_env_is_merged_never_replaced_and_never_shown(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    owned = c.files["zabbix/zabbix-agent2.docker.env"]
+    host_env = "ZBX_LOCAL=mine\nZBX_TLSPSK=topsecretpsk\nZBX_SERVER_HOST=stale.example\n"
+    plan = ch.make_plan(c, _zbx_state(c, env_text=host_env))
+    change = next(x for x in plan.changes if x.dest.endswith("zabbix-agent2.docker.env"))
+    assert "ZBX_LOCAL=mine" in change.new and "ZBX_TLSPSK=topsecretpsk" in change.new  # kept on the host
+    assert "ZBX_SERVER_HOST=stale.example" not in change.new
+    shown = "\n".join(ch.describe_plan(plan))
+    assert "topsecretpsk" not in shown and "ZBX_TLSPSK=<redacted>" in shown
+    # A host that already has the owned keys is in sync, and the committed owned file is not copied over it.
+    merged = merge_env_text(host_env, ch.parse_env_text(owned))
+    plan = ch.make_plan(c, _zbx_state(c, env_text=merged))
+    assert plan.files_in_sync and plan.secrets_in_sync
+
+
+def test_changed_agent_files_restart_it_and_a_new_one_is_enabled(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    owned = ch.parse_env_text(c.files["zabbix/zabbix-agent2.docker.env"])
+    state = _zbx_state(c, env_text=merge_env_text(None, owned))
+    unit = "/etc/systemd/system/bero_shape-zabbix-agent2.service"
+    state.files[unit] = ch.HostFile(mode=0o644, owner="root", text=state.files[unit].text + "# x\nRestartSec=1\n")
+    plan = ch.make_plan(c, state)
+    r = ch.restarts_for(c, plan)
+    assert r.services == ["bero_shape-zabbix-agent2.service"] and r.reload
+    script = ch.apply_script(c, plan, r)
+    assert "systemctl restart bero_shape-zabbix-agent2.service" in script and "enable --now" not in script
+    assert "--no-restart" not in script
+    # Not enabled yet: enable --now starts it with the new files; no separate restart.
+    state.links.pop("/etc/systemd/system/multi-user.target.wants/bero_shape-zabbix-agent2.service")
+    plan = ch.make_plan(c, state)
+    r = ch.restarts_for(c, plan)
+    assert r.services == []
+    assert "systemctl enable --now bero_shape-zabbix-agent2.service" in ch.apply_script(c, plan, r)
+
+
+def test_zabbix_install_is_refused_with_render_on(bero_zabbix, capsys) -> None:
+    from catalpa_tooling.cli.dk_argv import normalize_dk_env_argv
+    from catalpa_tooling.dk_parser import build_dk_parser
+    from catalpa_tooling.env_handlers import handle_env_command
+
+    ns_ = build_dk_parser(bero_zabbix).parse_args(normalize_dk_env_argv(["staging", "zabbix", "install"]))
+    assert handle_env_command(ns_, bero_zabbix) == 2
+    assert "`zabbix install` is refused" in capsys.readouterr().err

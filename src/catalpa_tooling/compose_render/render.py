@@ -53,11 +53,35 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     except BackupSettingsError as exc:
         raise RenderError(str(exc)) from exc
     config_dir = config.ops.config_dir if config.has_ops else f"/etc/{config.meta.name}"
+    from catalpa_tooling.monitoring_setting import MonitoringSettingError, monitoring_of
+
+    try:
+        monitored = monitoring_of(info) == "zabbix"
+    except MonitoringSettingError as exc:
+        raise RenderError(f"{env_name}: {exc}") from exc
     env: dict[str, str] = {}
-    if roles.backups:
+    if roles.backups or monitored:
         env = _compose_settings(config, env_name, info)
     b = backup_files(config, roles, env, config_dir=config_dir)
-    install = sorted(b.install, key=lambda i: i["file"])
+    install = list(b.install)
+    secret_files = dict(b.secret_files)
+    files = dict(b.files)
+    merge_env: dict[str, dict] = {}
+    services: list[str] = []
+    service_files: dict[str, list[str]] = {}
+    if monitored:
+        from catalpa_tooling.compose_render.monitoring import monitoring_files
+        from catalpa_tooling.remote_deploy import _zabbix_env_defaults
+
+        restic_secret = next((d for d, spec in b.secret_files.items() if spec["kind"] == "restic"), None)
+        m = monitoring_files(
+            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_file=restic_secret
+        )
+        files.update(m.files)
+        install += m.install
+        merge_env, secret_files = m.merge_env, {**secret_files, **m.secret_files}
+        services, service_files = m.services, m.service_files
+    install = sorted(install, key=lambda i: i["file"])
     manifest_dest = f"{config_dir}/compose-manifest.json"
     install.append({"file": MANIFEST, "dest": manifest_dest, "owner": "root", "mode": "0644"})
     manifest = {
@@ -67,10 +91,13 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         "config_dir": config_dir,
         "storage": {"volumes": volumes},
         "timers": b.timers,
-        "secret_files": dict(sorted(b.secret_files.items())),
+        "services": services,
+        "service_files": service_files,
+        "merge_env": dict(sorted(merge_env.items())),
+        "secret_files": dict(sorted(secret_files.items())),
         "install": install,
     }
-    files = {**b.files, MANIFEST: json.dumps(manifest, indent=2) + "\n"}
+    files[MANIFEST] = json.dumps(manifest, indent=2) + "\n"
     return Render(files=files, compose_file="")
 
 

@@ -44,9 +44,18 @@ room for per-target renders):
 2. **Env files** for those units, holding **no secret values**. Credentials are referenced the
    way the quadlet render does (markers in the committed file); values are supplied by
    `apply` at install time.
-3. **Zabbix**: agent unit, userparams conf, env file skeleton. `render_userparams_conf` and
-   `_unit_file_content` already build text and are reused; `monitoring_files` in
-   `fcos/monitoring.py` is the quadlet counterpart.
+3. **Zabbix** (built): with `monitoring: zabbix`, the agent's systemd unit, userparameters
+   file and a *merged* env file. The render lists the keys it owns (`ZBX_SERVER_HOST`,
+   `ZBX_HOSTNAME`, `ZBX_ACTIVE_ALLOW`, `ZBX_METADATA`, other non-secret `ZBX_*`, and
+   `ZBX_TLSCONNECT=psk` when both PSK credentials exist); `apply` sets those and keeps every
+   other line on the host. Credential-valued keys (the TLS PSK and its identity) go to a
+   pushed `zabbix-agent2.secret.env` that the unit reads as a second `--env-file`; an old PSK
+   left in the merged file is harmless (the later file wins) and can be removed by hand.
+   `apply` enables the unit and restarts it when its unit, userparameters or env file
+   changed (not when it was just enabled). The docker group id can't be looked up by a render:
+   set `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent
+   image other than the default via `zabbix_image`. `zabbix install` is refused with
+   `render: true` (`enable`, `disable`, `restart`, `logs` still work).
 4. **Storage**: a declarative host-paths/volumes section in the manifest (what `storage.volumes`
    and `storage.data_volume` say), applied idempotently by `apply`. Creating DigitalOcean
    volumes is host *creation* and stays in `host create`; `apply` only creates directories and

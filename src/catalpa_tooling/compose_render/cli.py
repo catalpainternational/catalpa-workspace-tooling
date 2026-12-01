@@ -75,7 +75,7 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
         return h.push_secret_files(target, c, credentials_for_env(config, env_name), dry_run=dry_run)
     state = h.read_host(target, c)
     plan = h.make_plan(c, state)
-    lines = h.describe(plan, show_diff=not getattr(ns, "names_only", False))
+    lines = h.describe_plan(plan, show_diff=not getattr(ns, "names_only", False))
     in_sync = plan.files_in_sync and plan.secrets_in_sync
     if command == "diff":
         for line in lines:
