@@ -12,7 +12,8 @@ from pathlib import Path
 import yaml
 
 from catalpa_tooling.config import ProjectConfig
-from catalpa_tooling.fcos.render import MANIFEST, Render, RenderError
+from catalpa_tooling.compose_render.backups import backup_files
+from catalpa_tooling.fcos.render import MANIFEST, Render, RenderError, credential_keys
 from catalpa_tooling.storage_config import StorageConfigError, parse_storage_volumes_from_info
 
 #: Under ``docker/envs/<env>/``, beside ``generated/fcos`` for a rendered quadlet host.
@@ -45,11 +46,43 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
                 if v is not None
             }
         volumes[key] = entry
+    from catalpa_tooling.backup_settings import BackupSettingsError, backup_settings
+
+    try:
+        roles = backup_settings(config, env_name, info)
+    except BackupSettingsError as exc:
+        raise RenderError(str(exc)) from exc
+    config_dir = config.ops.config_dir if config.has_ops else f"/etc/{config.meta.name}"
+    env: dict[str, str] = {}
+    if roles.backups:
+        env = _compose_settings(config, env_name, info)
+    b = backup_files(config, roles, env, config_dir=config_dir)
+    install = sorted(b.install, key=lambda i: i["file"])
+    manifest_dest = f"{config_dir}/compose-manifest.json"
+    install.append({"file": MANIFEST, "dest": manifest_dest, "owner": "root", "mode": "0644"})
     manifest = {
         "version": MANIFEST_VERSION,
         "runtime": "compose",
         "env": env_name,
+        "config_dir": config_dir,
         "storage": {"volumes": volumes},
-        "install": [],
+        "timers": b.timers,
+        "secret_files": dict(sorted(b.secret_files.items())),
+        "install": install,
     }
-    return Render(files={MANIFEST: json.dumps(manifest, indent=2) + "\n"}, compose_file="")
+    files = {**b.files, MANIFEST: json.dumps(manifest, indent=2) + "\n"}
+    return Render(files=files, compose_file="")
+
+
+def _compose_settings(config: ProjectConfig, env_name: str, info: dict) -> dict[str, str]:
+    """What the env's compose settings resolve to (credentials as markers: no SOPS, no SSH)."""
+    from catalpa_tooling.fcos.quadlets import SECRET_MARK
+    from catalpa_tooling.fcos.render import compose_env
+    from catalpa_tooling.project_credentials import env_credentials_path, project_credentials_path
+
+    keys = credential_keys(project_credentials_path(config)) | credential_keys(
+        env_credentials_path(config, env_name)
+    )
+    markers = {k: SECRET_MARK.format(key=k.upper()) for k in keys}
+    _compose_file, env, _pulled = compose_env(config, env_name, info, markers)
+    return env

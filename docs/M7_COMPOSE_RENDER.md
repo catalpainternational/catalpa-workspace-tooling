@@ -97,6 +97,68 @@ Existing hosts were installed imperatively, so the first `apply` must not fight 
    apply-target seam moved to slice 2: slice 1 has nothing to install, so a seam would have
    no consumer to shape it (`Committed` also assumes a rootless Podman host: `user`, `uid`,
    `home`).
+2. **Backups** (built): pgBackRest and restic units, timers, scripts and committed env files;
+   `*.secret.env` files pushed by `secrets push` (pgBackRest's stanza, restic's repository and
+   keys; units read them as a second `EnvironmentFile=-`); `diff`, `apply` (files, `daemon-reload`,
+   enable timers, restart changed timers, remove dropped files) and `secrets push`;
+   `install-systemd` / `db init --install-systemd` refused with `render: true`. The seam
+   was not extracted: `compose_render/host.py` reuses `fcos.host`'s `Host`, `Change`, `Plan`
+   and `describe` and has its own plan/apply for the one-login system-systemd host. Extract
+   a shared interface when slice 3 or 4 shows what the two have in common. Hand-test on a
+   project with a compose host.
+3. **Zabbix**: agent unit, userparams conf, env file skeleton. `render_userparams_conf` and
+   `_unit_file_content` already build text and are reused; `monitoring_files` in
+   `fcos/monitoring.py` is the quadlet counterpart.
+4. **Storage**: a declarative host-paths/volumes section in the manifest (what `storage.volumes`
+   and `storage.data_volume` say), applied idempotently by `apply`. Creating DigitalOcean
+   volumes is host *creation* and stays in `host create`; `apply` only creates directories and
+   verifies mounts.
+5. A **manifest** like `manifest.json`: file list, owners, modes, timers, secrets, so `diff`
+   and `apply` can remove files a later render no longer has.
+
+## Reuse vs new
+
+- Reuse unchanged: `compare_render`, `write_render`, `Committed`, the plan/describe/diff machinery
+  in `fcos/host.py` (`make_plan`, `describe`), settings parsing where it is not quadlet-specific.
+- Needs a seam: `host.py`'s `apply_script` assumes a rootless Podman host (core + deploy
+  accounts, user systemd, quadlet generator, `podman unshare`). A compose host has one
+  `docker_host` login, root or sudo, system systemd and Docker. Extract an "apply target"
+  interface (install files, daemon-reload, enable timers, restart what changed) with a quadlet
+  and a compose implementation, in the same way M5 did for `StackBackend`.
+- New: compose emitter for backups, a compose `restarts_for` (which timers/services to
+  restart after a file change; compose containers themselves are not touched by `apply`),
+  secret push to env files (root-owned, 0600) instead of Podman secrets.
+
+## Commands
+
+| Command | Compose behaviour after M7 |
+|---|---|
+| `render`, `check`, `diff` | Write / compare the committed render. `check` runs in CI like the quadlet one |
+| `apply [--dry-run]` | Install files, `daemon-reload`, enable timers, create storage dirs. Never restarts the app |
+| `secrets push` | Writes credential values into the env files on the host |
+| bare `dk <env>` | Unchanged for compose (`up -d`); optionally warns when `check` is stale (decided: warn and deploy) |
+| `install-systemd`, `zabbix install`, `storage ensure`, `db init` | Refused with a hint on envs that opted in. `db init` keeps the pgBackRest stanza creation (`db configure stanza-create`), which is a database action, not host config |
+
+## Opt-in and migration
+
+Existing hosts were installed imperatively, so the first `apply` must not fight them.
+
+- Opt-in per env in `info.yaml` (working name `render: true`), so projects move one env at a
+  time and 1.x users are unaffected.
+- First `diff` on an existing host shows every file as changed or adopted. `apply --adopt`
+  (first run only) records current host files as the baseline when content matches the
+  render, and lists those that don't, so a project can reconcile before applying.
+- Zabbix's env file is merged on the host today (`_merge_env_keys`) to keep host-local keys
+  such as generated metadata tokens. The render needs a rule: keys the render owns are
+  overwritten, other keys are preserved. This is the riskiest part of the migration.
+
+## Slices
+
+1. **Opt-in + manifest** (built): `render: true`, `compose_render/`, `render`/`check` with a
+   storage-only manifest. No host writes. `diff` and `apply` answer "not built yet". The
+   apply-target seam moved to slice 2: slice 1 has nothing to install, so a seam would have
+   no consumer to shape it (`Committed` also assumes a rootless Podman host: `user`, `uid`,
+   `home`).
 2. **Backups**: compose emitter, env files, timers; `apply` for them; refuse
    `install-systemd` on opted-in envs. Hand-test on a project with a staging compose host.
 3. **Zabbix**: render + merge rule; refuse `zabbix install`.

@@ -7,6 +7,12 @@
   `dk <env> check`. So far the render holds only a manifest and the `storage.volumes` section;
   `diff` and `apply` answer that they aren't built yet, and nothing touches a host. Refused on a
   `runtime: quadlet` env, whose host is always rendered.
+- **Backup units as committed files on a `render: true` compose env (M7 slice 2).** `render`
+  writes the pgBackRest and restic units, timers, scripts and env files from `backups:` and
+  `ops.systemd_units`; `diff` compares them with the host, `apply` installs what differs
+  (reloads systemd, enables timers, restarts changed timers, never touches app containers), and
+  `secrets push` writes the stanza and restic credentials to root-only `*.secret.env` files the
+  units read. `install-systemd` and `db init --install-systemd` are refused on such an env.
 
 ## 2.0.0b6
 

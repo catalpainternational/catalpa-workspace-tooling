@@ -1,0 +1,290 @@
+"""Put a committed compose render on its host: ``dk <env> diff|apply`` and ``secrets push``.
+
+Reuses ``fcos.host``'s SSH wrapper and plan types. The compose host has one login (the
+``docker_host`` user, root or with sudo) and system systemd; ``apply`` writes files, reloads
+systemd, enables timers and restarts changed ones, and never touches the app's containers."""
+
+from __future__ import annotations
+
+import base64
+import json
+import posixpath
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from catalpa_tooling.fcos.host import (
+    COMMENTS_ONLY,
+    Change,
+    HostError,
+    HostFile,
+    Plan,
+    comments_only,
+    describe,
+)
+from catalpa_tooling.fcos.host import Host as _Host
+from catalpa_tooling.fcos.render import MANIFEST
+
+TIMER_WANTS = "/etc/systemd/system/timers.target.wants"
+
+
+@dataclass(frozen=True)
+class ComposeHost(_Host):
+    login: str = "root"
+
+    def root_script(self, script: str) -> str:
+        cmd = "sh -s" if self.login == "root" else "sudo sh -s"
+        return self.ssh(self.login, cmd, input=script.encode()).stdout.decode()
+
+
+def host_from_docker_host(docker_host: str | None, override: str | None) -> ComposeHost:
+    from catalpa_tooling.ssh_known_hosts import _ssh_port_from_docker_host, ssh_host_from_docker_host
+    from catalpa_tooling.systemd_remote_install import parse_docker_host_to_ssh_target
+
+    raw = docker_host or ""
+    host = override or ssh_host_from_docker_host(raw)
+    if not host:
+        raise HostError("info.yaml has no ssh:// docker_host; pass --host")
+    try:
+        login = parse_docker_host_to_ssh_target(raw).partition("@")[0]
+    except ValueError:
+        login = "root"
+    return ComposeHost(address=host, port=_ssh_port_from_docker_host(raw), login=login or "root")
+
+
+@dataclass(frozen=True)
+class Committed:
+    manifest: dict
+    files: dict[str, str]
+
+    @property
+    def manifest_dest(self) -> str:
+        return f"{self.manifest['config_dir']}/compose-manifest.json"
+
+
+def load_committed(gen_dir: Path) -> Committed:
+    path = gen_dir / MANIFEST
+    if not path.is_file():
+        raise HostError(f"{path} is missing: run `dk <env> render` and commit")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    files = {}
+    for entry in manifest["install"]:
+        src = gen_dir / entry["file"]
+        if not src.is_file():
+            raise HostError(f"{src} is in the manifest but missing")
+        files[entry["file"]] = src.read_text(encoding="utf-8")
+    return Committed(manifest=manifest, files=files)
+
+
+def _timer_links(c: Committed) -> dict[str, str]:
+    return {f"{TIMER_WANTS}/{t}": f"/etc/systemd/system/{t}" for t in c.manifest.get("timers") or []}
+
+
+def state_script(c: Committed) -> str:
+    q = shlex.quote
+    lines = [
+        "set -u",
+        "f() { if [ -f \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" \"$(stat -c %a \"$1\")\" "
+        "\"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; else printf 'M\\t%s\\n' \"$1\"; fi; }",
+        "s() { if [ -f \"$1\" ]; then printf 'P\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\"; else printf 'Q\\t%s\\n' \"$1\"; fi; }",
+        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; else printf 'X\\t%s\\n' \"$1\"; fi; }",
+    ]
+    lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
+    lines += [f"s {q(p)}" for p in c.manifest.get("secret_files") or {}]
+    lines += [f"l {q(p)}" for p in _timer_links(c)]
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class HostState:
+    files: dict[str, HostFile | None]
+    secret_files: dict[str, int | None]
+    links: dict[str, str | None]
+
+
+def parse_state(out: str) -> HostState:
+    s = HostState({}, {}, {})
+    for line in out.splitlines():
+        p = line.split("\t")
+        if p[0] == "F" and len(p) == 5:
+            s.files[p[1]] = HostFile(
+                mode=int(p[2], 8), owner=p[3], text=base64.b64decode(p[4]).decode("utf-8", errors="replace")
+            )
+        elif p[0] == "M":
+            s.files[p[1]] = None
+        elif p[0] == "P" and len(p) == 3:
+            s.secret_files[p[1]] = int(p[2], 8)
+        elif p[0] == "Q":
+            s.secret_files[p[1]] = None
+        elif p[0] == "L" and len(p) == 3:
+            s.links[p[1]] = p[2]
+        elif p[0] == "X":
+            s.links[p[1]] = None
+    return s
+
+
+def read_host(host: ComposeHost, c: Committed) -> HostState:
+    return parse_state(host.root_script(state_script(c)))
+
+
+def _shown(dest: str, text: str) -> str:
+    """The host's text as ``diff`` may show it: an older ``install-systemd`` put secret values in
+    the env files, so their sensitive lines are redacted. Only for display."""
+    if not dest.endswith(".env"):
+        return text
+    from catalpa_tooling.systemd_remote_install import redact_env_file_content
+
+    return redact_env_file_content(text)
+
+
+def make_plan(c: Committed, state: HostState) -> Plan:
+    p = Plan()
+    for e in sorted(c.manifest["install"], key=lambda e: e["dest"]):
+        want_mode = int(e["mode"], 8)
+        new = c.files[e["file"]]
+        have = state.files.get(e["dest"])
+        args = dict(dest=e["dest"], file=e["file"], owner=e["owner"], mode=want_mode, new=new)
+        if have is None:
+            p.changes.append(Change(why="new", **args))
+        elif have.text != new:
+            same = have.mode == want_mode and have.owner == e["owner"]
+            why = COMMENTS_ONLY if same and comments_only(have.text, new) else "changed"
+            p.changes.append(Change(why=why, old=_shown(e["dest"], have.text), **args))
+        elif have.mode != want_mode:
+            p.changes.append(Change(why=f"mode {have.mode:o} → {want_mode:o}", old=have.text, **args))
+        elif have.owner != e["owner"]:
+            p.changes.append(Change(why=f"owner {have.owner} → {e['owner']}", old=have.text, **args))
+    applied = state.files.get(c.manifest_dest)
+    if applied is not None:
+        try:
+            before = json.loads(applied.text)
+        except ValueError:
+            before = {}
+        wanted = {e["dest"] for e in c.manifest["install"]}
+        p.remove = sorted({e["dest"] for e in before.get("install") or []} - wanted)
+    for link, target in sorted(_timer_links(c).items()):
+        if state.links.get(link) != target:
+            p.links.append((link, target))
+    for path, spec in sorted((c.manifest.get("secret_files") or {}).items()):
+        have_mode = state.secret_files.get(path)
+        if have_mode is None:
+            p.secrets_missing.append(path)
+        elif have_mode != int(spec["mode"], 8):
+            p.secrets_missing.append(f"{path} (mode {have_mode:o}, want {spec['mode']})")
+    return p
+
+
+@dataclass
+class Restarts:
+    timers: list[str]
+    reload: bool
+
+
+def restarts_for(c: Committed, p: Plan) -> Restarts:
+    """Timers whose unit file changed and that stay enabled restart (a one-shot service a timer
+    starts is never restarted); systemd reloads when any unit file changed or went."""
+    timers = set(c.manifest.get("timers") or [])
+    changed = [ch for ch in p.changes if ch.restarts and ch.old is not None]
+    enabled_now = {posixpath.basename(link) for link, _ in p.links}
+    restart = sorted(
+        {posixpath.basename(ch.dest) for ch in changed if posixpath.basename(ch.dest) in timers} - enabled_now
+    )
+    unit_files = [d for d in [ch.dest for ch in p.changes] + p.remove if d.startswith("/etc/systemd/system/")]
+    return Restarts(timers=restart, reload=bool(unit_files))
+
+
+def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) -> str:
+    q = shlex.quote
+    lines = ["set -eu", "umask 022"]
+    made: set[str] = set()
+    for ch in p.changes:
+        parent = posixpath.dirname(ch.dest)
+        if parent not in made:
+            made.add(parent)
+            lines.append(f"[ -d {q(parent)} ] || install -d -m 0755 {q(parent)}")
+        payload = base64.b64encode(ch.new.encode()).decode()
+        lines += [
+            f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")})',
+            f"printf %s {q(payload)} | base64 -d > \"$t\"",
+            'chown root:root "$t"',
+            f'chmod {ch.mode:o} "$t"',
+            f'mv -f "$t" {q(ch.dest)}',
+            f"restorecon {q(ch.dest)} 2>/dev/null || true",
+        ]
+    for dest in p.remove:
+        if dest.endswith(".timer"):
+            lines.append(f"systemctl disable --now {q(posixpath.basename(dest))} 2>/dev/null || true")
+        lines.append(f"rm -f {q(dest)}")
+    if r.reload:
+        lines.append("systemctl daemon-reload")
+    for _link, target in p.links:
+        lines.append(f"systemctl enable --now {q(posixpath.basename(target))}")
+    if restart and r.timers:
+        lines.append("systemctl restart " + " ".join(q(t) for t in r.timers))
+    return "\n".join(lines) + "\n"
+
+
+def push_secret_files(host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool) -> int:
+    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed."""
+    from catalpa_tooling.compose_render.backups import secret_env_text
+
+    q = shlex.quote
+    lines = ["set -eu", "umask 077"]
+    problems = []
+    for dest, spec in sorted((c.manifest.get("secret_files") or {}).items()):
+        text, errs = secret_env_text(spec["kind"], credentials)
+        if errs:
+            problems += [f"{dest}: {e}" for e in errs]
+            continue
+        if dry_run:
+            print(f"dry-run: would write {dest} (mode {spec['mode']})", file=sys.stderr)
+            continue
+        payload = base64.b64encode(text.encode()).decode()
+        lines += [
+            f"[ -d {q(posixpath.dirname(dest))} ] || install -d -m 0755 {q(posixpath.dirname(dest))}",
+            f't=$(mktemp {q(dest + ".dk-XXXXXX")})',
+            f"printf %s {q(payload)} | base64 -d > \"$t\"",
+            f'chmod {spec["mode"]} "$t"',
+            f'mv -f "$t" {q(dest)}',
+            f"echo pushed {q(dest)}",
+        ]
+    if problems:
+        for pr in problems:
+            print(f"secrets push: {pr}", file=sys.stderr)
+        return 1
+    if dry_run:
+        return 0
+    out = host.root_script("\n".join(lines) + "\n")
+    for line in out.splitlines():
+        if line.startswith("pushed "):
+            print(f"  {line[len('pushed '):]}: pushed", file=sys.stderr)
+    return 0
+
+
+def run_apply(
+    c: Committed, host: ComposeHost, plan: Plan, lines: list[str], env_name: str,
+    *, dry_run: bool, yes: bool, no_restart: bool,
+) -> int:  # fmt: skip
+    r = restarts_for(c, plan)
+    for line in lines:
+        print(line)
+    sys.stdout.flush()
+    if r.timers:
+        verb = "Would restart (--no-restart: not restarted)" if no_restart else "Restarts"
+        print(f"{verb}: {', '.join(r.timers)}", file=sys.stderr)
+    if dry_run:
+        print("dry-run: nothing changed.", file=sys.stderr)
+        return 0
+    if not yes:
+        from catalpa_tooling.cli_confirm import confirm_yes_default_no
+
+        if not confirm_yes_default_no(f"Apply this to {host.address} ({env_name})? [y/N]: "):
+            print("Nothing changed.", file=sys.stderr)
+            return 1
+    host.root_script(apply_script(c, plan, r, restart=not no_restart))
+    print(f"{host.address}: {len(plan.changes)} files installed, {len(plan.remove)} removed.", file=sys.stderr)
+    return 0
+
+
+__all__ = ["describe"]
