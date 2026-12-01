@@ -105,6 +105,16 @@ def pgbackrest(b: ComposeBackend, sub: str, ns: argparse.Namespace, *, dry_run: 
     )
 
     config, env, compose_file = b.config, b.env, b.ctx.compose_file
+    if sub == "init" and _render_on(b):
+        n = b.env_name
+        print(
+            f"dk {n}: `db init` is refused: this env has `render: true`. A deploy (`dk {n}`) already "
+            "creates the volumes and writes the pgBackRest config on every `up`, so on a new host "
+            f"run, in order: `dk {n} apply`, `dk {n} secrets push`, `dk {n}`, "
+            f"`dk {n} db configure stanza-create`.",
+            file=sys.stderr,
+        )
+        return 2
     if sub in ("init", "configure"):
         img = postgres_image_from_env(env, config=config)
         print(f"Postgres image (volume ops / pgBackRest): {img}", file=sys.stderr)

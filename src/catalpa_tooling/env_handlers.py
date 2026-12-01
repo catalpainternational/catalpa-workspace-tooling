@@ -57,7 +57,7 @@ from catalpa_tooling.cli.dk_argv import RUNNING_APP_VERBS, implicit_compose_refu
 from catalpa_tooling.systemd_remote_install import (
     parse_docker_host_to_ssh_target,
 )
-from catalpa_tooling.host_storage import ensure_host_storage
+from catalpa_tooling.host_storage import ensure_do_block_volumes_for_specs, ensure_host_storage
 from catalpa_tooling.dc_backup.hosts import (
     dc_backup_tls_extra_compose_files,
     merge_extra_compose_files,
@@ -175,7 +175,7 @@ def _ensure_stack_volumes(
     dry_run: bool = False,
 ) -> int:
     if storage_volumes:
-        return ensure_host_storage(
+        rc = ensure_host_storage(
             config,
             env_name,
             info,
@@ -183,7 +183,30 @@ def _ensure_stack_volumes(
             env_add=env_add,
             dry_run=dry_run,
         )
+        if rc != 0 and info.get("render") is True:
+            print(
+                f"dk {env_name}: `render: true`: `dk {env_name} apply` creates the storage "
+                "directories (run it first on a new host).",
+                file=sys.stderr,
+            )
+        return rc
     return ensure_external_stack_volumes(env_add, dry_run=dry_run, config=config)
+
+
+def _storage_ensure_rendered(
+    config: ProjectConfig, env_name: str, info: dict, storage_volumes: dict, *, dry_run: bool
+) -> int:
+    """``storage ensure`` on a ``render: true`` env: the render owns the directories (``apply``
+    makes them), so what is left is attaching and mounting a DigitalOcean volume, which a new host
+    gets from ``host create``."""
+    do_specs = {k: v for k, v in storage_volumes.items() if v.digitalocean is not None}
+    print(
+        f"dk {env_name}: this env has `render: true`: `apply` makes its directories and "
+        "`ensure_volumes` the Docker volumes. `storage ensure` only attaches and mounts "
+        "DigitalOcean volumes here.",
+        file=sys.stderr,
+    )
+    return ensure_do_block_volumes_for_specs(config, env_name, info, do_specs, dry_run=dry_run)
 
 
 def _compose_args_may_build(compose_args: list[str]) -> bool:
@@ -682,6 +705,10 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         if getattr(ns, "storage_command", None) != "ensure":
             print("usage: dk <env> storage ensure", file=sys.stderr)
             return 1
+        if compose_rendered:
+            return _storage_ensure_rendered(
+                config, env_name, info, ctx.storage_volumes, dry_run=dry_run
+            )
         return _ensure_stack_volumes(
             config,
             env_name,

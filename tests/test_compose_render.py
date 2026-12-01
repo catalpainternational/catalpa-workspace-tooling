@@ -348,3 +348,209 @@ def test_zabbix_install_is_refused_with_render_on(bero_zabbix, capsys) -> None:
     ns_ = build_dk_parser(bero_zabbix).parse_args(normalize_dk_env_argv(["staging", "zabbix", "install"]))
     assert handle_env_command(ns_, bero_zabbix) == 2
     assert "`zabbix install` is refused" in capsys.readouterr().err
+
+
+# --- The apply script, run for real in a sandbox ---------------------------------------------
+
+import os  # noqa: E402
+import stat  # noqa: E402
+import subprocess  # noqa: E402
+from dataclasses import replace as _replace  # noqa: E402
+
+
+def _sandbox(c: ch.Committed, root: Path) -> ch.Committed:
+    """The same render with every host path moved under ``root``, so the script can run here."""
+    m = json.loads(json.dumps(c.manifest))
+    m["config_dir"] = f"{root}{m['config_dir']}"
+    for e in m["install"]:
+        e["dest"] = f"{root}{e['dest']}"
+    m["merge_env"] = {f"{root}{d}": v for d, v in m["merge_env"].items()}
+    m["secret_files"] = {f"{root}{d}": v for d, v in m["secret_files"].items()}
+    m["service_files"] = {u: [f"{root}{d}" for d in reads] for u, reads in m["service_files"].items()}
+    files = {**c.files, "manifest.json": json.dumps(m, indent=2) + "\n"}  # the host keeps its own copy
+    return ch.Committed(manifest=m, files=files)
+
+
+def _stubs(bin_dir: Path, log: Path) -> None:
+    bin_dir.mkdir()
+    for name in ("systemctl", "chown", "restorecon", "systemd-tmpfiles"):
+        f = bin_dir / name
+        f.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n', encoding="utf-8")
+        f.chmod(0o755)
+
+
+def _host_state(c: ch.Committed) -> ch.HostState:
+    """What the sandbox holds now, read the way ``state_script`` reads a host."""
+    files = {}
+    for dest in [e["dest"] for e in c.manifest["install"]] + list(c.manifest["merge_env"]):
+        p = Path(dest)
+        files[dest] = (
+            ch.HostFile(mode=stat.S_IMODE(p.stat().st_mode), owner="root", text=p.read_text(encoding="utf-8"))
+            if p.is_file()
+            else None
+        )
+    return ch.HostState(
+        files=files,
+        secret_files={d: (stat.S_IMODE(Path(d).stat().st_mode) if Path(d).is_file() else None) for d in c.manifest["secret_files"]},
+        links={},
+    )
+
+
+def _run(script: str, bin_dir: Path) -> None:
+    subprocess.run(["sh", "-c", script], check=True, env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+
+
+def test_the_apply_script_runs_and_is_idempotent(bero_zabbix, tmp_path) -> None:
+    c = _sandbox(_committed(bero_zabbix), tmp_path / "host")
+    log = tmp_path / "calls.log"
+    _stubs(tmp_path / "bin", log)
+
+    # First apply on an empty host: every file lands with its mode, then reload, enable, no restart.
+    state = _host_state(c)
+    state.links = {}
+    plan = ch.make_plan(c, state)
+    r = _replace(ch.restarts_for(c, plan), reload=True)  # the sandbox's paths aren't /etc/systemd/system
+    _run(ch.apply_script(c, plan, r), tmp_path / "bin")
+    modes = {e["dest"]: stat.S_IMODE(Path(e["dest"]).stat().st_mode) for e in c.manifest["install"]}
+    assert all(modes[e["dest"]] == int(e["mode"], 8) for e in c.manifest["install"])
+    (env_dest,) = c.manifest["merge_env"]
+    assert stat.S_IMODE(Path(env_dest).stat().st_mode) == 0o600
+    assert "ZBX_HOSTNAME=bero-staging.example" in Path(env_dest).read_text(encoding="utf-8")
+    calls = [x for x in log.read_text(encoding="utf-8").splitlines() if x.startswith("systemctl")]
+    assert calls[0] == "systemctl daemon-reload"
+    enabled = [x.split()[-1] for x in calls if x.startswith("systemctl enable --now")]
+    assert sorted(enabled) == sorted([*c.manifest["timers"], *c.manifest["services"]])
+    assert not any(x.startswith("systemctl restart") for x in calls)
+    assert not list((tmp_path / "host").rglob("*.dk-*"))  # no temp file left behind
+
+    # The files it wrote are what the render says: a second plan has nothing to do.
+    state = _host_state(c)
+    state.links = dict(ch._timer_links(c))
+    plan = ch.make_plan(c, state)
+    assert plan.files_in_sync, ch.describe_plan(plan)
+
+    # Change what the agent reads and a timer's schedule: reload, and restart both (they stay enabled).
+    log.write_text("")
+    for dest in (next(iter(c.manifest["merge_env"])), next(d["dest"] for d in c.manifest["install"] if d["dest"].endswith("restic-files-backup.timer"))):
+        p = Path(dest)
+        p.write_text(p.read_text(encoding="utf-8") + ("ZBX_SERVER_HOST=stale\n" if dest.endswith(".env") else "# drift\nOnBootSec=1\n"), encoding="utf-8")
+    state = _host_state(c)
+    state.links = dict(ch._timer_links(c))
+    plan = ch.make_plan(c, state)
+    r = _replace(ch.restarts_for(c, plan), reload=True)
+    _run(ch.apply_script(c, plan, r), tmp_path / "bin")
+    calls = [x for x in log.read_text(encoding="utf-8").splitlines() if x.startswith("systemctl")]
+    assert "systemctl daemon-reload" in calls
+    restart = next(x for x in calls if x.startswith("systemctl restart"))
+    assert "bero_shape-restic-files-backup.timer" in restart and "bero_shape-zabbix-agent2.service" in restart
+    assert not any("enable --now" in x for x in calls)
+    assert "ZBX_SERVER_HOST=stale" not in Path(next(iter(c.manifest["merge_env"]))).read_text(encoding="utf-8")
+
+
+def test_the_apply_script_removes_dropped_files_and_survives_odd_names(bero_zabbix, tmp_path) -> None:
+    c = _sandbox(_committed(bero_zabbix), tmp_path / "host")
+    log = tmp_path / "calls.log"
+    _stubs(tmp_path / "bin", log)
+    state = _host_state(c)
+    state.links = {}
+    _run(ch.apply_script(c, ch.make_plan(c, state), ch.Restarts([], True)), tmp_path / "bin")
+    # An earlier render also had a timer the new one dropped: its path is in the host's manifest.
+    gone = Path(f"{tmp_path}/host/etc/systemd/system/old timer's.timer")
+    gone.write_text("[Timer]\n", encoding="utf-8")
+    applied = Path(c.manifest_dest)
+    manifest = json.loads(applied.read_text(encoding="utf-8"))
+    manifest["install"].append({"dest": str(gone)})
+    applied.write_text(json.dumps(manifest), encoding="utf-8")
+    state = _host_state(c)
+    state.links = dict(ch._timer_links(c))
+    plan = ch.make_plan(c, state)
+    assert plan.remove == [str(gone)]
+    log.write_text("")
+    _run(ch.apply_script(c, plan, ch.restarts_for(c, plan)), tmp_path / "bin")
+    assert not gone.exists()
+    assert any(x.startswith("systemctl disable --now old timer's.timer") or "disable --now" in x for x in log.read_text(encoding="utf-8").splitlines())
+
+
+# --- Slice 4: storage directories ------------------------------------------------------------
+
+
+@pytest.fixture
+def bero_storage(bero_zabbix):
+    info = bero_zabbix.deploy_envs_dir / "staging" / "info.yaml"
+    info.write_text(
+        info.read_text(encoding="utf-8")
+        + "storage:\n  volumes:\n    caddy_data:\n      path: /srv/caddy\n"
+        + "    postgres_data:\n      path: /mnt/pg\n      digitalocean:\n        size_gib: 20\n",
+        encoding="utf-8",
+    )
+    return bero_zabbix
+
+
+def test_state_script_reads_directories_and_mounts(bero_storage) -> None:
+    c = _committed(bero_storage)
+    script = ch.state_script(c)
+    assert "d /srv/caddy" in script and "m /mnt/pg" in script
+    state = ch.parse_state("D\t/srv/caddy\nU\t/srv/caddy\nN\t/mnt/pg\nT\t/mnt/pg\n")
+    assert state.dirs == {"/srv/caddy": True, "/mnt/pg": False} and state.mounts == {"/srv/caddy": False, "/mnt/pg": True}
+
+
+def test_plan_makes_missing_directories_and_never_fakes_a_volume(bero_storage) -> None:
+    c = _committed(bero_storage)
+    plan = ch.make_plan(c, ch.parse_state(""))
+    assert plan.make_dirs == [("/srv/caddy", 0o755, 0)]  # a path-only entry: apply creates it
+    assert len(plan.dir_problems) == 1 and "/mnt/pg" in plan.dir_problems[0]  # DO-backed: not mounted
+    assert "not a mount point" in plan.dir_problems[0]
+    assert "install -d -m 755 -o 0 -g 0 /srv/caddy" in ch.apply_script(c, plan, ch.restarts_for(c, plan))
+    assert "/mnt/pg" not in ch.apply_script(c, plan, ch.restarts_for(c, plan))  # never made on the root disk
+    # Directory there and the volume mounted: nothing to do.
+    state = ch.parse_state("D\t/srv/caddy\nU\t/srv/caddy\nD\t/mnt/pg\nT\t/mnt/pg\n")
+    plan = ch.make_plan(c, state)
+    assert plan.make_dirs == [] and plan.dir_problems == []
+    # A directory that is there but not mounted is still a problem for a DO-backed entry.
+    state = ch.parse_state("D\t/srv/caddy\nD\t/mnt/pg\nU\t/mnt/pg\n")
+    assert len(ch.make_plan(c, state).dir_problems) == 1
+
+
+def test_the_apply_script_makes_the_directory_for_real(bero_storage, tmp_path) -> None:
+    orig = _committed(bero_storage)
+    c = _sandbox(orig, tmp_path / "host")
+    c.manifest["storage"]["volumes"] = {
+        k: {**v, "path": f"{tmp_path}/host{v['path']}"} for k, v in c.manifest["storage"]["volumes"].items()
+    }
+    _stubs(tmp_path / "bin", tmp_path / "calls.log")
+    state = _host_state(c)
+    plan = ch.make_plan(c, state)
+    (path, mode, _uid), = plan.make_dirs
+    # `install -o 0 -g 0` needs root; the sandbox isn't, so run the directory step as the current user.
+    script = ch.apply_script(c, plan, ch.restarts_for(c, plan)).replace("-o 0 -g 0", "")
+    _run(script, tmp_path / "bin")
+    assert Path(path).is_dir() and stat.S_IMODE(Path(path).stat().st_mode) == 0o755
+    assert not Path(f"{tmp_path}/host/mnt/pg").exists()
+
+
+def test_storage_ensure_only_attaches_digitalocean_volumes_with_render_on(bero_storage, monkeypatch, capsys) -> None:
+    import yaml
+
+    from catalpa_tooling import env_handlers
+    from catalpa_tooling.storage_config import parse_storage_volumes_from_info
+
+    info = yaml.safe_load((bero_storage.deploy_envs_dir / "staging" / "info.yaml").read_text(encoding="utf-8"))
+    specs = parse_storage_volumes_from_info(info, bero_storage)
+    seen: list = []
+    monkeypatch.setattr(
+        env_handlers, "ensure_do_block_volumes_for_specs", lambda cfg, env, i, sp, **k: seen.append(dict(sp)) or 0
+    )
+    assert env_handlers._storage_ensure_rendered(bero_storage, "staging", info, specs, dry_run=False) == 0
+    assert list(seen[0]) == ["postgres_data"]  # only the DO-backed entry
+    assert "`apply` makes its directories" in capsys.readouterr().err
+
+
+def test_db_init_is_refused_with_render_on(bero, capsys) -> None:
+    from types import SimpleNamespace
+
+    from catalpa_tooling import compose_backups
+
+    b = SimpleNamespace(config=bero, env_name="staging", env={}, ctx=SimpleNamespace(compose_file="c.yml"))
+    assert compose_backups.pgbackrest(b, "init", SimpleNamespace(), dry_run=False) == 2
+    err = capsys.readouterr().err
+    assert "`db init` is refused" in err and "apply" in err and "stanza-create" in err

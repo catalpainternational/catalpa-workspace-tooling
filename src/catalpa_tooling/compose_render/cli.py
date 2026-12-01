@@ -76,7 +76,7 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
     state = h.read_host(target, c)
     plan = h.make_plan(c, state)
     lines = h.describe_plan(plan, show_diff=not getattr(ns, "names_only", False))
-    in_sync = plan.files_in_sync and plan.secrets_in_sync
+    in_sync = plan.files_in_sync and plan.secrets_in_sync and not plan.dir_problems
     if command == "diff":
         for line in lines:
             print(line)
@@ -91,11 +91,11 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
         print(f"{target.address}: files match the render; nothing to apply.", file=sys.stderr)
         if not plan.secrets_in_sync:
             print(f"Secret files are missing: `dk {env_name} secrets push`.", file=sys.stderr)
-        return 0 if plan.secrets_in_sync else 1
+        return 0 if in_sync else 1
     rc = h.run_apply(
         c, target, plan, lines, env_name,
         dry_run=dry_run, yes=bool(getattr(ns, "yes", False)), no_restart=bool(getattr(ns, "no_restart", False)),
     )  # fmt: skip
     if rc == 0 and not dry_run and not plan.secrets_in_sync:
         print(f"Secret files are missing: `dk {env_name} secrets push`.", file=sys.stderr)
-    return rc
+    return rc if rc != 0 or not plan.dir_problems else 1
