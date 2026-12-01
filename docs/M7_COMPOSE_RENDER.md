@@ -50,7 +50,8 @@ room for per-target renders):
    `ZBX_TLSCONNECT=psk` when both PSK credentials exist). `apply` replaces the file, so a key only
    the host has is shown by `diff` and removed. Credential-valued keys (the TLS PSK and its
    identity) go to a pushed `zabbix-agent2.secret.env` that the unit reads as a second
-   `--env-file`.
+   `--env-file`. The agent is unprivileged, with a read-only Docker proxy and a backup-status timer
+   beside it (#144, [ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)).
    `apply` enables the unit and restarts it when its unit, userparameters or env file
    changed (not when it was just enabled). The docker group id can't be looked up by a render:
    set `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent

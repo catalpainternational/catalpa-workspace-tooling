@@ -67,6 +67,7 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     secret_files = dict(b.secret_files)
     files = dict(b.files)
     services: list[str] = []
+    timers = list(b.timers)
     service_files: dict[str, list[str]] = {}
     if monitored:
         from catalpa_tooling.compose_render.monitoring import monitoring_files
@@ -80,6 +81,7 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         install += m.install
         secret_files = {**secret_files, **m.secret_files}
         services, service_files = m.services, m.service_files
+        timers = sorted({*timers, *m.timers})
     install = sorted(install, key=lambda i: i["file"])
     manifest_dest = f"{config_dir}/compose-manifest.json"
     install.append({"file": MANIFEST, "dest": manifest_dest, "owner": "root", "mode": "0644"})
@@ -89,7 +91,7 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         "env": env_name,
         "config_dir": config_dir,
         "storage": {"volumes": volumes},
-        "timers": b.timers,
+        "timers": timers,
         "services": services,
         "service_files": service_files,
         "secret_files": dict(sorted(secret_files.items())),

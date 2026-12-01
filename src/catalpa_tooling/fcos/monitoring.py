@@ -4,8 +4,9 @@ Three parts, tested on fcos-rootless (catalpa-site#1006):
 
 1. **Host metrics.** Zabbix Agent 2 is a root-owned *system* quadlet, so the account can't stop
    its own monitoring. The agent itself runs as the image's zabbix user (uid 1997) with no
-   capabilities and active checks only. The Ubuntu install runs it ``--privileged`` as root
-   with the Docker socket.
+   capabilities and active checks only. A compose host's ``zabbix install`` runs it ``--privileged``
+   as root with the Docker socket; a rendered one (``render: true``) doesn't, see
+   docs/ZABBIX_PRIVILEGES.md.
 2. **Containers.** ``podman-ro-proxy`` (HAProxy) holds the account's Podman socket and passes on
    only read requests to the endpoints the Docker plugin uses.
 3. **Backups.** The agent reads the status files ``backup-status.sh`` writes, with the same item

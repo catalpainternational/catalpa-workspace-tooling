@@ -168,6 +168,16 @@ What to know before the first `apply` on a host that already runs backups or the
   image default, to be the current one. The Zabbix env file is replaced whole: a key
   only the host has shows in `diff` as a line to be removed. Move any you need into `info.yaml` under
   `env:` as `ZBX_*` keys before the first `apply`.
+- **The Zabbix agent changes on the first `apply`, and restarts.** The old unit ran it `--privileged` as root
+  with the Docker socket and a floating image. The rendered one runs it as the zabbix user with no
+  capabilities and no socket, from `zabbix/zabbix-agent2:alpine-7.0.32`, beside a read-only Docker API
+  proxy and an hourly backup-status timer ([ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)). `apply` installs
+  the new unit, starts the proxy, enables the timer and restarts the agent once (a few seconds without
+  checks; active checks catch up). Expect: `pgbackrest.info` / `restic.snapshots` values up to an hour
+  old, and empty until the timer's first run (about 30 seconds after `apply`); a Zabbix agent version
+  moving from `alpine-latest` to 7.0.32; items that used `/proc` or `/sys` mounted at `/host/*` changing
+  nothing under `--pid=host`. If a custom item of the project ran `chroot /host/root docker …`, it
+  stops working (no root, no socket): move it to the status timer or keep that env off `render`.
 - **Push the secrets before `apply`.** `apply` replaces the old env files, which hold the stanza and the
   restic credentials today. `secrets push` doesn't change a running unit.
 - **Refused on such an env:** `install-systemd`, `db init --install-systemd`, `db init`, `zabbix install`.

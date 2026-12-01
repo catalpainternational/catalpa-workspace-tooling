@@ -21,6 +21,10 @@ UNIT_NAME = "zabbix-agent2.service"
 UNIT_DESCRIPTION_LABEL = "project"
 CONTAINER_NAME = "zabbix-agent2"
 DEFAULT_IMAGE = "zabbix/zabbix-agent2:alpine-latest"
+# The unprivileged agent of a rendered compose host (docs/ZABBIX_PRIVILEGES.md): a fixed version,
+# in step with the 7.0 server and the FCOS image. A change is a commit here, not a registry push.
+RENDERED_AGENT_IMAGE = "zabbix/zabbix-agent2:alpine-7.0.32"
+RENDERED_PROXY_IMAGE = "haproxy:3.0.32-alpine"
 SYSTEMD_UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 ENV_DIR = Path("/etc/zabbix")
 ENV_FILE = ENV_DIR / "zabbix-agent2.docker.env"
@@ -372,6 +376,12 @@ def _ensure_env_file(
             print(f"Updated {ENV_FILE}.", flush=True)
 
 
+PRIVILEGED_NOTE = (
+    "zabbix: this unit runs the agent --privileged as root with the Docker socket. "
+    "With `render: true` and `monitoring: zabbix` the agent is unprivileged (docs/ZABBIX_PRIVILEGES.md)."
+)
+
+
 def cmd_install(
     *,
     image: str,
@@ -384,6 +394,7 @@ def cmd_install(
     target: str = "app",
 ) -> int:
     _require_systemd_host()
+    print(PRIVILEGED_NOTE, file=sys.stderr, flush=True)
     dgid = resolve_docker_group_gid_local(explicit=docker_group_gid)
     print(f"zabbix: docker run will use --group-add {dgid}.", flush=True)
     _ensure_env_file(
@@ -541,6 +552,7 @@ def cmd_install_remote(
     target: str = "app",
     offsite_timer_unit: str | None = None,
 ) -> int:
+    print(PRIVILEGED_NOTE, file=sys.stderr, flush=True)
     dgid = resolve_docker_group_gid_remote(ssh_target, explicit=docker_group_gid)
     where = "backup host" if target == "backup" else "deploy host"
     print(
@@ -701,11 +713,13 @@ def _chroot_host_docker_bin(env: dict[str, str]) -> str:
     return DEFAULT_CHROOT_DOCKER_CLI
 
 
-def _restic_snapshots_userparameter_command(env: dict[str, str]) -> str:
+def _restic_snapshots_userparameter_command(env: dict[str, str], *, chroot: bool = True) -> str:
+    """The restic ``snapshots`` command. ``chroot=False`` is the plain host command, for a root
+    timer that writes a status file (the agent is then not given the Docker socket)."""
     env_file = _nonempty_env_str(env, "ZABBIX_RESTIC_DOCKER_ENV_FILE") or DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE
     image = _nonempty_env_str(env, "ZABBIX_RESTIC_DOCKER_IMAGE") or RESTIC_IMAGE
     docker_bin = shlex.quote(_chroot_host_docker_bin(env))
-    chroot_prefix = f"{CHROOT_BIN} {CHROOT_HOST_ROOT} {docker_bin}"
+    chroot_prefix = f"{CHROOT_BIN} {CHROOT_HOST_ROOT} {docker_bin}" if chroot else docker_bin
     parts: list[str] = [chroot_prefix, "run", "--rm"]
     if _env_bool(env, "ZABBIX_RESTIC_DOCKER_PLATFORM_AMD64", default=True):
         parts.extend(["--platform", "linux/amd64"])
@@ -729,6 +743,16 @@ def _restic_snapshots_userparameter_command(env: dict[str, str]) -> str:
         parts.extend(["--cacert", shlex.quote(DC_BACKUP_CA_CONTAINER_PATH)])
     parts.extend(["--json", "snapshots"])
     return " ".join(parts)
+
+
+def pgbackrest_info_container(env: dict[str, str]) -> str | None:
+    """The database container ``pgbackrest.info`` execs into, as the userparameter resolves it."""
+    return _resolved_monitor_container(
+        env,
+        explicit_key="ZABBIX_DOCKER_DB_CONTAINER",
+        service_env_key="ZABBIX_COMPOSE_DB_SERVICE",
+        default_service=DEFAULT_ZABBIX_COMPOSE_DB_SERVICE,
+    )
 
 
 def render_userparams_conf(
