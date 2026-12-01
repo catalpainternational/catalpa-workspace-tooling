@@ -24,6 +24,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     minimal_pgbackrest_baseline,
     PgbackrestProbeUnavailable,
     pgbackrest_managed_conf_materialized,
+    pgbackrest_stanza_exists_in_repo,
     pgdata_volume_mount,
     read_managed_pgbackrest_repo_settings,
     postgres_data_volume_name,
@@ -34,6 +35,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     render_postgres_archive_conf,
     repo_settings_match,
     resolve_mode,
+    run_pgbackrest_stanza_create,
     stanza_create_allowed,
     volume_names,
     _parse_pgbackrest_managed_ini,
@@ -806,6 +808,43 @@ class TestDbImagePlatformArgs(unittest.TestCase):
             _docker_run_volume_work_args("ghcr.io/x/pg:tag", {}),
             ["--platform", "linux/arm64", "--user", "0"],
         )
+
+
+class TestPgbackrestOneOffsRunAsPostgres(unittest.TestCase):
+    """pgBackRest refuses to run as root; an image with no ``USER postgres`` runs as root (#269)."""
+
+    ENV = {"COMPOSE_PROJECT_NAME": "app", "PGBR_S3_WRITE_BUCKET": "b", "PGBR_S3_WRITE_STANZA": "main"}
+    IMAGE = "img:tag"
+
+    def _assert_runs_as_postgres(self, argv: list[str]) -> None:
+        self.assertIn("--user", argv)
+        at = argv.index("--user")
+        self.assertEqual(argv[at + 1], "postgres")
+        self.assertLess(at, argv.index(self.IMAGE), "--user must come before the image")
+
+    @patch("catalpa_tooling.pgbackrest_volume_config._compose_db_platform_args", return_value=[])
+    @patch("catalpa_tooling.pgbackrest_volume_config._pgdata_has_control_file", return_value=True)
+    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    def test_stanza_create_runs_as_postgres(self, mock_run: MagicMock, _pgdata: MagicMock, _plat: MagicMock) -> None:
+        mock_run.return_value = MagicMock(returncode=0)
+        rc = run_pgbackrest_stanza_create(self.ENV, image=self.IMAGE, config=_MINIMAL_CONFIG)
+        self.assertEqual(rc, 0)
+        argv = mock_run.call_args[0][0]
+        self.assertTrue(any("stanza-create" in a for a in argv))
+        self._assert_runs_as_postgres(argv)
+
+    @patch("catalpa_tooling.pgbackrest_volume_config._compose_db_platform_args", return_value=[])
+    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    def test_stanza_health_probes_run_as_postgres(self, mock_run: MagicMock, _plat: MagicMock) -> None:
+        # The JSON probe fails without output, so the plain-text retry runs too: both must name the user.
+        mock_run.side_effect = [
+            MagicMock(returncode=1, stdout="", stderr="boom"),
+            MagicMock(returncode=0, stdout="stanza: main\n    status: ok\n", stderr=""),
+        ]
+        self.assertTrue(pgbackrest_stanza_exists_in_repo(self.ENV, image=self.IMAGE, config=_MINIMAL_CONFIG))
+        self.assertEqual(mock_run.call_count, 2)
+        for call in mock_run.call_args_list:
+            self._assert_runs_as_postgres(call[0][0])
 
 
 if __name__ == "__main__":
