@@ -24,7 +24,6 @@ from catalpa_tooling.fcos.host import (
     describe,
 )
 from catalpa_tooling.fcos.host import Host as _Host
-from catalpa_tooling.compose_render.monitoring import merge_env_text, parse_env_text
 from catalpa_tooling.fcos.render import MANIFEST
 
 TIMER_WANTS = "/etc/systemd/system/timers.target.wants"
@@ -76,11 +75,6 @@ def load_committed(gen_dir: Path) -> Committed:
         if not src.is_file():
             raise HostError(f"{src} is in the manifest but missing")
         files[entry["file"]] = src.read_text(encoding="utf-8")
-    for spec in (manifest.get("merge_env") or {}).values():
-        src = gen_dir / spec["file"]
-        if not src.is_file():
-            raise HostError(f"{src} is in the manifest but missing")
-        files[spec["file"]] = src.read_text(encoding="utf-8")
     return Committed(manifest=manifest, files=files)
 
 
@@ -103,7 +97,6 @@ def state_script(c: Committed) -> str:
         "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; else printf 'X\\t%s\\n' \"$1\"; fi; }",
     ]
     lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
-    lines += [f"f {q(d)}" for d in c.manifest.get("merge_env") or {}]
     lines += [f"s {q(p)}" for p in c.manifest.get("secret_files") or {}]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [
@@ -205,26 +198,17 @@ def make_plan(c: Committed, state: HostState) -> Plan:
             p.changes.append(Change(why=f"mode {have.mode:o} → {want_mode:o}", old=have.text, **args))
         elif have.owner != e["owner"]:
             p.changes.append(Change(why=f"owner {have.owner} → {e['owner']}", old=have.text, **args))
-    for dest, spec in sorted((c.manifest.get("merge_env") or {}).items()):
-        want_mode = int(spec["mode"], 8)
-        have = state.files.get(dest)
-        owned = parse_env_text(c.files[spec["file"]])
-        merged = merge_env_text(None if have is None else have.text, owned)
-        args = dict(dest=dest, file=spec["file"], owner="root", mode=want_mode, new=merged)
-        if have is None:
-            p.changes.append(Change(why="new", **args))
-        elif have.text != merged:
-            p.changes.append(Change(why="changed", old=have.text, **args))
-        elif have.mode != want_mode or have.owner != "root":
-            p.changes.append(Change(why=f"mode {have.mode:o} → {want_mode:o}", old=have.text, **args))
     applied = state.files.get(c.manifest_dest)
     if applied is not None:
         try:
             before = json.loads(applied.text)
         except ValueError:
             before = {}
-        wanted = {e["dest"] for e in c.manifest["install"]}
-        p.remove = sorted({e["dest"] for e in before.get("install") or []} - wanted)
+        wanted = {e["dest"] for e in c.manifest["install"]} | set(c.manifest.get("secret_files") or {})
+        had = {e["dest"] for e in before.get("install") or []} | set(before.get("secret_files") or {})
+        # A feature the render dropped takes its files with it, credential files included: the
+        # pushed secret is rebuilt from the credentials if the feature comes back.
+        p.remove = sorted(had - wanted)
     for link, target in sorted(_timer_links(c).items()):
         if state.links.get(link) != target:
             p.links.append((link, target))
@@ -295,7 +279,9 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
     for path, mode, uid in p.make_dirs:
         lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for dest in p.remove:
-        if dest.endswith(".timer"):
+        if dest.endswith((".timer", ".service")) and dest.startswith("/etc/systemd/system/"):
+            # A unit the render no longer has must stop too: removing the file leaves a running unit
+            # (the Zabbix agent) alive until the next boot.
             lines.append(f"systemctl disable --now {q(posixpath.basename(dest))} 2>/dev/null || true")
         lines.append(f"rm -f {q(dest)}")
     if r.reload:
@@ -307,8 +293,13 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
     return "\n".join(lines) + "\n"
 
 
-def push_secret_files(host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool) -> int:
-    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed."""
+def push_secret_files(
+    host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool, restart: bool = False
+) -> int:
+    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed.
+
+    ``restart``: also restart each service that reads a file it pushed (a timer reads its files on
+    every run, so none needs it)."""
     from catalpa_tooling.compose_render.backups import secret_env_text
 
     q = shlex.quote
@@ -335,12 +326,24 @@ def push_secret_files(host: ComposeHost, c: Committed, credentials: dict, *, dry
         for pr in problems:
             print(f"secrets push: {pr}", file=sys.stderr)
         return 1
+    pushed = set(c.manifest.get("secret_files") or {})
+    units = (
+        sorted(u for u, reads in (c.manifest.get("service_files") or {}).items() if pushed & set(reads))
+        if restart
+        else []
+    )
     if dry_run:
+        for u in units:
+            print(f"dry-run: would restart {u}", file=sys.stderr)
         return 0
+    if units:
+        lines.append("systemctl restart " + " ".join(q(u) for u in units))
     out = host.root_script("\n".join(lines) + "\n")
     for line in out.splitlines():
         if line.startswith("pushed "):
             print(f"  {line[len('pushed '):]}: pushed", file=sys.stderr)
+    for u in units:
+        print(f"  {u}: restarted", file=sys.stderr)
     return 0
 
 

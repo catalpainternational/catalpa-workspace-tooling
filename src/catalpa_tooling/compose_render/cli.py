@@ -72,7 +72,10 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
     if command == "secrets push":
         from catalpa_tooling.project_credentials import credentials_for_env
 
-        return h.push_secret_files(target, c, credentials_for_env(config, env_name), dry_run=dry_run)
+        return h.push_secret_files(
+            target, c, credentials_for_env(config, env_name),
+            dry_run=dry_run, restart=bool(getattr(ns, "restart", False)),
+        )
     state = h.read_host(target, c)
     plan = h.make_plan(c, state)
     lines = h.describe_plan(plan, show_diff=not getattr(ns, "names_only", False))

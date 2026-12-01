@@ -66,7 +66,6 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     install = list(b.install)
     secret_files = dict(b.secret_files)
     files = dict(b.files)
-    merge_env: dict[str, dict] = {}
     services: list[str] = []
     service_files: dict[str, list[str]] = {}
     if monitored:
@@ -79,7 +78,7 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         )
         files.update(m.files)
         install += m.install
-        merge_env, secret_files = m.merge_env, {**secret_files, **m.secret_files}
+        secret_files = {**secret_files, **m.secret_files}
         services, service_files = m.services, m.service_files
     install = sorted(install, key=lambda i: i["file"])
     manifest_dest = f"{config_dir}/compose-manifest.json"
@@ -93,11 +92,17 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         "timers": b.timers,
         "services": services,
         "service_files": service_files,
-        "merge_env": dict(sorted(merge_env.items())),
         "secret_files": dict(sorted(secret_files.items())),
         "install": install,
     }
     files[MANIFEST] = json.dumps(manifest, indent=2) + "\n"
+    if len(install) > 1 or volumes:
+        # Beside the render, for a host set up without dk (see handover.py); dk doesn't read them.
+        from catalpa_tooling.compose_render.handover import install_script, readme, secret_examples
+
+        files["install.sh"] = install_script(manifest)
+        files["README.md"] = readme(manifest, env_name=env_name)
+        files.update(secret_examples(manifest))
     return Render(files=files, compose_file="")
 
 
