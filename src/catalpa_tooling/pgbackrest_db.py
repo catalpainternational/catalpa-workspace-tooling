@@ -60,6 +60,9 @@ _DJANGO_APP_SHELL_VARS = (
 
 DbRestoreTarget = Literal["app", "metabase"]
 
+# The compose service the database runs in unless ``stack.services.db`` says otherwise.
+DEFAULT_DB_SERVICE = "db"
+
 
 def _db_shell_vars(target: DbRestoreTarget) -> str:
     if target == "metabase":
@@ -158,7 +161,7 @@ def _compose_exec_pgbackrest(
     return r.returncode
 
 
-def db_service_responds(compose_file: str, env: dict[str, str]) -> bool:
+def db_service_responds(compose_file: str, env: dict[str, str], service: str = DEFAULT_DB_SERVICE) -> bool:
     """True if ``docker compose exec db true`` succeeds."""
     r = run_cmd(
         [
@@ -168,7 +171,7 @@ def db_service_responds(compose_file: str, env: dict[str, str]) -> bool:
             compose_file,
             "exec",
             "-T",
-            "db",
+            service,
             "true",
         ],
         env=_merged_process_env(env),
@@ -186,9 +189,12 @@ def ensure_db_service_running(
     *,
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
+    service: str | None = None,
 ) -> int:
     """Start ``db`` with ``docker compose up -d db --wait`` when it does not respond to exec."""
-    if db_service_responds(compose_file, env):
+    if service is None:
+        service = config.stack_service("db") if config is not None and config.has_stack else DEFAULT_DB_SERVICE
+    if db_service_responds(compose_file, env, service):
         return 0
     bind_kwargs: dict = {}
     if config is not None and dk_env_name:
@@ -199,8 +205,8 @@ def ensure_db_service_running(
     if rc != 0:
         return rc
     print(
-        "db: `db` service is not running; starting it with "
-        "`docker compose up -d db --wait` …",
+        f"db: `{service}` service is not running; starting it with "
+        f"`docker compose up -d {service} --wait` …",
         file=sys.stderr,
     )
     f_args = compose_dash_f_args(
@@ -213,7 +219,7 @@ def ensure_db_service_running(
             *f_args,
             "up",
             "-d",
-            "db",
+            service,
             "--wait",
         ],
         env=_merged_process_env(env),
@@ -222,10 +228,10 @@ def ensure_db_service_running(
         print_cmd=True,
     )
     if r.returncode != 0:
-        print("db: could not start `db` service.", file=sys.stderr)
+        print(f"db: could not start `{service}` service.", file=sys.stderr)
         return r.returncode
-    if not db_service_responds(compose_file, env):
-        print("db: `db` service did not become ready.", file=sys.stderr)
+    if not db_service_responds(compose_file, env, service):
+        print(f"db: `{service}` service did not become ready.", file=sys.stderr)
         return 1
     return 0
 
@@ -521,6 +527,28 @@ def _pg_restore_promote_app_superuser(
     return explicit is None or explicit != "postgres"
 
 
+def _pg_restore_run_shell(pg_restore_cmd: str) -> str:
+    """Shell that runs ``pg_restore_cmd`` and leaves its status in ``_restore_rc``.
+
+    pg_restore exits 1 both when it could not restore and when it restored everything it
+    could and *ignored* some errors (it says so: "errors ignored on restore: N"). The second
+    is a usable database, so it counts as success, with a warning; any other non-zero status
+    stays a failure (#241). ``--exit-on-error`` makes pg_restore stop at the first error
+    instead, which never prints that line, so it still fails. Safe under ``set -e``.
+    """
+    return (
+        '_pgr_log=$(mktemp)\n'
+        "_restore_rc=0\n"
+        f'{pg_restore_cmd} 2>"$_pgr_log" || _restore_rc=$?\n'
+        'cat "$_pgr_log" >&2\n'
+        'if [ "$_restore_rc" -eq 1 ] && grep -q "errors ignored on restore" "$_pgr_log"; then\n'
+        '  echo "db restore: pg_restore ignored some errors; treating the restore as done." >&2\n'
+        "  _restore_rc=0\n"
+        "fi\n"
+        'rm -f "$_pgr_log"\n'
+    )
+
+
 def _pg_restore_compose_inner_script(
     target: DbRestoreTarget,
     extras: Sequence[str],
@@ -555,8 +583,7 @@ def _pg_restore_compose_inner_script(
         return (
             f"{shell_vars}\n"
             'export PGPASSWORD="$POSTGRES_PASSWORD"\n'
-            f"{pg_restore_cmd}\n"
-            "_restore_rc=$?\n"
+            f"{_pg_restore_run_shell(pg_restore_cmd)}"
             f"{_reassign_restored_objects_shell()}"
             "_owner_rc=$?\n"
             'if [ "$_restore_rc" -ne 0 ]; then exit "$_restore_rc"; fi\n'
@@ -565,9 +592,10 @@ def _pg_restore_compose_inner_script(
 
     if not promote_app_superuser:
         return (
-            shell_vars
-            + 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
-            + pg_restore_cmd
+            f"{shell_vars}\n"
+            'export PGPASSWORD="$POSTGRES_PASSWORD"\n'
+            + _pg_restore_run_shell(pg_restore_cmd)
+            + 'exit "$_restore_rc"\n'
         )
 
     return f"""set -eu
@@ -588,7 +616,7 @@ if [ "$_super" != "t" ]; then
     -c "ALTER ROLE \\"$APP_USER\\" SUPERUSER;"
   _promoted=1
 fi
-{pg_restore_cmd}
+{_pg_restore_run_shell(pg_restore_cmd)}exit "$_restore_rc"
 """
 
 
@@ -663,6 +691,7 @@ def run_pg_dump(
     extra_pg_dump_args: Sequence[str] | None = None,
     *,
     database: str | None = None,
+    service: str = DEFAULT_DB_SERVICE,
 ) -> int:
     """Run ``pg_dump`` in the ``db`` container against the app DB (``DJANGO_DB`` / ``DJANGO_APP_DB``); stream to stdout.
 
@@ -680,7 +709,7 @@ def run_pg_dump(
             compose_file,
             "exec",
             "-T",
-            "db",
+            service,
             "sh",
             "-c",
             inner,
@@ -700,6 +729,7 @@ def run_pg_dump_to_file(
     extra_pg_dump_args: Sequence[str] | None = None,
     *,
     database: str | None = None,
+    service: str = DEFAULT_DB_SERVICE,
 ) -> int:
     """Same as ``run_pg_dump`` but writes the ``-Fc`` archive to ``dest`` (binary-safe).
 
@@ -714,7 +744,7 @@ def run_pg_dump_to_file(
         compose_file,
         "exec",
         "-T",
-        "db",
+        service,
         "sh",
         "-c",
         inner,
@@ -804,6 +834,7 @@ def run_drop_create_app_database(
     *,
     postgis: bool = False,
     target: DbRestoreTarget = "app",
+    service: str = DEFAULT_DB_SERVICE,
 ) -> int:
     """Replace the Django app database with an empty one (grants match project init scripts).
 
@@ -822,7 +853,7 @@ def run_drop_create_app_database(
             compose_file,
             "exec",
             "-T",
-            "db",
+            service,
             "sh",
             "-c",
             script,
@@ -848,26 +879,32 @@ def run_drop_create_metabase_database(
     )
 
 
-def run_db_sh(compose_file: str, env: dict[str, str], script: str, *, root: bool = False) -> int:
+def run_db_sh(
+    compose_file: str, env: dict[str, str], script: str, *, root: bool = False, service: str = DEFAULT_DB_SERVICE
+) -> int:
     """``sh -c script`` in the ``db`` service (``docker compose exec -T``), as root when asked."""
     argv = ["docker", "compose", "-f", compose_file, "exec", "-T"]
     if root:
         argv += ["-u", "root"]
-    argv += ["db", "sh", "-c", script]
+    argv += [service, "sh", "-c", script]
     return run_cmd(
         argv, env=_merged_process_env(env), stdin=subprocess.DEVNULL, check=False, print_cmd=False
     ).returncode
 
 
 def copy_archive_into_db(
-    compose_file: str, env: dict[str, str], host_archive: Path, container_path: str
+    compose_file: str,
+    env: dict[str, str],
+    host_archive: Path,
+    container_path: str,
+    service: str = DEFAULT_DB_SERVICE,
 ) -> int:
     """Copy a local archive to ``container_path`` in the ``db`` service and make it readable by
     ``postgres``. ``docker compose cp`` rather than streaming through ``exec -i``, which can
     corrupt binary data. 0 on success; on failure nothing is left at ``container_path``."""
     merged = _merged_process_env(env)
     cp = run_cmd(
-        ["docker", "compose", "-f", compose_file, "cp", str(host_archive.resolve()), f"db:{container_path}"],
+        ["docker", "compose", "-f", compose_file, "cp", str(host_archive.resolve()), f"{service}:{container_path}"],
         env=merged,
         stdin=subprocess.DEVNULL,
         check=False,
@@ -881,12 +918,12 @@ def copy_archive_into_db(
         return 1
     # ``docker compose cp`` typically leaves root-owned files mode 600; ``postgres`` cannot read them.
     q = shlex.quote(container_path)
-    if run_db_sh(compose_file, env, f"chmod 644 {q} && chown postgres:postgres {q}", root=True) != 0:
+    if run_db_sh(compose_file, env, f"chmod 644 {q} && chown postgres:postgres {q}", root=True, service=service) != 0:
         print(
             "could not chmod/chown the archive in the `db` container (expected root + postgres user).",
             file=sys.stderr,
         )
-        run_db_sh(compose_file, env, f"rm -f {q}", root=True)
+        run_db_sh(compose_file, env, f"rm -f {q}", root=True, service=service)
         return 1
     return 0
 

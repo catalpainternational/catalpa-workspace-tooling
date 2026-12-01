@@ -203,6 +203,10 @@ class ComposeBackend:
     def describe(self) -> str:
         return f"{self.env_name} (compose on {self.ctx.docker_host or 'the local Docker'})"
 
+    def _db_service(self) -> str:
+        """The compose service the database runs in (``stack.services.db``)."""
+        return self.config.stack_service("db")
+
     def ensure_db_running(self) -> int:
         from catalpa_tooling import pgbackrest_db
 
@@ -217,7 +221,12 @@ class ComposeBackend:
         from catalpa_tooling.pgbackrest_db import _PG_DUMP_CUSTOM_MAGIC
 
         rc = pgbackrest_db.run_pg_dump_to_file(
-            self.ctx.compose_file, self.env, dest, list(pg_dump_args) or None, database=database
+            self.ctx.compose_file,
+            self.env,
+            dest,
+            list(pg_dump_args) or None,
+            database=database,
+            service=self._db_service(),
         )
         if rc != 0:
             return rc
@@ -312,12 +321,16 @@ class ComposeBackend:
     def copy_into_db(self, archive: Path, container_path: str) -> int:
         from catalpa_tooling import pgbackrest_db
 
-        return pgbackrest_db.copy_archive_into_db(self.ctx.compose_file, self.env, archive, container_path)
+        return pgbackrest_db.copy_archive_into_db(
+            self.ctx.compose_file, self.env, archive, container_path, self._db_service()
+        )
 
     def db_sh(self, script: str, *, root: bool = False) -> int:
         from catalpa_tooling import pgbackrest_db
 
-        return pgbackrest_db.run_db_sh(self.ctx.compose_file, self.env, script, root=root)
+        return pgbackrest_db.run_db_sh(
+            self.ctx.compose_file, self.env, script, root=root, service=self._db_service()
+        )
 
     def run_post_restore_hooks(self, target: Literal["app", "metabase"] = "app") -> int:
         from catalpa_tooling import post_db_restore

@@ -154,6 +154,12 @@ def _load_config_for_argv(argv: list[str]) -> tuple[ProjectConfig, list[str], st
 
 def _main_impl() -> None:
     argv = sys.argv[1:]
+    if argv and argv[0] == "--version":
+        # Needs no project: answer before looking for tooling.yaml (#241).
+        from catalpa_tooling.dk_parser import tooling_version
+
+        print(f"dk {tooling_version()}")
+        sys.exit(0)
     config, argv, _worktree_slug = _load_config_for_argv(argv)
     parser = build_dk_parser(config)
     # Must run before custom argv routing: argcomplete uses COMP_LINE while sys.argv is often bare ``dk``.
