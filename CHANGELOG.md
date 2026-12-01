@@ -28,9 +28,7 @@
   the volumes and writes the pgBackRest config. A failed storage check on `dk <env>` now says to
   run `apply`.
 - **`apply` removes what a dropped feature leaves (M7).** When a render stops listing a file, including a
-  pushed `*.secret.env` credential file, `apply` removes it (a dropped service is stopped first). `diff` and
-  `apply` also print a DigitalOcean-backed storage path that is not mounted; before, only the exit status
-  said so.
+  pushed `*.secret.env` credential file, `apply` removes it (a dropped service is stopped first).
 - **A render can be installed without dk (M7 slice 5).** Beside a `render: true` env's files, `render` writes
   `install.sh` (installs the units, scripts and directories, installs the Zabbix env file whole, enables the
   timers and services and restarts the ones whose files changed; `DESTDIR` to look first), a `README.md`
