@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`render: true` on a compose env (tooling 2.0, M7 slice 1; docs/M7_COMPOSE_RENDER.md).** The
+- **`render: true` on a compose env (tooling 2.0, M7 slice 1; [docs/M7_COMPOSE_RENDER.md](docs/M7_COMPOSE_RENDER.md)).** The
   env's host-side files are rendered to `docker/envs/<env>/generated/compose/` and compared with
   `dk <env> check`. So far the render holds only a manifest and the `storage.volumes` section;
   `diff` and `apply` answer that they aren't built yet, and nothing touches a host. Refused on a
