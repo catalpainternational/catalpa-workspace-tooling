@@ -793,3 +793,17 @@ def test_zabbix_status_script_is_valid_shell(bero_zabbix, tmp_path) -> None:
     script = tmp_path / "status.sh"
     script.write_text(render_compose_env(bero_zabbix, "staging").files["zabbix/zabbix-backup-status.sh"], encoding="utf-8")
     assert subprocess.run(["sh", "-n", str(script)], capture_output=True).returncode == 0
+
+
+def test_zabbix_config_mounts_are_in_an_included_directory(bero_zabbix) -> None:
+    """zabbix-agent2:alpine-7.0.32's zabbix_agent2.conf includes only
+    /etc/zabbix/zabbix_agent2.d/plugins.d/*.conf and /etc/zabbix/zabbix_agentd.d/*.conf; a file
+    mounted elsewhere is silently ignored (every item in it is "Unknown metric")."""
+    import re
+
+    unit = render_compose_env(bero_zabbix, "staging").files["zabbix/bero_shape-zabbix-agent2.service"]
+    targets = re.findall(r"-v \S+:(/etc/zabbix/\S+?\.conf):ro", unit)
+    assert len(targets) == 2
+    included = ("/etc/zabbix/zabbix_agent2.d/plugins.d/", "/etc/zabbix/zabbix_agentd.d/")
+    for t in targets:
+        assert t.rsplit("/", 1)[0] + "/" in included, t

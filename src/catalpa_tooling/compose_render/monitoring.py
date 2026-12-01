@@ -26,6 +26,8 @@ SECRET_PREFIX = SECRET_MARK.split("{")[0]
 AGENT_UID, AGENT_GID = 1997, 1995
 #: The proxy's uid: not the agent's, so the agent (host PID namespace) can't ptrace it.
 PROXY_UID = 99
+#: The directory of the agent image's ``Include=`` that holds our files (alpine-7.0.32).
+AGENT_INCLUDE_DIR = "/etc/zabbix/zabbix_agent2.d/plugins.d"
 #: Docker plugin endpoints the agent may reach through the proxy (GET only). ``containers/<id>/json``
 #: includes the container's environment: see docs/ZABBIX_PRIVILEGES.md.
 DOCKER_API_ALLOWED = (
@@ -181,11 +183,14 @@ def _agent_unit(
 ) -> str:
     from catalpa_tooling import zabbix_systemd as z
 
+    # Mount only under a directory the image's zabbix_agent2.conf includes. In alpine-7.0.32 that is
+    # `Include=/etc/zabbix/zabbix_agent2.d/plugins.d/*.conf` (and zabbix_agentd.d/*.conf): a file
+    # directly in zabbix_agent2.d/ is never read, and its items are "Unknown metric".
     mounts = [
         "    -v /:/host/root:ro,rslave \\",
         f"    -v {ro_dir}:/run/docker-ro:ro \\",
-        f"    -v {plugin_conf}:/etc/zabbix/zabbix_agent2.d/plugins.d/docker.conf:ro \\",
-        f"    -v {userparams}:/etc/zabbix/zabbix_agent2.d/{Path(userparams).name}:ro \\",
+        f"    -v {plugin_conf}:{AGENT_INCLUDE_DIR}/docker.conf:ro \\",
+        f"    -v {userparams}:{AGENT_INCLUDE_DIR}/{Path(userparams).name}:ro \\",
     ]
     # The socket's directory is made by the proxy unit, which this one requires and starts after.
     pre = []
