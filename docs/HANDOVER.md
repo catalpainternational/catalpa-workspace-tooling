@@ -22,7 +22,7 @@ An env with `render: true` has its host files committed under `docker/envs/<env>
 | Part | Where it comes from | Without dk |
 |---|---|---|
 | Backup units, timers and scripts | `backups:` and `ops.systemd_units` | `sh install.sh` on the host |
-| Zabbix agent (unit, userparameters, env keys) | `monitoring: zabbix` | `sh install.sh`; the env file is merged, other keys are kept |
+| Zabbix agent (unit, userparameters, env keys) | `monitoring: zabbix` | `sh install.sh`; the env file is replaced whole, so a key only the host has is removed |
 | Storage directories | `storage.volumes` | `sh install.sh` makes missing path-only directories |
 | Secret files (`*.secret.env`) | `credentials.yaml` | create each from its `secrets/*.example`, mode 0600 |
 

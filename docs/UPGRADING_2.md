@@ -165,8 +165,9 @@ What to know before the first `apply` on a host that already runs backups or the
 - **Run `diff` first.** The first `apply` replaces what `install-systemd` and `zabbix install` wrote. Expect
   every backup unit to differ (they read a second, pushed env file), the env files to lose their
   credentials (those move to `*.secret.env`), and the bundled backup script, and with it the restic
-  image default, to be the current one. The Zabbix env file is merged, not replaced: the keys dk owns
-  are set and every other key on the host is kept.
+  image default, to be the current one. The Zabbix env file is replaced whole: a key
+  only the host has shows in `diff` as a line to be removed. Move any you need into `info.yaml` under
+  `env:` as `ZBX_*` keys before the first `apply`.
 - **Push the secrets before `apply`.** `apply` replaces the old env files, which hold the stanza and the
   restic credentials today. `secrets push` doesn't change a running unit.
 - **Refused on such an env:** `install-systemd`, `db init --install-systemd`, `db init`, `zabbix install`.

@@ -41,28 +41,6 @@ def secret_examples(manifest: dict) -> dict[str, str]:
     return out
 
 
-_MERGE = r"""
-# Set each KEY=value of $1 in $2 (kept in place; added when absent) and keep every other line.
-merge_env() {
-  mkdir -p "$(dirname "$D$2")"
-  if [ -f "$D$2" ]; then
-    tmp=$(mktemp "$D$2.XXXXXX")
-    awk -v owned="$1" '
-      BEGIN { while ((getline l < owned) > 0) { if (l ~ /^#/ || index(l, "=") == 0) continue;
-              k = substr(l, 1, index(l, "=") - 1); v[k] = l; order[++n] = k } }
-      { line = $0; k = line; sub(/=.*/, "", k)
-        if (line !~ /^#/ && index(line, "=") > 0 && (k in v)) { if (!(k in seen)) { print v[k]; seen[k] = 1 } next }
-        print line }
-      END { for (i = 1; i <= n; i++) if (!(order[i] in seen)) print v[order[i]] }
-    ' "$D$2" > "$tmp"
-    if cmp -s "$tmp" "$D$2"; then rm -f "$tmp"; else mv -f "$tmp" "$D$2"; chmod "$3" "$D$2"; changed="$changed $2"; fi
-  else
-    install -m "$3" $OWN "$1" "$D$2"; changed="$changed $2"
-  fi
-}
-"""
-
-
 def install_script(manifest: dict) -> str:
     q = shlex.quote
     lines = [
@@ -83,13 +61,10 @@ def install_script(manifest: dict) -> str:
         '  if [ -f "$D$2" ] && cmp -s "$1" "$D$2"; then chmod "$3" "$D$2"; return; fi',
         '  install -m "$3" $OWN "$1" "$D$2"; changed="$changed $2"',
         "}",
-        _MERGE.strip("\n"),
         "",
     ]
     for e in manifest["install"]:
         lines.append(f"put {q(e['file'])} {q(e['dest'])} {e['mode']}")
-    for dest, spec in sorted((manifest.get("merge_env") or {}).items()):
-        lines.append(f"merge_env {q(spec['file'])} {q(dest)} {spec['mode']}")
     for key, vol in sorted(((manifest.get("storage") or {}).get("volumes") or {}).items()):
         path = vol["path"]
         if vol.get("digitalocean") is not None:
@@ -141,10 +116,6 @@ def readme(manifest: dict, *, env_name: str) -> str:
         for e in manifest["install"]
         if not e["file"].endswith("manifest.json")
     )
-    merge = "".join(
-        f"- `{dest}`: the keys in `{spec['file']}` are set; other keys already in the file are kept.\n"
-        for dest, spec in sorted((manifest.get("merge_env") or {}).items())
-    )
     secrets = "".join(
         f"- `{dest}` (mode `{spec['mode']}`): see `{example_path(dest)}` for the keys.\n"
         for dest, spec in sorted((manifest.get("secret_files") or {}).items())
@@ -169,7 +140,6 @@ def readme(manifest: dict, *, env_name: str) -> str:
         "files changed.\n\n"
         "## What it installs\n\n"
         "| On the host | Mode | From |\n|---|---|---|\n" + rows + "\n\n"
-        + ("### Merged, not replaced\n\n" + merge + "\n" if merge else "")
         + ("### Storage\n\n" + storage + "\n" if storage else "")
         + (
             "## Secret files\n\nThese hold credentials, so they are not in this directory. Create each on the host "

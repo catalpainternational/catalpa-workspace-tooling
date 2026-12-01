@@ -13,7 +13,7 @@ straight to the host:
 | Today | Where | Writes on the host |
 |---|---|---|
 | `dk <env> install-systemd` / `db init --install-systemd` | `systemd_remote_install.py`, `systemd_render.py` | backup scripts, pgBackRest/restic units and timers, `EnvironmentFile`s (`render_pgbackrest_env`, `render_restic_env`) |
-| `dk <env> zabbix install` | `zabbix_systemd.py` | agent unit, env file (merged with what is there), userparams conf |
+| `dk <env> zabbix install` | `zabbix_systemd.py` | agent unit, env file (merged with what is there; the render now owns it whole, see decision 2), userparams conf |
 | `dk <env> storage ensure` / `ensure_volumes` | `host_storage.py`, `host_storage_mount.py` | host paths, DO volumes, mounts |
 | `dk <env> db init` | `pgbackrest_db.py` | pgBackRest config, stanza |
 
@@ -45,12 +45,12 @@ room for per-target renders):
    way the quadlet render does (markers in the committed file); values are supplied by
    `apply` at install time.
 3. **Zabbix** (built): with `monitoring: zabbix`, the agent's systemd unit, userparameters
-   file and a *merged* env file. The render lists the keys it owns (`ZBX_SERVER_HOST`,
-   `ZBX_HOSTNAME`, `ZBX_ACTIVE_ALLOW`, `ZBX_METADATA`, other non-secret `ZBX_*`, and
-   `ZBX_TLSCONNECT=psk` when both PSK credentials exist); `apply` sets those and keeps every
-   other line on the host. Credential-valued keys (the TLS PSK and its identity) go to a
-   pushed `zabbix-agent2.secret.env` that the unit reads as a second `--env-file`; an old PSK
-   left in the merged file is harmless (the later file wins) and can be removed by hand.
+   file and the agent's env file, all three owned whole by the render (`ZBX_SERVER_HOST`,
+   `ZBX_HOSTNAME`, `ZBX_ACTIVE_ALLOW`, `ZBX_METADATA`, other non-secret `ZBX_*` from `env:`, and
+   `ZBX_TLSCONNECT=psk` when both PSK credentials exist). `apply` replaces the file, so a key only
+   the host has is shown by `diff` and removed. Credential-valued keys (the TLS PSK and its
+   identity) go to a pushed `zabbix-agent2.secret.env` that the unit reads as a second
+   `--env-file`.
    `apply` enables the unit and restarts it when its unit, userparameters or env file
    changed (not when it was just enabled). The docker group id can't be looked up by a render:
    set `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent
@@ -85,7 +85,7 @@ room for per-target renders):
    on a `render: true` env that failure now adds "run `dk <env> apply`".
 5. **Docs and handover** (built): `UPGRADING_2.md` section 6, `HANDOVER.md`, a neutral header in
    every generated file, and beside each render an `install.sh` (units, scripts, directories, the
-   merged Zabbix env file; `DESTDIR` to look first), a `README.md` and an example for each secret
+   Zabbix env file; `DESTDIR` to look first), a `README.md` and an example for each secret
    file. **No `--adopt`** (Peter, 2026-11-30): `diff` already shows what the first `apply` replaces,
    with secrets redacted, so a separate adopt mode adds a second state for little.
 
@@ -96,8 +96,11 @@ compose project before it lands (swlt_ws2 is the reference for old compose hosts
 
 1. **Opt-in**: a per-env boolean in `info.yaml` (working name `render: true`). Making it the
    default for `runtime: compose` is a later breaking change.
-2. **Zabbix env file**: the render owns a fixed list of named keys and overwrites them; other
-   keys on the host (such as generated metadata tokens) are kept.
+2. **Zabbix env file**: ~~the render owns named keys and keeps the host's others~~ superseded
+   (Peter, 2026-12-01, after the throwaway-host test): a key that only the host has was invisible to
+   `diff`, so the render owns the whole file. A project that needs another `ZBX_*` setting puts it
+   under `env:` in `info.yaml`. A feature the render drops takes its files with it, the pushed
+   `*.secret.env` included (it is rebuilt from the credentials if the feature returns).
 3. **Secrets**: values go into root-owned 0600 env files via `secrets push`. `apply` installs
    only committed files, so `check` and `diff` never see values.
 4. **Restarts**: `apply` never touches app containers. It restarts the Zabbix agent unit and

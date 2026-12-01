@@ -15,8 +15,9 @@
   units read. `install-systemd` and `db init --install-systemd` are refused on such an env.
 - **The Zabbix agent as committed files on a `render: true` compose env (M7 slice 3).** With
   `monitoring: zabbix`, `render` writes the agent's unit, userparameters and the env keys dk
-  owns; `apply` merges those into the host's env file (other keys are kept), enables the unit
-  and restarts it when what it reads changed; the TLS PSK goes through `secrets push` into a
+  owns; `apply` replaces the host's env file with it (a key only the host has is removed, and `diff`
+  shows it; extra `ZBX_*` settings go under `env:`), enables the unit and restarts it when what it
+  reads changed; the TLS PSK goes through `secrets push` into a
   second env file. Needs `zabbix_docker_group_gid` under `env:` in `info.yaml`. `zabbix install`
   is refused on such an env. `diff` also redacts `*PSK*` lines of env files.
 - **Storage directories on a `render: true` compose env (M7 slice 4a).** `diff` checks each
@@ -26,8 +27,12 @@
   (`apply`, `secrets push`, `dk <env>`, `db configure stanza-create`): a deploy already creates
   the volumes and writes the pgBackRest config. A failed storage check on `dk <env>` now says to
   run `apply`.
+- **`apply` removes what a dropped feature leaves (M7).** When a render stops listing a file, including a
+  pushed `*.secret.env` credential file, `apply` removes it (a dropped service is stopped first). `diff` and
+  `apply` also print a DigitalOcean-backed storage path that is not mounted; before, only the exit status
+  said so.
 - **A render can be installed without dk (M7 slice 5).** Beside a `render: true` env's files, `render` writes
-  `install.sh` (installs the units, scripts and directories, merges the Zabbix env file, enables the
+  `install.sh` (installs the units, scripts and directories, installs the Zabbix env file whole, enables the
   timers and services and restarts the ones whose files changed; `DESTDIR` to look first), a `README.md`
   listing every file, and a `secrets/*.example` for each secret file. The generated headers no longer
   refer to dk's internals. New docs: `docs/HANDOVER.md` (what works without dk) and `UPGRADING_2.md`

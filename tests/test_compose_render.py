@@ -240,7 +240,6 @@ def test_diff_never_shows_secrets_from_an_old_env_file(bero) -> None:
 
 # --- Slice 3: the Zabbix agent ---------------------------------------------------------------
 
-from catalpa_tooling.compose_render.monitoring import merge_env_text  # noqa: E402
 from catalpa_tooling.fcos.render import RenderError  # noqa: E402
 
 
@@ -266,7 +265,10 @@ def test_zabbix_files_are_rendered(bero_zabbix) -> None:
     secret = manifest["secret_files"]["/etc/bero_shape/zabbix-agent2.secret.env"]
     assert secret == {"kind": "zabbix", "mode": "0600", "keys": ["ZBX_TLSPSK", "ZBX_TLSPSKIDENTITY"]}
     assert manifest["services"] == ["bero_shape-zabbix-agent2.service"]
-    assert list(manifest["merge_env"]) == ["/etc/bero_shape/zabbix-agent2.docker.env"]
+    assert "merge_env" not in manifest  # the env file is an ordinary, whole-file install entry
+    env_entry = next(e for e in manifest["install"] if e["dest"] == "/etc/bero_shape/zabbix-agent2.docker.env")
+    assert env_entry["mode"] == "0600" and env_entry["file"] == "zabbix/zabbix-agent2.docker.env"
+    assert "a key added on the host is removed" in env
     up = files["zabbix/99-bero_shape-userparams.conf"] if "zabbix/99-bero_shape-userparams.conf" in files else next(
         v for k, v in files.items() if k.startswith("zabbix/") and k.endswith(".conf")
     )
@@ -282,15 +284,8 @@ def test_zabbix_needs_the_docker_group_id(bero_zabbix) -> None:
         render_compose_env(bero_zabbix, "staging")
 
 
-def test_merge_env_text_keeps_the_hosts_other_keys() -> None:
-    host = "# mine\nZBX_SERVER_HOST=old\nZBX_EXTRA=keep\nZBX_SERVER_HOST=dup\nZBX_TLSPSK=oldpsk\n"
-    merged = merge_env_text(host, {"ZBX_SERVER_HOST": "new", "ZBX_HOSTNAME": "h"})
-    assert merged == "# mine\nZBX_SERVER_HOST=new\nZBX_EXTRA=keep\nZBX_TLSPSK=oldpsk\nZBX_HOSTNAME=h\n"
-    assert merge_env_text(merged, {"ZBX_SERVER_HOST": "new", "ZBX_HOSTNAME": "h"}) == merged  # idempotent
-    assert merge_env_text(None, {"A": "1"}) == "A=1\n"
-
-
-def _zbx_state(c: ch.Committed, *, env_text: str | None):
+def _zbx_state(c: ch.Committed, *, env_text: str | None = None):
+    """A host that has every rendered file; ``env_text`` replaces the Zabbix env file's content."""
     state = ch.HostState(
         files={
             e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
@@ -299,31 +294,33 @@ def _zbx_state(c: ch.Committed, *, env_text: str | None):
         secret_files={p: 0o600 for p in c.manifest["secret_files"]},
         links=dict(ch._timer_links(c)),
     )
-    for dest in c.manifest["merge_env"]:
-        state.files[dest] = None if env_text is None else ch.HostFile(mode=0o600, owner="root", text=env_text)
+    if env_text is not None:
+        dest = _env_dest(c)
+        state.files[dest] = ch.HostFile(mode=0o600, owner="root", text=env_text)
     return state
 
 
-def test_zabbix_env_is_merged_never_replaced_and_never_shown(bero_zabbix) -> None:
+def _env_dest(c: ch.Committed) -> str:
+    return next(e["dest"] for e in c.manifest["install"] if e["dest"].endswith("zabbix-agent2.docker.env"))
+
+
+def test_zabbix_env_is_owned_whole_and_never_shown(bero_zabbix) -> None:
     c = _committed(bero_zabbix)
-    owned = c.files["zabbix/zabbix-agent2.docker.env"]
     host_env = "ZBX_LOCAL=mine\nZBX_TLSPSK=topsecretpsk\nZBX_SERVER_HOST=stale.example\n"
     plan = ch.make_plan(c, _zbx_state(c, env_text=host_env))
     change = next(x for x in plan.changes if x.dest.endswith("zabbix-agent2.docker.env"))
-    assert "ZBX_LOCAL=mine" in change.new and "ZBX_TLSPSK=topsecretpsk" in change.new  # kept on the host
-    assert "ZBX_SERVER_HOST=stale.example" not in change.new
+    assert change.new == c.files["zabbix/zabbix-agent2.docker.env"]  # the render, whole
+    assert "ZBX_LOCAL" not in change.new  # a key only the host has is not kept
     shown = "\n".join(ch.describe_plan(plan))
+    assert "ZBX_LOCAL=mine" in shown  # ... and diff shows it going
     assert "topsecretpsk" not in shown and "ZBX_TLSPSK=<redacted>" in shown
-    # A host that already has the owned keys is in sync, and the committed owned file is not copied over it.
-    merged = merge_env_text(host_env, ch.parse_env_text(owned))
-    plan = ch.make_plan(c, _zbx_state(c, env_text=merged))
+    plan = ch.make_plan(c, _zbx_state(c))
     assert plan.files_in_sync and plan.secrets_in_sync
 
 
 def test_changed_agent_files_restart_it_and_a_new_one_is_enabled(bero_zabbix) -> None:
     c = _committed(bero_zabbix)
-    owned = ch.parse_env_text(c.files["zabbix/zabbix-agent2.docker.env"])
-    state = _zbx_state(c, env_text=merge_env_text(None, owned))
+    state = _zbx_state(c)
     unit = "/etc/systemd/system/bero_shape-zabbix-agent2.service"
     state.files[unit] = ch.HostFile(mode=0o644, owner="root", text=state.files[unit].text + "# x\nRestartSec=1\n")
     plan = ch.make_plan(c, state)
@@ -364,7 +361,6 @@ def _sandbox(c: ch.Committed, root: Path) -> ch.Committed:
     m["config_dir"] = f"{root}{m['config_dir']}"
     for e in m["install"]:
         e["dest"] = f"{root}{e['dest']}"
-    m["merge_env"] = {f"{root}{d}": v for d, v in m["merge_env"].items()}
     m["secret_files"] = {f"{root}{d}": v for d, v in m["secret_files"].items()}
     m["service_files"] = {u: [f"{root}{d}" for d in reads] for u, reads in m["service_files"].items()}
     files = {**c.files, "manifest.json": json.dumps(m, indent=2) + "\n"}  # the host keeps its own copy
@@ -382,7 +378,7 @@ def _stubs(bin_dir: Path, log: Path) -> None:
 def _host_state(c: ch.Committed) -> ch.HostState:
     """What the sandbox holds now, read the way ``state_script`` reads a host."""
     files = {}
-    for dest in [e["dest"] for e in c.manifest["install"]] + list(c.manifest["merge_env"]):
+    for dest in [e["dest"] for e in c.manifest["install"]]:
         p = Path(dest)
         files[dest] = (
             ch.HostFile(mode=stat.S_IMODE(p.stat().st_mode), owner="root", text=p.read_text(encoding="utf-8"))
@@ -413,7 +409,7 @@ def test_the_apply_script_runs_and_is_idempotent(bero_zabbix, tmp_path) -> None:
     _run(ch.apply_script(c, plan, r), tmp_path / "bin")
     modes = {e["dest"]: stat.S_IMODE(Path(e["dest"]).stat().st_mode) for e in c.manifest["install"]}
     assert all(modes[e["dest"]] == int(e["mode"], 8) for e in c.manifest["install"])
-    (env_dest,) = c.manifest["merge_env"]
+    env_dest = _env_dest(c)
     assert stat.S_IMODE(Path(env_dest).stat().st_mode) == 0o600
     assert "ZBX_HOSTNAME=bero-staging.example" in Path(env_dest).read_text(encoding="utf-8")
     calls = [x for x in log.read_text(encoding="utf-8").splitlines() if x.startswith("systemctl")]
@@ -431,7 +427,7 @@ def test_the_apply_script_runs_and_is_idempotent(bero_zabbix, tmp_path) -> None:
 
     # Change what the agent reads and a timer's schedule: reload, and restart both (they stay enabled).
     log.write_text("")
-    for dest in (next(iter(c.manifest["merge_env"])), next(d["dest"] for d in c.manifest["install"] if d["dest"].endswith("restic-files-backup.timer"))):
+    for dest in (_env_dest(c), next(d["dest"] for d in c.manifest["install"] if d["dest"].endswith("restic-files-backup.timer"))):
         p = Path(dest)
         p.write_text(p.read_text(encoding="utf-8") + ("ZBX_SERVER_HOST=stale\n" if dest.endswith(".env") else "# drift\nOnBootSec=1\n"), encoding="utf-8")
     state = _host_state(c)
@@ -444,7 +440,7 @@ def test_the_apply_script_runs_and_is_idempotent(bero_zabbix, tmp_path) -> None:
     restart = next(x for x in calls if x.startswith("systemctl restart"))
     assert "bero_shape-restic-files-backup.timer" in restart and "bero_shape-zabbix-agent2.service" in restart
     assert not any("enable --now" in x for x in calls)
-    assert "ZBX_SERVER_HOST=stale" not in Path(next(iter(c.manifest["merge_env"]))).read_text(encoding="utf-8")
+    assert "ZBX_SERVER_HOST=stale" not in Path(_env_dest(c)).read_text(encoding="utf-8")
 
 
 def test_the_apply_script_removes_dropped_files_and_survives_odd_names(bero_zabbix, tmp_path) -> None:
@@ -582,7 +578,7 @@ def test_handover_files_are_rendered_and_say_what_they_are(bero_storage, tmp_pat
     assert all("docs/M7" not in text for text in files.values())
 
 
-def test_install_sh_installs_merges_and_is_idempotent(bero_storage, tmp_path) -> None:
+def test_install_sh_installs_and_is_idempotent(bero_storage, tmp_path) -> None:
     render = _render_dir(bero_storage, tmp_path)
     dest = tmp_path / "host"
     run = lambda: subprocess.run(["sh", "install.sh"], cwd=render, env={**os.environ, "DESTDIR": str(dest)}, check=True, capture_output=True, text=True)  # noqa: E731
@@ -595,13 +591,13 @@ def test_install_sh_installs_merges_and_is_idempotent(bero_storage, tmp_path) ->
     assert (dest / "srv/caddy").is_dir()  # a path-only storage entry
     assert "missing secret file: /etc/bero_shape/restic-files-backup.secret.env" in first.stderr
 
-    # The Zabbix env file is merged: a key the host added stays, an owned key is set.
+    # The Zabbix env file is the render's, whole: a key only the host has is removed.
     env = dest / "etc/bero_shape/zabbix-agent2.docker.env"
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
     env.write_text("ZBX_LOCAL=mine\nZBX_SERVER_HOST=stale\n" + env.read_text(encoding="utf-8"), encoding="utf-8")
     run()
     text = env.read_text(encoding="utf-8")
-    assert "ZBX_LOCAL=mine" in text and "ZBX_SERVER_HOST=stale" not in text and text.count("ZBX_SERVER_HOST=") == 1
+    assert "ZBX_LOCAL" not in text and "ZBX_SERVER_HOST=stale" not in text and text.count("ZBX_SERVER_HOST=") == 1
     # A third run changes nothing.
     before = {p: p.read_text(encoding="utf-8") for p in dest.rglob("*") if p.is_file()}
     run()
@@ -688,18 +684,20 @@ def test_install_sh_as_root_on_linux_with_systemctl_stubbed(bero_storage, tmp_pa
         "drift: systemctl restart bero_shape-restic-files-backup.timer",
         "drift: systemctl restart bero_shape-zabbix-agent2.service",
     ]
-    assert "owned lines: 1" in out and "kept lines: 1" in out
+    assert "owned lines: 1" in out and "kept lines: 0" in out  # a host-only key does not survive
     assert "mode 600 root" in out and "mode 755 root" in out
 
 
 def test_a_dropped_service_is_stopped_before_its_file_is_removed(bero_zabbix) -> None:
     c = _committed(bero_zabbix)
-    state = _zbx_state(c, env_text=merge_env_text(None, ch.parse_env_text(c.files["zabbix/zabbix-agent2.docker.env"])))
+    state = _zbx_state(c)
     old = json.loads(state.files[c.manifest_dest].text)
     old["install"] += [{"dest": "/etc/systemd/system/old-agent.service"}, {"dest": "/etc/bero_shape/old.conf"}]
+    old["secret_files"] = {**old["secret_files"], "/etc/bero_shape/old.secret.env": {"kind": "zabbix"}}
     state.files[c.manifest_dest] = ch.HostFile(mode=0o644, owner="root", text=json.dumps(old))
     plan = ch.make_plan(c, state)
     script = ch.apply_script(c, plan, ch.restarts_for(c, plan))
     stop = script.index("systemctl disable --now old-agent.service")
     assert stop < script.index("rm -f /etc/systemd/system/old-agent.service")
     assert "disable --now old.conf" not in script  # only units are stopped
+    assert "rm -f /etc/bero_shape/old.secret.env" in script  # a dropped feature's credential file goes too
