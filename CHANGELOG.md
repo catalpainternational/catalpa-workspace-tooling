@@ -20,6 +20,15 @@
   reads changed; the TLS PSK goes through `secrets push` into a
   second env file. Needs `zabbix_docker_group_gid` under `env:` in `info.yaml`. `zabbix install`
   is refused on such an env. `diff` also redacts `*PSK*` lines of env files.
+- **The Zabbix agent of a rendered compose host is no longer root (#144; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).** On a
+  `render: true` env with `monitoring: zabbix`, the agent runs as the image's zabbix user with
+  `--cap-drop=ALL`, `no-new-privileges`, no Docker socket, no `--privileged`, and a pinned image
+  (`alpine-7.0.32`; no `docker pull` on restart). Docker items go through a read-only HAProxy in front
+  of the socket (GET only, the endpoints the plugin uses); `pgbackrest.info` and `restic.snapshots` keep
+  their keys but read JSON that a root timer writes hourly, with `backup.status.*.mtime` items for the
+  age. On `apply` the agent restarts once, a proxy unit is started and the timer enabled; values of the
+  two backup items are up to an hour old. `zabbix install` on an env without `render` still installs the
+  old privileged unit. See [docs/UPGRADING_2.md](docs/UPGRADING_2.md).
 - **Storage directories on a `render: true` compose env (M7 slice 4a).** `diff` checks each
   `storage.volumes` path; `apply` creates a missing path-only directory and reports a
   DigitalOcean-backed path that isn't mounted, without creating it. `storage ensure` then only

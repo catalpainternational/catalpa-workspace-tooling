@@ -1,8 +1,9 @@
 """The Zabbix agent of a compose host as committed files (``monitoring: zabbix``).
 
-What ``dk <env> zabbix install`` writes today: the agent's systemd unit, its userparameters file
-and its env file. All three are plain committed files, owned whole by the render: a key that is
-only on the host shows in ``diff`` and ``apply`` removes it. A setting the project needs beyond
+The agent's systemd unit, its userparameters file and its env file, plus what lets it run without
+root (docs/ZABBIX_PRIVILEGES.md): a read-only Docker API proxy and a timer that writes the backup
+status files. All plain committed files, owned whole by the render: a key that is only on the
+host shows in ``diff`` and ``apply`` removes it. A setting the project needs beyond
 the defaults goes under ``env:`` in info.yaml as a ``ZBX_*`` key. Credential values (the TLS PSK
 and its identity) never enter the render: they go in a second, pushed ``zabbix-agent2.secret.env``
 that the unit reads after the first."""
@@ -21,6 +22,18 @@ HEADER = (
     "# render again, not this file: a key added on the host is removed by the next install.\n"
 )
 SECRET_PREFIX = SECRET_MARK.split("{")[0]
+#: The zabbix user and group of the agent image (the same ids the FCOS render relies on).
+AGENT_UID, AGENT_GID = 1997, 1995
+#: The proxy's uid: not the agent's, so the agent (host PID namespace) can't ptrace it.
+PROXY_UID = 99
+#: The directory of the agent image's ``Include=`` that holds our files (alpine-7.0.32).
+AGENT_INCLUDE_DIR = "/etc/zabbix/zabbix_agent2.d/plugins.d"
+#: Docker plugin endpoints the agent may reach through the proxy (GET only). ``containers/<id>/json``
+#: includes the container's environment: see docs/ZABBIX_PRIVILEGES.md.
+DOCKER_API_ALLOWED = (
+    "^(/v[0-9.]+)?/(_ping|version|info|system/df|images/json|containers/json|"
+    "containers/[A-Za-z0-9_.-]+/(json|stats))$"
+)
 
 
 @dataclass
@@ -29,6 +42,7 @@ class MonitoringFiles:
     install: list[dict] = field(default_factory=list)
     secret_files: dict[str, dict] = field(default_factory=dict)
     services: list[str] = field(default_factory=list)
+    timers: list[str] = field(default_factory=list)
     service_files: dict[str, list[str]] = field(default_factory=dict)
     """Service → the host paths it reads: it restarts when one of them changes."""
 
@@ -85,53 +99,300 @@ def monitoring_files(
     secret_dest = str(z.ENV_DIR / "zabbix-agent2.secret.env")
     userparams_dest = str(z.USERPARAMS_FILE)
     unit_dest = f"/etc/systemd/system/{unit_name}"
-    image = (zbx_env.get("ZABBIX_IMAGE") or "").strip() or z.DEFAULT_IMAGE
+    image = (zbx_env.get("ZABBIX_IMAGE") or "").strip() or z.RENDERED_AGENT_IMAGE
+    docker_gid = int(gid_raw)
+    stem = unit_name.removesuffix(".service")
+    proxy_unit = f"{stem}-docker-ro.service"
+    status_service, status_timer = f"{stem}-backup-status.service", f"{stem}-backup-status.timer"
+    monitor_dir = f"/var/lib/{config.meta.name}-monitor"
+    ro_dir = f"/run/{config.meta.name}-docker-ro"
+    proxy_cfg_dest = f"{config_dir}/zabbix-docker-ro-proxy.cfg"
+    plugin_dest = f"{config_dir}/zabbix-docker-plugin.conf"
+    userparams_all = {**env, **zbx_env}
+    show_pg = z._env_bool(userparams_all, "ZABBIX_USERPARAMETER_PGBACKREST", default=True)
+    show_restic = z._env_bool(userparams_all, "ZABBIX_USERPARAMETER_RESTIC", default=True)
+    status_script_dest = f"{config_dir}/zabbix-backup-status.sh"
+    statuses = {
+        k: v
+        for k, v in (("pgbackrest", show_pg), ("restic", show_restic))
+        if v
+    }
 
     out = MonitoringFiles()
-    unit = z._unit_file_content(
-        image=image,
-        docker_group_gid=int(gid_raw),
-        secret_env_file=Path(secret_dest) if secret_keys else None,
-    )
-    userparams = _userparams(
-        z.render_userparams_conf({**env, **zbx_env}, target="app"),
-        restic_env_file=z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE,
-        restic_secret_file=restic_secret_file,
-    )
-    for file, dest, text in (
-        (f"zabbix/{unit_name}", unit_dest, unit),
-        (f"zabbix/{Path(userparams_dest).name}", userparams_dest, userparams),
-    ):
+
+    def add(file: str, dest: str, text: str, mode: str = "0644") -> None:
         out.files[file] = text
-        out.install.append({"file": file, "dest": dest, "owner": "root", "mode": "0644"})
+        out.install.append({"file": file, "dest": dest, "owner": "root", "mode": mode})
+
+    unit = _agent_unit(
+        image=image,
+        proxy_unit=proxy_unit,
+        monitor_dir=monitor_dir if statuses else None,
+        ro_dir=ro_dir,
+        plugin_conf=plugin_dest,
+        userparams=str(z.USERPARAMS_FILE),
+        env_file=env_dest,
+        secret_env_file=secret_dest if secret_keys else None,
+        label=config.meta.name,
+    )
+    add(f"zabbix/{unit_name}", unit_dest, unit)
+    add(
+        f"zabbix/{Path(userparams_dest).name}",
+        userparams_dest,
+        _userparams(monitor_dir, statuses),
+    )
     env_file = "zabbix/zabbix-agent2.docker.env"
-    out.files[env_file] = HEADER + "".join(f"{k}={v}\n" for k, v in sorted(owned.items()))
-    out.install.append({"file": env_file, "dest": env_dest, "owner": "root", "mode": "0600"})
-    reads = [unit_dest, userparams_dest, env_dest]
+    add(env_file, env_dest, HEADER + "".join(f"{k}={v}\n" for k, v in sorted(owned.items())), "0600")
+    add(
+        f"zabbix/{proxy_unit}",
+        f"/etc/systemd/system/{proxy_unit}",
+        _proxy_unit(image=z.RENDERED_PROXY_IMAGE, docker_gid=docker_gid, ro_dir=ro_dir, cfg=proxy_cfg_dest, label=config.meta.name),
+    )
+    add("zabbix/zabbix-docker-ro-proxy.cfg", proxy_cfg_dest, _proxy_cfg())
+    add(
+        "zabbix/zabbix-docker-plugin.conf",
+        plugin_dest,
+        HEADER + "Plugins.Docker.Endpoint=unix:///run/docker-ro/docker.sock\n",
+    )
+    reads = [unit_dest, userparams_dest, env_dest, plugin_dest]
     if secret_keys:
         out.secret_files[secret_dest] = {"kind": "zabbix", "mode": "0600", "keys": secret_keys}
         reads.append(secret_dest)
-    out.services.append(unit_name)
+    out.services += [proxy_unit, unit_name]
     out.service_files[unit_name] = reads
+    out.service_files[proxy_unit] = [f"/etc/systemd/system/{proxy_unit}", proxy_cfg_dest]
+    if statuses:
+        commands = _status_commands(
+            userparams_all, statuses, db_container=z.pgbackrest_info_container(userparams_all),
+            restic_secret_file=restic_secret_file,
+        )
+        add(
+            "zabbix/zabbix-backup-status.sh",
+            status_script_dest,
+            _status_script(monitor_dir, commands),
+            "0755",
+        )
+        add(f"zabbix/{status_service}", f"/etc/systemd/system/{status_service}", _status_service(status_script_dest, monitor_dir, label=config.meta.name))
+        add(f"zabbix/{status_timer}", f"/etc/systemd/system/{status_timer}", _status_timer())
+        out.timers.append(status_timer)
     return out
 
 
-def _userparams(text: str, *, restic_env_file: str, restic_secret_file: str | None) -> str:
-    """The userparameters file as a rendered host has it: its header says who manages it, and the
-    restic item reads the pushed secret file too (the repository and password are no longer in
-    the committed env file)."""
-    out = []
-    for line in text.splitlines():
-        if line.startswith("# Managed by `uv run dk <env> zabbix install`."):
-            line = "# Generated by catalpa-workspace-tooling (`dk <env> render`); see README.md beside the render."
-        elif line.startswith("# Regenerate after changing"):
-            continue
-        elif restic_secret_file and line.startswith("UserParameter=restic.snapshots,"):
-            line = line.replace(
-                f"--env-file {restic_env_file} ", f"--env-file {restic_env_file} --env-file {restic_secret_file} ", 1
-            )
-        out.append(line)
-    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+def _agent_unit(
+    *, image, proxy_unit, monitor_dir, ro_dir, plugin_conf, userparams, env_file, secret_env_file, label
+) -> str:
+    from catalpa_tooling import zabbix_systemd as z
+
+    # Mount only under a directory the image's zabbix_agent2.conf includes. In alpine-7.0.32 that is
+    # `Include=/etc/zabbix/zabbix_agent2.d/plugins.d/*.conf` (and zabbix_agentd.d/*.conf): a file
+    # directly in zabbix_agent2.d/ is never read, and its items are "Unknown metric".
+    mounts = [
+        "    -v /:/host/root:ro,rslave \\",
+        f"    -v {ro_dir}:/run/docker-ro:ro \\",
+        f"    -v {plugin_conf}:{AGENT_INCLUDE_DIR}/docker.conf:ro \\",
+        f"    -v {userparams}:{AGENT_INCLUDE_DIR}/{Path(userparams).name}:ro \\",
+    ]
+    # The socket's directory is made by the proxy unit, which this one requires and starts after.
+    pre = []
+    if monitor_dir:
+        mounts.insert(2, f"    -v {monitor_dir}:{monitor_dir}:ro \\")
+        pre.append(f"ExecStartPre=/usr/bin/install -d -m 2750 -o 0 -g {AGENT_GID} {monitor_dir}")
+    secret = f"    --env-file {secret_env_file} \\\n" if secret_env_file else ""
+    return f"""{HEADER}[Unit]
+Description={label}: Zabbix Agent 2 (unprivileged)
+Documentation=https://github.com/catalpainternational/catalpa-workspace-tooling/blob/main/docs/ZABBIX_PRIVILEGES.md
+After=docker.service network-online.target {proxy_unit}
+Wants=network-online.target
+Requires=docker.service {proxy_unit}
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=10s
+TimeoutStartSec=300
+# A fixed image, fetched only if the host doesn't have it: a restart never fetches a newer one.
+{chr(10).join(pre) + chr(10) if pre else ""}ExecStart=/usr/bin/docker run --rm \\
+    --name {z.CONTAINER_NAME} \\
+    --user {AGENT_UID}:{AGENT_GID} \\
+    --network=host \\
+    --pid=host \\
+    --cap-drop=ALL \\
+    --security-opt=no-new-privileges \\
+    --env-file {env_file} \\
+{secret}{chr(10).join(mounts)}
+    {image}
+ExecStop=/usr/bin/docker stop -t 30 {z.CONTAINER_NAME}
+ExecStopPost=-/usr/bin/docker rm -f {z.CONTAINER_NAME}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _proxy_unit(*, image: str, docker_gid: int, ro_dir: str, cfg: str, label: str) -> str:
+    return f"""{HEADER}[Unit]
+Description={label}: read-only Docker API for the Zabbix agent
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=10s
+TimeoutStartSec=300
+# The socket's directory: the proxy writes the socket there, the agent's group may connect.
+ExecStartPre=/usr/bin/install -d -m 0750 -o {PROXY_UID} -g {AGENT_GID} {ro_dir}
+# Holds the Docker socket (the docker group), so: no network, read-only root, no capabilities,
+# a uid that is not the agent's. Its config is root-owned and mounted read-only.
+ExecStart=/usr/bin/docker run --rm \\
+    --name zabbix-docker-ro \\
+    --user {PROXY_UID}:{AGENT_GID} \\
+    --group-add {int(docker_gid)} \\
+    --network=none \\
+    --read-only \\
+    --cap-drop=ALL \\
+    --security-opt=no-new-privileges \\
+    -v /var/run/docker.sock:/var/run/docker.sock \\
+    -v {ro_dir}:/run/docker-ro \\
+    -v {cfg}:/usr/local/etc/haproxy/haproxy.cfg:ro \\
+    {image}
+ExecStop=/usr/bin/docker stop -t 30 zabbix-docker-ro
+ExecStopPost=-/usr/bin/docker rm -f zabbix-docker-ro
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _proxy_cfg() -> str:
+    return (
+        HEADER
+        + "# Only GET/HEAD to the endpoints the Zabbix Docker plugin uses; everything else (start,\n"
+        "# exec, create, archive, logs, secrets) gets 403.\n"
+        "global\n"
+        "    log stdout format raw local0 info\n"
+        "\n"
+        "defaults\n"
+        "    mode http\n"
+        "    log global\n"
+        "    option httplog\n"
+        "    timeout connect 5s\n"
+        "    timeout client 30s\n"
+        "    timeout server 30s\n"
+        "\n"
+        "frontend docker_ro\n"
+        "    bind unix@/run/docker-ro/docker.sock mode 660\n"
+        "    http-request deny deny_status 403 unless { method GET HEAD }\n"
+        f"    http-request deny deny_status 403 unless {{ path -m reg {DOCKER_API_ALLOWED} }}\n"
+        "    default_backend docker\n"
+        "\n"
+        "backend docker\n"
+        "    server docker unix@/var/run/docker.sock\n"
+    )
+
+
+def _status_commands(
+    env: dict[str, str], statuses: dict[str, bool], *, db_container: str | None, restic_secret_file: str | None
+) -> dict[str, tuple[str, str]]:
+    """Kind → (file name, the command whose output the file holds): what the userparameters ran
+    through ``chroot`` and the Docker socket, as the plain host command."""
+    import shlex
+
+    from catalpa_tooling import zabbix_systemd as z
+
+    cmds: dict[str, tuple[str, str]] = {}
+    if "pgbackrest" in statuses and db_container:
+        docker = shlex.quote(z._chroot_host_docker_bin(env))
+        cmds["pgbackrest"] = (
+            "pgbackrest-info.json",
+            f"{docker} exec -i -u postgres {shlex.quote(db_container)} pgbackrest info --output=json",
+        )
+    if "restic" in statuses:
+        cmd = z._restic_snapshots_userparameter_command(env, chroot=False)
+        if restic_secret_file:
+            env_file = z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE
+            cmd = cmd.replace(f"--env-file {env_file} ", f"--env-file {env_file} --env-file {restic_secret_file} ", 1)
+        cmds["restic"] = ("restic-snapshots.json", cmd)
+    return cmds
+
+
+def _status_script(monitor_dir: str, commands: dict[str, tuple[str, str]]) -> str:
+    parts = [
+        "#!/bin/sh",
+        HEADER.rstrip("\n"),
+        "# Backup status as JSON for the Zabbix agent, which only reads these files: it has no Docker",
+        "# access. Run as root by the status timer. A file is replaced only on success, so a stuck",
+        "# job shows as an old file (the backup.status.*.mtime items).",
+        "set -u",
+        "umask 027",
+        f"D={monitor_dir}",
+        "rc=0",
+    ]
+    for kind, (name, cmd) in sorted(commands.items()):
+        hidden = f".{name}"
+        parts += [
+            "",
+            f'if {cmd} > "$D/{hidden}"; then',
+            f'  mv "$D/{hidden}" "$D/{name}"',
+            "else",
+            f'  rm -f "$D/{hidden}"',
+            f'  echo "zabbix-backup-status: {kind} failed" >&2',
+            "  rc=1",
+            "fi",
+        ]
+    parts += ["", "exit $rc"]
+    return "\n".join(parts) + "\n"
+
+
+def _status_service(script: str, monitor_dir: str, *, label: str) -> str:
+    return f"""{HEADER}[Unit]
+Description={label}: write backup status for Zabbix
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=600
+ExecStartPre=/usr/bin/install -d -m 2750 -o 0 -g {AGENT_GID} {monitor_dir}
+ExecStart={script}
+"""
+
+
+def _status_timer() -> str:
+    return f"""{HEADER}# Hourly, and shortly after it is enabled or the host boots, so the files exist soon and their
+# age shows whether this job runs.
+[Unit]
+Description=Hourly backup status for Zabbix
+
+[Timer]
+OnActiveSec=30
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def _userparams(monitor_dir: str, statuses: dict[str, bool]) -> str:
+    """The agent's userparameters file: the same item keys as ``zabbix install``'s, which read the
+    status files, and an item per file with its age."""
+    files = {"pgbackrest": ("pgbackrest.info", "pgbackrest-info.json"), "restic": ("restic.snapshots", "restic-snapshots.json")}
+    lines = [
+        "# Generated by catalpa-workspace-tooling (`dk <env> render`); see README.md beside the render.",
+        "# The same item keys as `zabbix install`, read from the files the backup-status timer writes.",
+    ]
+    lines += [f"UserParameter={files[k][0]},cat {monitor_dir}/{files[k][1]}" for k in sorted(statuses)]
+    lines += [
+        "# When each file was last written: a failed run keeps the previous file, so a stuck job shows",
+        "# only as an old file. docs/zabbix/catalpa-backup-status-fcos.yaml alerts on these items.",
+        *(f"Alias=backup.status.{k}.mtime:vfs.file.time[{monitor_dir}/{files[k][1]},modify]" for k in sorted(statuses)),
+    ]
+    if not statuses:
+        lines.append("# No backup items: zabbix_userparameter_pgbackrest and zabbix_userparameter_restic are off.")
+    return "\n".join(lines) + "\n"
 
 
 def secret_keys_marked(values: dict[str, str]) -> list[str]:
