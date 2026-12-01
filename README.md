@@ -376,6 +376,7 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                           | Onboard a **consumer** repo: install, `tooling.yaml`, first local run, first droplet and deploy |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md)                 | Config map, env precedence, partial `host create` / DNS                                         |
+| [docs/FIREWALL.md](docs/FIREWALL.md)                     | The droplet firewall `host create` adds: each rule, what it is for, how to change it            |
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |
 | [docs/TYPER_MIGRATION.md](docs/TYPER_MIGRATION.md)       | Typer migration audit and low-risk refactor targets                                             |

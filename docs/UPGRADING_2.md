@@ -125,7 +125,7 @@ hand along the lines of section 3.
   Existing droplets aren't touched. If the project's Zabbix items are **passive** ("Zabbix agent",
   not "Zabbix agent (active)"), the server can't reach port 10050 through it: check before
   creating a compose host, or set `digitalocean.firewall` in `info.yaml` (`false`, or
-  `{out_tcp: [...]}` for more outbound ports).
+  `{out_tcp: [...]}` for more outbound ports). Every rule and what it is for: [FIREWALL.md](FIREWALL.md).
 - **The Spaces write key dk creates is `<bucket>-<env>-write`** (was `<bucket>-write`). Existing
   keys and credentials are left alone.
 - **`docker/credentials.yaml`** (project level, beside `envs/`) is new and optional. Rendered hosts

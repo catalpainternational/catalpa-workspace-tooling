@@ -430,7 +430,7 @@ dk <env> host create             # then provisions it; on a new volume, restores
    or mounts it) and the Ignition as its user data, without DigitalOcean's metrics agent;
    then puts it behind a cloud firewall, `dk-<droplet>`: SSH, HTTP, HTTPS, HTTP/3 and ping in;
    out, only DNS, HTTP(S), NTP, mail, git over SSH and Zabbix (active checks, all a rendered
-   host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more;
+   host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more (each rule: [FIREWALL.md](FIREWALL.md));
 5. points the env's DNS A records at it, and `docker_host` too when it names an IP (a hostname
    stays). The records are one per hostname in `site_origin`, `redirect_origins` and
    `dns_origins` (below). **`--no-dns` skips the records**, so a live name keeps pointing at
