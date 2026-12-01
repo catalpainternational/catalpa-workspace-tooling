@@ -53,6 +53,10 @@ both `data_volume` and `data_volumes` is an error.
 - **systemd:** the volumes after the first go into `restic-files-backup.env` as
   `RESTIC_FILES_EXTRA_VOLUMES`. After changing the list, re-run `bkp_files install-systemd`
   on each host so the timer picks it up.
+- **compose deploy:** `ensure_volumes` (and so `up`) creates every listed volume when missing,
+  so a project can mark each of them `external: true`. `dk <env> wipe` removes every one of
+  them with PostgreSQL's data, and its confirmation prompt names them. `dk transfer` and
+  `fetch media` still carry only the first entry (#185).
 - **worktrees:** `dk worktree seed` copies these volumes as well
   ([docs/WORKTREES.md](docs/WORKTREES.md#seeding-more-than-one-file-volume)).
 
@@ -61,6 +65,10 @@ restic reads every file again instead of using the previous snapshot as its pare
 Deduplication still applies, so the repository grows only by the new volumes' contents.
 
 ## Credentials per environment
+
+Which envs back up and which restore is set in `info.yaml` (`backups: [files]`, `restore_from`),
+not by which credentials exist: see [README_PGBACKREST.md](README_PGBACKREST.md#which-envs-back-up-and-which-restore).
+
 
 Use **one** credential style per environment (mutually exclusive). Keys in `credentials.yaml` are uppercased by `dk` like other deploy secrets.
 
@@ -177,4 +185,4 @@ For private-CA S3 endpoints, issue/install via [README_DC_BACKUP.md](README_DC_B
 | `no snapshot found` on `files restore` | Snapshot `Paths` are a host prefix (Ansible); restore filters `/backup/<volume>`. Seed with `dk fetch media` + `files push`. |
 | `lchown … no such file` then empty media volume | Restore extracted to staging then discarded on Fatal. Same: do not `files restore` host-path snapshots. |
 
-Default image: `restic/restic:0.17.3` (override with `RESTIC_IMAGE` in the env file).
+Default image: `restic/restic:0.18.1` (override with `RESTIC_IMAGE` in the env file).

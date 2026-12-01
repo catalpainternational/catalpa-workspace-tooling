@@ -1,4 +1,4 @@
-"""Auto-provision DigitalOcean Spaces credentials for ``bkp_db`` / ``bkp_files``."""
+"""Auto-provision DigitalOcean Spaces credentials for ``db`` / ``files``."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
-
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
+from catalpa_tooling.bucket_names import BucketNameError, default_bucket_name, validate_bucket_name
 from catalpa_tooling.cli_confirm import confirm_yes_default_no
 from catalpa_tooling.config import ProjectConfig, SpacesConfig
 from catalpa_tooling.dc_backup.paths import INFO_DC_BACKUP_DOCKER_HOST
@@ -29,6 +29,10 @@ from catalpa_tooling.doctl_binary import (
     run_doctl,
     run_doctl_json,
 )
+from catalpa_tooling.doctl_projects import (
+    list_project_resource_urns,
+    resolve_project_id,
+)
 from catalpa_tooling.pgbackrest_volume_config import (
     PREFIX_WRITE,
     _extract_stanza_vars,
@@ -37,8 +41,8 @@ from catalpa_tooling.pgbackrest_volume_config import (
     resolve_mode,
 )
 from catalpa_tooling.restic_files import (
-    restic_credentials_conflict_message,
     restic_credential_mode,
+    restic_credentials_conflict_message,
     validate_restic_env,
 )
 from catalpa_tooling.s3cmd_binary import (
@@ -48,7 +52,6 @@ from catalpa_tooling.s3cmd_binary import (
     print_s3cmd_required,
     run_s3cmd,
 )
-from catalpa_tooling.doctl_projects import list_project_resource_urns, resolve_project_id
 from catalpa_tooling.sops_credentials import (
     SopsCommandError,
     SopsNotFoundError,
@@ -101,10 +104,55 @@ def dc_backup_provision_hint(env_name: str) -> str:
     )
 
 
+#: Keys an env's ``info.yaml`` ``spaces:`` block may set (the same as ``digitalocean.spaces``).
+ENV_SPACES_KEYS = ("endpoint", "region", "bucket", "pgbackrest_repo_path", "restic_path", "stanza")
+
+
+class EnvSpacesError(ValueError):
+    pass
+
+
+def env_spaces_overrides(config: ProjectConfig, env_name: str) -> dict[str, str]:
+    """The env's own ``spaces:`` block in ``info.yaml`` (e.g. a bucket of its own), validated."""
+    info_path = config.deploy_envs_dir / env_name / "info.yaml"
+    if not info_path.is_file():
+        return {}
+    data = yaml.safe_load(info_path.read_text(encoding="utf-8")) or {}
+    raw = data.get("spaces") if isinstance(data, dict) else None
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise EnvSpacesError(f"{info_path}: spaces must be a mapping")
+    unknown = sorted(set(raw) - set(ENV_SPACES_KEYS))
+    if unknown:
+        raise EnvSpacesError(
+            f"{info_path}: spaces: unknown key(s) {', '.join(unknown)} "
+            f"(allowed: {', '.join(ENV_SPACES_KEYS)})"
+        )
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(v, str) or not v.strip():
+            raise EnvSpacesError(f"{info_path}: spaces.{k} must be a non-empty string")
+        out[k] = v.strip()
+    return out
+
+
 def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackupDefaults:
-    """Resolved Spaces targets from ``tooling.yaml`` and deploy env name."""
+    """Resolved Spaces targets for an env.
+
+    In order: the env's ``spaces:`` in ``info.yaml``, then ``digitalocean.spaces`` in
+    ``tooling.yaml``, then defaults from the project and env names. The write key is per env
+    (``<bucket>-<env>-write``), scoped to the bucket, so envs sharing a bucket each get their own.
+    """
     do = config.digitalocean
-    spaces: SpacesConfig | None = do.spaces if do else None
+    project_spaces: SpacesConfig | None = do.spaces if do else None
+    env = env_spaces_overrides(config, env_name)
+    spaces = SpacesConfig(
+        **{
+            k: env.get(k) or (getattr(project_spaces, k) if project_spaces else None)
+            for k in ENV_SPACES_KEYS
+        }
+    )
     region = (
         (spaces.region if spaces and spaces.region else None)
         or (do.region if do and do.region else None)
@@ -115,7 +163,14 @@ def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackup
         or f"{region}.digitaloceanspaces.com"
     )
     project = config.meta.name
-    bucket = (spaces.bucket if spaces and spaces.bucket else None) or project
+    try:
+        bucket = (
+            validate_bucket_name(spaces.bucket, source="digitalocean.spaces.bucket")
+            if spaces and spaces.bucket
+            else default_bucket_name(project)
+        )
+    except BucketNameError as exc:
+        raise EnvSpacesError(str(exc)) from exc
     pgbackrest_repo_path = (
         spaces.pgbackrest_repo_path if spaces and spaces.pgbackrest_repo_path else None
     ) or f"/{project}/{env_name}/pgbackrest"
@@ -130,13 +185,13 @@ def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackup
         pgbackrest_repo_path=pgbackrest_repo_path,
         restic_path=restic_path,
         stanza=stanza,
-        write_key_name=f"{bucket}-write",
+        write_key_name=f"{bucket}-{env_name}-write",
         host_bucket=f"%(bucket)s.{region}.digitaloceanspaces.com",
     )
 
 
 def needs_pgbr_write(sub: str, tail: list[str]) -> bool:
-    """True when a ``bkp_db`` subcommand should auto-provision WRITE-mode S3 credentials.
+    """True when a ``db`` subcommand should auto-provision WRITE-mode S3 credentials.
 
     Restore and ``configure verify`` accept READ-mode credentials (``pgbr_s3_read_*``);
   they must not trigger Spaces bucket creation.
@@ -482,7 +537,11 @@ def ensure_spaces_backup_credentials(
         print(conflict, file=sys.stderr)
         return 1
 
-    defaults = spaces_backup_defaults(config, env_name)
+    try:
+        defaults = spaces_backup_defaults(config, env_name)
+    except EnvSpacesError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     context = _doctl_context(config)
 
     if not creds_path.is_file():

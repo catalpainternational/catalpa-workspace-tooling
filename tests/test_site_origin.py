@@ -18,6 +18,7 @@ from catalpa_tooling.site_origin import (
     domain_env_from_origins,
     hostnames_from_origins,
     normalize_site_origin_entry,
+    parse_dns_origins_from_info,
     parse_redirect_origins_from_info,
     parse_site_origin_entries,
     parse_site_origins_from_info,
@@ -132,6 +133,44 @@ def test_dns_hostnames_dedupe_overlap() -> None:
         "www.example.org",
         "example.com",
     ]
+
+
+def test_dns_origins_parse_list_string_and_nested() -> None:
+    assert parse_dns_origins_from_info({"dns_origins": ["a.example.test", "https://b.example.test/x"]}) == [
+        "https://a.example.test",
+        "https://b.example.test",
+    ]
+    assert parse_dns_origins_from_info({"dns_origins": "a.example.test, b.example.test c.example.test"}) == [
+        "https://a.example.test",
+        "https://b.example.test",
+        "https://c.example.test",
+    ]
+    assert parse_dns_origins_from_info({"env": {"dns_origins": "n.example.test"}}) == ["https://n.example.test"]
+    assert parse_dns_origins_from_info({"dns_origins": "t.example.test", "env": {"dns_origins": "n.example.test"}}) == [
+        "https://t.example.test"
+    ]
+    assert parse_dns_origins_from_info({}) == []
+    with pytest.raises(ValueError, match="dns_origins"):
+        parse_dns_origins_from_info({"dns_origins": 42})
+
+
+def test_dns_hostnames_include_dns_origins_deduped() -> None:
+    info = {
+        "site_origin": "https://example.org",
+        "redirect_origins": ["www.example.org"],
+        "dns_origins": "admin.example.org, example.org, stats.example.org",
+    }
+    assert dns_hostnames_from_info(info) == [
+        "example.org",
+        "www.example.org",
+        "admin.example.org",
+        "stats.example.org",
+    ]
+
+
+def test_dns_origins_stay_out_of_domain_and_caddy() -> None:
+    info = {"site_origin": "https://example.org", "dns_origins": ["admin.example.org"]}
+    assert domain_env_from_origins(parse_site_origins_from_info(info)) == "example.org"
 
 
 def test_invalid_type_raises() -> None:
@@ -349,7 +388,7 @@ def test_remote_env_dry_run_with_empty_site_origin_refuses(
         env_command=None,
         dry_run=True,
         tag=None,
-        implicit_compose_argv=["up", "-d"],
+        implicit_compose_argv=[],  # a bare `dk staging`: up -d
     )
     assert handle_env_command(ns, minimal_project) == 1
     err = capsys.readouterr().err

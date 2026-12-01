@@ -260,6 +260,12 @@ class TestPgbackrestVolumeConfig(unittest.TestCase):
         self.assertIn("process-max=8", text)
         self.assertIn("repo1-bundle=n", text)
 
+    def test_render_pgbackrest_start_fast_only_when_asked_for(self) -> None:
+        vm = {"BUCKET": "b", "REGION": "r", "KEY": "k", "SECRET": "s", "REPO_PATH": "/p", "STANZA": "main"}
+        self.assertNotIn("start-fast", render_pgbackrest_ini("write", vm, {}))
+        self.assertNotIn("start-fast", render_pgbackrest_ini("write", vm, {"PGBR_START_FAST": "no"}))
+        self.assertIn("start-fast=y", render_pgbackrest_ini("write", vm, {"PGBR_START_FAST": "y"}))
+
     def test_render_pgbackrest_read_includes_tuning_defaults(self) -> None:
         vm = {
             "BUCKET": "b",

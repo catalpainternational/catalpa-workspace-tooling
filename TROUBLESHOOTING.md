@@ -127,7 +127,7 @@ uv run dk <env> db restore --file docker/dumps/app.custom   # app DB only
 uv run dk <env> db restore --dumps
 ```
 
-`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#bkp_db-subcommands).
+`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#db-subcommands).
 
 **Media.** Ansible restic snapshots store host paths (e.g. `/var/www/app/public/media`). `files restore` filters `--path /backup/<volume>` (or `ops.restic.backup_path`), so those snapshots miss, extract under the old prefix, and need a second full-size staging volume — a metadata failure then discards the extract. Copy the live tree instead:
 
@@ -146,7 +146,7 @@ See [README_RESTIC.md](README_RESTIC.md#ansible--host-path-snapshots).
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `Missing …/credentials.yaml` or `sops decrypt failed`   | File present? `.sops.yaml` rules? Local age key?                                       |
 | Wrong or empty stack on remote                          | `DOCKER_HOST`, `COMPOSE_PROJECT_NAME` / `PROJECT_NAME`, `compose_file`                 |
-| ``service `db` is not running`` / ``starting `db```     | Service name is expected; fix project env or `dk <env> up -d db`                       |
+| ``service `db` is not running`` / ``starting `db```     | Service name is expected; fix project env or `dk <env> compose up -d db`                       |
 | `No such container: db`                                 | Something used a **container** name; should be `{project}-db-1` or `PGBR_DB_CONTAINER` |
 | `PGDATA still missing after starting \`db\``            | `ops.pgbackrest.pg1_path` vs real `PGDATA` (see §3.E)                                  |
 | `[031]: option 'pg1-path' cannot be set multiple times` | Image `pgbackrest.conf` also sets `pg1-path` (see §3.E)                                |
@@ -191,7 +191,7 @@ After `host create` or `host --write`, tooling registers the deploy host’s SSH
 | Resume all post-create steps                  | `dk <env> host create`                     | Reuses existing droplet by default.                                             |
 | Droplet in default DO project (e.g. Internal) | Fix token (`project:update`), then create. | Or `doctl projects resources assign <project-uuid> --resource=do:droplet:<id>`. |
 
-**What `dk <env> host` checks (DigitalOcean):** with doctl, the droplet exists, status is `active`, and public IPv4 is available. Lookup is scoped to `digitalocean.project_name` / `project_id` in `tooling.yaml` when set. When `site_origin` and/or `redirect_origins` are set, it verifies (1) DigitalOcean DNS API — A records (or CNAMEs that chain to an apex A) on DO-managed zones must point at the droplet IP; zones must be in the project; hostnames not on DO DNS are skipped with a warning — and (2) **public DNS** via the system resolver (Python stdlib, no `dig`): each hostname must resolve to that IP. `host create` syncs DO A records then runs both checks. `host --write` does not sync or verify DNS.
+**What `dk <env> host` checks (DigitalOcean):** with doctl, the droplet exists, status is `active`, and public IPv4 is available. Lookup is scoped to `digitalocean.project_name` / `project_id` in `tooling.yaml` when set. When `site_origin`, `redirect_origins` and/or `dns_origins` are set, it verifies (1) DigitalOcean DNS API — A records (or CNAMEs that chain to an apex A) on DO-managed zones must point at the droplet IP; zones must be in the project; hostnames not on DO DNS are skipped with a warning — and (2) **public DNS** via the system resolver (Python stdlib, no `dig`): each hostname must resolve to that IP. `host create` syncs DO A records then runs both checks (`host create --no-dns` skips the sync; `dk <env> host --sync-dns` does it later and lists what it changes first). `host --write` does not sync or verify DNS.
 
 **Non-DO or manual host:** `digitalocean.disabled: true` in `info.yaml`; maintain `docker_host` (+ optional `dc_backup_docker_host`) and `site_origin`. `dk <env> host` skips droplet lookup and the DO DNS API; it prints configured hosts and checks public DNS only. `host create` and `host --write` are not available.
 
@@ -220,7 +220,7 @@ Droplets made by `dk <env> host create` (or `dk digoc droplets create`) get `/et
 | Check | `dk <env> host logging` (exit 1 if the daemon or any container is uncapped), or `dk <env> host --check-remote` (advisory) |
 | Preview | `dk <env> --dry-run host logging --apply` |
 | Apply | `dk <env> host logging --apply` (`--target backup` for `dc_backup_docker_host`) |
-| Recreate containers once | `dk <env> up -d --force-recreate` |
+| Recreate containers once | `dk <env> compose up -d --force-recreate` |
 
 `--apply` keeps any other keys already in `daemon.json`, replaces `log-driver` / `log-opts`, checks the new file with `dockerd --validate` before installing it, and backs up the old file next to it (`daemon.json.bak-<timestamp>`). It then runs `systemctl restart docker`, which **restarts every container on the host** (brief outage), so it asks you to type the env name (or pass `-y`). `daemon.json` only applies to containers *created* after that restart; the check names the containers that still log without a cap until they are recreated.
 
@@ -236,7 +236,7 @@ Manual check on the host: `docker info --format '{{.LoggingDriver}}'`, `cat /etc
 | ------------------------------------------------------------------------------------------ | -------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                                                             | First local run, droplet create, first deploy      |
 | [README.md](README.md)                                                                     | Completion, DO/GHCR scopes, `site_origin`, storage |
-| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db` / `bkp_db`, S3 keys, `pg1_path`, stanza       |
+| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db`, S3 keys, `pg1_path`, stanza       |
 | [README_RESTIC.md](README_RESTIC.md)                                                       | Media file backups                                 |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                                                     | Timers and host env files                          |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)                                                 | Private Garage / CA / `DOCKER_ADD_HOST`            |
