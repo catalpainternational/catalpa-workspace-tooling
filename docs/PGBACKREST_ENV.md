@@ -1,7 +1,7 @@
 # pgBackRest settings as environment variables on compose (design draft)
 
 Status: draft for review, nothing built. Follows from the M7 rendered-compose-host work (the design is
-`docs/M7_COMPOSE_RENDER.md` once catalpa-workspace-tooling#259 merges; its slice 4b found that `db init`
+[M7_COMPOSE_RENDER.md](M7_COMPOSE_RENDER.md); its slice 4b found that `db init`
 has nothing to render) and from the question of how well a rendered compose
 env serves a partner who keeps some, all or none of our tooling.
 

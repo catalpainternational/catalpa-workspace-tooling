@@ -53,4 +53,4 @@ read (#149). Moving every compose credential to files is planned, not done.
 - `PGBACKREST_ENV.md`: pgBackRest configured by environment variables and a secret file, so the
   database no longer depends on dk for it.
 - `COMPOSE_SECRETS.md`: credentials as files the application reads, for #149.
-- `M7_COMPOSE_RENDER.md`: the rendered compose host this builds on.
+- [`M7_COMPOSE_RENDER.md`](M7_COMPOSE_RENDER.md): the rendered compose host this builds on.
