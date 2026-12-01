@@ -144,6 +144,10 @@ def readme(manifest: dict, *, env_name: str) -> str:
         + (
             "## Secret files\n\nThese hold credentials, so they are not in this directory. Create each on the host "
             "from its example, fill in the values and set the mode:\n\n" + secrets + "\n"
+            "A unit that reads a secret file can't start until the file exists. The Zabbix agent, if "
+            "there is one, keeps retrying every 10 seconds (it shows as `activating`, with status 125 in "
+            "`journalctl -u <unit>`), and starts by itself once the file is there. After changing a "
+            "secret, restart the unit that reads it; the backup timers read their files on every run.\n\n"
             if secrets
             else ""
         )

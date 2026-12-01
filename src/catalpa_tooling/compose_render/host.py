@@ -293,8 +293,13 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
     return "\n".join(lines) + "\n"
 
 
-def push_secret_files(host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool) -> int:
-    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed."""
+def push_secret_files(
+    host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool, restart: bool = False
+) -> int:
+    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed.
+
+    ``restart``: also restart each service that reads a file it pushed (a timer reads its files on
+    every run, so none needs it)."""
     from catalpa_tooling.compose_render.backups import secret_env_text
 
     q = shlex.quote
@@ -321,12 +326,24 @@ def push_secret_files(host: ComposeHost, c: Committed, credentials: dict, *, dry
         for pr in problems:
             print(f"secrets push: {pr}", file=sys.stderr)
         return 1
+    pushed = set(c.manifest.get("secret_files") or {})
+    units = (
+        sorted(u for u, reads in (c.manifest.get("service_files") or {}).items() if pushed & set(reads))
+        if restart
+        else []
+    )
     if dry_run:
+        for u in units:
+            print(f"dry-run: would restart {u}", file=sys.stderr)
         return 0
+    if units:
+        lines.append("systemctl restart " + " ".join(q(u) for u in units))
     out = host.root_script("\n".join(lines) + "\n")
     for line in out.splitlines():
         if line.startswith("pushed "):
             print(f"  {line[len('pushed '):]}: pushed", file=sys.stderr)
+    for u in units:
+        print(f"  {u}: restarted", file=sys.stderr)
     return 0
 
 

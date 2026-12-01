@@ -701,3 +701,37 @@ def test_a_dropped_service_is_stopped_before_its_file_is_removed(bero_zabbix) ->
     assert stop < script.index("rm -f /etc/systemd/system/old-agent.service")
     assert "disable --now old.conf" not in script  # only units are stopped
     assert "rm -f /etc/bero_shape/old.secret.env" in script  # a dropped feature's credential file goes too
+
+
+class _RecordingHost:
+    def __init__(self) -> None:
+        self.scripts: list[str] = []
+
+    def root_script(self, script: str) -> str:
+        self.scripts.append(script)
+        return ""
+
+
+_CREDS = {
+    "zbx_tlspsk": "0123456789abcdef0123456789abcdef", "zbx_tlspskidentity": "t",
+    "pgbr_s3_write_stanza": "main", "restic_write_repository": "r", "restic_write_password": "p",
+}
+
+
+def test_secrets_push_restarts_only_the_services_that_read_a_pushed_file_when_asked(bero_zabbix, capsys) -> None:
+    c = _committed(bero_zabbix)
+    host = _RecordingHost()
+    assert ch.push_secret_files(host, c, _CREDS, dry_run=False, restart=False) == 0
+    assert "systemctl restart" not in host.scripts[-1]  # the default writes the files and nothing else
+    assert ch.push_secret_files(host, c, _CREDS, dry_run=False, restart=True) == 0
+    assert host.scripts[-1].rstrip().endswith("systemctl restart bero_shape-zabbix-agent2.service")
+    assert "restarted" in capsys.readouterr().err
+    # A dry run restarts and writes nothing, and says what it would restart.
+    assert ch.push_secret_files(host, c, _CREDS, dry_run=True, restart=True) == 0
+    assert len(host.scripts) == 2
+    assert "would restart bero_shape-zabbix-agent2.service" in capsys.readouterr().err
+
+
+def test_the_readme_says_a_missing_secret_file_stops_the_agent_starting(bero_zabbix) -> None:
+    text = render_compose_env(bero_zabbix, "staging").files["README.md"]
+    assert "can't start until the file exists" in text and "status 125" in text

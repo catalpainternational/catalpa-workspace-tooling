@@ -27,6 +27,11 @@
   (`apply`, `secrets push`, `dk <env>`, `db configure stanza-create`): a deploy already creates
   the volumes and writes the pgBackRest config. A failed storage check on `dk <env>` now says to
   run `apply`.
+- **`secrets push --restart` on a `render: true` compose env (M7).** It restarts the services that read a pushed
+  file (the Zabbix agent; the backup timers read their files on every run). Without it, a rotated PSK
+  reaches the host file but the running agent keeps the old one until `dk <env> zabbix restart`. A
+  rendered `diff` labels an enabled unit `(enable)`, not `(enable timer)`, and the generated README says a
+  unit that reads a missing secret file retries until the file exists.
 - **`apply` removes what a dropped feature leaves (M7).** When a render stops listing a file, including a
   pushed `*.secret.env` credential file, `apply` removes it (a dropped service is stopped first).
 - **A render can be installed without dk (M7 slice 5).** Beside a `render: true` env's files, `render` writes
