@@ -500,6 +500,7 @@ def test_plan_makes_missing_directories_and_never_fakes_a_volume(bero_storage) -
     assert plan.make_dirs == [("/srv/caddy", 0o755, 0)]  # a path-only entry: apply creates it
     assert len(plan.dir_problems) == 1 and "/mnt/pg" in plan.dir_problems[0]  # DO-backed: not mounted
     assert "not a mount point" in plan.dir_problems[0]
+    assert any(l.startswith("! /mnt/pg") and "not a mount point" in l for l in ch.describe_plan(plan))  # diff says so
     assert "install -d -m 755 -o 0 -g 0 /srv/caddy" in ch.apply_script(c, plan, ch.restarts_for(c, plan))
     assert "/mnt/pg" not in ch.apply_script(c, plan, ch.restarts_for(c, plan))  # never made on the root disk
     # Directory there and the volume mounted: nothing to do.

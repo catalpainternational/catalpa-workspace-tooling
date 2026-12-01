@@ -185,7 +185,7 @@ def describe_plan(p: Plan, *, show_diff: bool = True) -> list[str]:
             for ch in p.changes
         ],
     )
-    return describe(shown, show_diff=show_diff)
+    return [*describe(shown, show_diff=show_diff), *(f"! {problem}" for problem in p.dir_problems)]
 
 
 def make_plan(c: Committed, state: HostState) -> Plan:
