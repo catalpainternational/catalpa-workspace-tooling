@@ -191,10 +191,15 @@ The generated files therefore hold only tuning:
 No credential is in a file, a volume or `podman inspect`.
 
 That is as far as `type=env` goes: `podman inspect` masks the value, but it is in the container's
-`/proc/<pid>/environ` and in `podman exec … env` (tested on Fedora CoreOS 44, Podman 6.1.4). Compose
-`secrets:` mounted as files, which close that, aren't supported by the render yet: the spike
-and the build plan (Q1 to Q5) are in [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos)
-(#149).
+`/proc/<pid>/environ` and in `podman exec … env` (tested on Fedora CoreOS 44, Podman 6.1.4). The way
+out is compose `secrets:` sourced from `environment: NAME`, which the render turns into
+`Secret=<name>,type=mount,target=<path>` lines: the app reads the file (`/run/secrets/<key>`, root-owned
+0444 unless the long form gives `uid`/`gid`/`mode`) and the value is not in its environment. The
+same credential used as a variable and as a file is one Podman secret. An optional secret is absent
+from `credentials.yaml` and defined empty in `info.yaml` `env:`: it is not mounted. A `file:` source,
+or any source that is neither a credential nor defined empty, stops the render. Credentials that
+aren't compose secrets stay `type=env`, as do dk's own (pgBackRest, restic, Zabbix) until slices Q3 to Q5.
+Status, what is untested on a real host and the plan: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos) (#149).
 
 - **pgBackRest** runs inside `db`. `<stem>@.service` runs `podman exec … pgbackrest backup
   --type=%i`, started by the listed `-full`/`-incr`/`-diff` timers.

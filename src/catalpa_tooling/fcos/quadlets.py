@@ -79,6 +79,7 @@ _HANDLED = {
     "cap_add",
     "cap_drop",
     "read_only",
+    "secrets",
 }
 _RESTART = {"no": "no", "always": "always", "unless-stopped": "always", "on-failure": "on-failure"}
 _LOCAL_LOG_DRIVERS = {"json-file", "local", "journald"}
@@ -131,6 +132,12 @@ class RenderInputs:
     SELinux label the shared one."""
     volume_owners: dict[str, int] = field(default_factory=dict)
     """Bind volume → the uid inside its writers' range that owns the directory (default 0)."""
+    credentials: frozenset[str] = frozenset()
+    """The credential names ``credentials.yaml`` gives (project and env), as written. A compose
+    ``secrets:`` entry sourced from one of them is mounted as a file."""
+    compose_env: dict[str, str] = field(default_factory=dict)
+    """What compose was resolved with: an ``environment:`` source defined *empty* here and not a
+    credential is an optional secret that is off on this env."""
 
 
 def has_secret(text: str) -> bool:
@@ -157,7 +164,7 @@ def quadlets_from_compose(resolved: dict, inputs: RenderInputs) -> QuadletRender
     s = inputs.settings
     problems = [
         f"top-level `{key}` is not supported"
-        for key in sorted(set(resolved) - {"name", "services", "volumes", "networks"})
+        for key in sorted(set(resolved) - {"name", "services", "volumes", "networks", "secrets"})
         if not key.startswith("x-")
     ]
     network_name, subnet = _network_of(resolved, problems)
@@ -228,6 +235,7 @@ def quadlets_from_compose(resolved: dict, inputs: RenderInputs) -> QuadletRender
         install.append({"file": path, "dest": dest, "owner": owner, "mode": "0644"})
 
     net_file = f"{network_name}.network"
+    mount_lines = _compose_secret_mounts(resolved, services, inputs, problems, secrets)
     for name, svc in services.items():
         where = f"service `{name}`"
         problems.extend(
@@ -238,6 +246,7 @@ def quadlets_from_compose(resolved: dict, inputs: RenderInputs) -> QuadletRender
         _check_ports(svc, where, is_proxy, name in s.drop_ports, problems)
 
         env_lines, secret_lines = _environment(svc, where, problems, secrets)
+        secret_lines += mount_lines.get(name, [])
         problems.extend(
             f"{where}: `{key}` uses a credential; only an environment variable can be handed "
             "one, as its whole value"
@@ -609,6 +618,96 @@ def _environment(
         else:
             env_lines.append(f"{key}={value}")
     return env_lines, secret_lines
+
+
+def _compose_secret_mounts(
+    resolved: dict,
+    services: dict[str, dict],
+    inputs: RenderInputs,
+    problems: list[str],
+    secrets: dict[str, str],
+) -> dict[str, list[str]]:
+    """Service → ``Secret=<name>,type=mount,target=<path>`` lines for its compose ``secrets:``.
+
+    The Podman secret is named after the credential the compose secret is sourced from, so a
+    credential used as an env variable and as a file, or by two services, is one secret.
+    Owner and mode are left to Podman (root, 0444, as compose gives an ``environment:`` source)
+    unless the long form sets ``uid``/``gid``/``mode`` (container-side ids). Docs:
+    docs/COMPOSE_SECRETS.md, "Quadlet hosts".
+    """
+    top = resolved.get("secrets") or {}
+    credentials = {c.upper() for c in inputs.credentials}
+    out: dict[str, list[str]] = {}
+    for name, svc in services.items():
+        where = f"service `{name}`"
+        found: list[tuple[str, str]] = []
+        targets: set[str] = set()
+        for entry in svc.get("secrets") or []:
+            spec = {"source": entry} if isinstance(entry, str) else dict(entry)
+            key = str(spec.get("source") or "")
+            decl = top.get(key)
+            if not isinstance(decl, dict):
+                problems.append(f"{where}: secret `{key}` is not defined at the top level")
+                continue
+            if decl.get("file"):
+                problems.append(
+                    f"{where}: secret `{key}` is read from a file in the repository; a rendered "
+                    "host keeps credentials in credentials.yaml, so source it from "
+                    "`environment: NAME` instead"
+                )
+                continue
+            source = decl.get("environment")
+            if not source:
+                problems.append(
+                    f"{where}: secret `{key}` has no `environment:` source; only "
+                    "`environment: NAME` is supported on a rendered host (not `external` or others)"
+                )
+                continue
+            source = str(source)
+            if source.upper() not in credentials:
+                if source not in inputs.compose_env:
+                    problems.append(
+                        f"{where}: secret `{key}`: its source variable {source} is neither a "
+                        "credential (credentials.yaml) nor defined empty in info.yaml `env:`, "
+                        "so `docker compose up` would refuse to start"
+                    )
+                elif inputs.compose_env[source] != "":
+                    problems.append(
+                        f"{where}: secret `{key}`: {source} has a value in info.yaml, which is "
+                        "committed; make it a credential"
+                    )
+                # Empty and not a credential: an optional secret that is off here; no mount.
+                continue
+            target = str(spec.get("target") or key)
+            if not target.startswith("/"):
+                target = f"/run/secrets/{target}"
+            if target in targets:
+                problems.append(f"{where}: two secrets are mounted at {target}")
+                continue
+            targets.add(target)
+            cred = source.upper()
+            for cred_key in inputs.credentials:
+                if cred_key.upper() == cred:
+                    cred = cred_key
+            pname = secret_name(cred)
+            secrets[pname] = cred
+            line = f"Secret={pname},type=mount,target={_exec_escape(target)}"
+            for opt in ("uid", "gid"):
+                if spec.get(opt) not in (None, ""):
+                    val = str(spec[opt])
+                    if not val.isdigit():
+                        problems.append(f"{where}: secret `{key}`: {opt} {val!r} is not a number")
+                    line += f",{opt}={val}"
+            mode = spec.get("mode")
+            if mode not in (None, ""):
+                text = f"{mode:04o}" if isinstance(mode, int) else str(mode)
+                if not re.fullmatch(r"[0-7]{3,4}", text):
+                    problems.append(f"{where}: secret `{key}`: mode {mode!r} is not an octal mode")
+                line += f",mode={text}"
+            found.append((target, line))
+        if found:
+            out[name] = [line for _t, line in sorted(found)]
+    return out
 
 
 def _volume_name(key: str, top_volumes: dict) -> str:

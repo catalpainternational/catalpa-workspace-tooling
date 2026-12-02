@@ -164,8 +164,8 @@ with an override. Nothing in it needs dk.
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
 the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
-Nothing is built. Today the render rejects a top-level `secrets:` (`quadlets_from_compose`:
-"top-level `secrets` is not supported") and a service-level one ("`secrets` is not supported"), and
+**Q1 (the render) is built** (`fcos/quadlets.py`, `_compose_secret_mounts`); Q2 to Q5 are not.
+Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
 every credential reaches a container as `Secret=<name>,type=env,target=<VAR>` (`_environment`,
 and the same line in `backups.py` and `monitoring.py`).
 
@@ -219,6 +219,28 @@ persist, not checked); Postgres, Django or Zabbix reading a mounted file under a
 `-task` and `db restore` one-offs with mount lines (`podman_run_args` passes `Secret=` to
 `--secret` verbatim, by reading the code); other Podman versions (the host image tracks FCOS
 stable; check the version on the real host); a secret's value in the journal.
+
+### Q1 status: built, hand-test pending
+
+Built as designed below, with these specifics: the render gets `RenderInputs.credentials` (the names
+in `credentials.yaml`) and `compose_env`; a source that is a credential is mounted; empty in
+`compose_env` and not a credential is off (no line, not in the manifest's `secrets`); each refusal
+above is a render error naming the service and secret. Targets: absolute as given, relative under
+`/run/secrets/`; two secrets at one target in a service are refused. `mode` is written as compose
+gives it (a number is written in octal). Mount lines follow the env lines, sorted by target, and
+the `<web>-task` unit gets them too. An env without `secrets:` renders byte-identical (golden tests
+pass unchanged). A `PGBR_S3_WRITE_*` source that is a credential is mounted like any other, in
+addition to the `type=env` line `backups.py` gives `db` (until Q5); if it isn't a credential and
+is defined empty it is off.
+
+**Untested on a real host** (hand-test on a throwaway droplet): the real `deploy` account and its
+subuid base; reboot persistence; Postgres or Django reading a mounted file under the ID-range map;
+rotation with `secrets push --restart`; `/proc/1/environ` clean on the droplet. Plan: `host create`
+a throwaway; compose with two secrets (one default, one long form `uid`/`mode`) and one
+env-and-file credential; `render`, `secrets push`, `apply`; check `ls -l /run/secrets` and
+`cat /proc/1/environ` in the container, `podman exec … id`; change a value, `secrets push
+--restart`, check the new value; reboot and check again; then remove the secret from
+`credentials.yaml` with the `info.yaml` empty definition and render again: the mount is gone.
 
 ### Design
 

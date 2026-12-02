@@ -249,6 +249,8 @@ def render_env(
         extra_lines={db_service: plan.db_lines} if plan.db_lines else {},
         extra_volume_users={v: (restic_container,) for v in plan.restic_volumes} if restic_container else {},
         volume_owners=_volume_owners(config, settings),
+        credentials=frozenset(keys),
+        compose_env=env,
     )
     try:
         q = quadlets_from_compose(resolved, inputs)

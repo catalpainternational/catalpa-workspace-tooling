@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Quadlet (Fedora CoreOS) renders accept compose `secrets:` as file mounts (#149, slice Q1).** A top-level
+  and per-service `secrets: x: {environment: NAME}` becomes `Secret=<name>,type=mount,target=<path>` in the
+  service's unit (and its `-task` one-off), so the app reads the file instead of `/proc/<pid>/environ`.
+  Root-owned 0444 by default; long-form `uid`/`gid`/`mode` are passed through. `file:` sources, and sources
+  that are neither a credential nor defined empty in `info.yaml` `env:`, stop the render; an empty-defined
+  optional secret is not mounted. Credentials that aren't compose secrets stay `type=env`, and renders
+  without `secrets:` are byte-identical. Untested on a real host; see docs/COMPOSE_SECRETS.md.
+
 - **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
   Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
   the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so
