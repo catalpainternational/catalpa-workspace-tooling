@@ -645,7 +645,12 @@ def secret_values(
         if value is None or isinstance(value, dict | list):
             problems.append(f"{name}: credentials.yaml has no {key.lower()}{_makes(key)}")
         elif str(value) == "":
-            problems.append(f"{name}: {key.lower()} is empty (Podman refuses an empty secret)")
+            problems.append(
+                f"{name}: {key.lower()} is present but empty in credentials.yaml, and Podman can't hold "
+                f"an empty secret. If it is an optional secret that is off here, remove "
+                f"{key.lower()} from credentials.yaml and define it empty in info.yaml `env:` "
+                f"({key.upper()}: \"\"), then `dk <env> render` and commit; otherwise give it a value"
+            )
         else:
             out.append((name, str(value), system))
     return out, problems

@@ -164,7 +164,7 @@ with an override. Nothing in it needs dk.
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
 the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
-**Q1 (the render) is built** (`fcos/quadlets.py`, `_compose_secret_mounts`); Q2 to Q5 are not.
+**Q1 (the render) and Q2 (`check`, `secrets push`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q3 to Q5 are not.
 Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
 every credential reaches a container as `Secret=<name>,type=env,target=<VAR>` (`_environment`,
 and the same line in `backups.py` and `monitoring.py`).
@@ -241,6 +241,20 @@ env-and-file credential; `render`, `secrets push`, `apply`; check `ls -l /run/se
 `cat /proc/1/environ` in the container, `podman exec … id`; change a value, `secrets push
 --restart`, check the new value; reboot and check again; then remove the secret from
 `credentials.yaml` with the `info.yaml` empty definition and render again: the mount is gone.
+
+### Q2 status: built, hand-test pending
+
+`dk <env> check` on a quadlet env also runs `declared_secret_problems` (with `allow_file=False`) on
+the resolved compose file and the env the render used (credentials as markers, `info.yaml` `env:`):
+a compose secret whose source is neither a credential nor defined (empty is fine) in `info.yaml`
+`env:` is reported, and so is a `file:` source; either fails `check` (and `apply`/`up`, which run it).
+The render itself already refuses both (Q1), so `check` reports them from the render error first;
+the preflight is the same rule as on compose hosts, kept so the two runtimes can't drift.
+`secrets push` on a credential that is present but empty in `credentials.yaml` (Podman refuses an
+empty secret) now says what to do: remove it from `credentials.yaml`, define it empty in
+`info.yaml` `env:`, render and commit. Hand-test: `dk <env> check` on a project whose compose secret
+has a deliberately missing source (exit 1, the message); then define it empty in `info.yaml` and
+`check` is clean.
 
 ### Design
 
