@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -436,6 +436,7 @@ def declared_secret_problems(
     env: dict[str, str],
     *,
     resolver: Resolver = resolve_compose,
+    exempt: Collection[str] | None = None,
 ) -> list[str]:
     """Each compose ``secrets:`` entry sourced from ``environment: NAME`` needs ``NAME`` defined
     (empty is fine: that is how an optional secret is off) in the env dk gives compose.
@@ -447,14 +448,18 @@ def declared_secret_problems(
 
     ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` are exempt: dk defines them (empty when the env has no
     write credentials) wherever it runs compose, but not in the marker env `check` resolves with.
+    ``exempt`` replaces that list: the ``up`` preflight passes ``()``, because by then dk has really
+    defined them in ``env`` and a missing one is a bug worth reporting.
     """
     from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
 
+    if exempt is None:
+        exempt = SECRET_SOURCES
     secrets = resolver(config.repo_root, compose_file, env).get("secrets") or {}
     problems = []
     for name, spec in sorted(secrets.items()):
         source = spec.get("environment") if isinstance(spec, dict) else None
-        if not source or source in SECRET_SOURCES or source in env:
+        if not source or source in exempt or source in env:
             continue
         problems.append(
             f"secret {name}: its source variable {source} is not defined, so `docker compose up` "

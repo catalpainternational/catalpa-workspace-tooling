@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`dk <env> up` refuses when a compose `secrets:` source is undefined, on every compose env (part of #149).**
+  The slice 5 probe only reached `check`, which a plain compose env (no `render: true`, like Bero prod)
+  doesn't have. Now `dk <env>`, `dk dev` and `dk <env> up [-d]` run it first, with the env dk really gives
+  compose (decrypted credentials, the pgBackRest defaults, your shell): a `secrets: x: {environment: NAME}`
+  a service uses, with `NAME` unset, stops with exit 1 and the `check` message before any volume, build or
+  container is touched (a real `up` exits 1 too, but leaves the container created and not started). Empty
+  counts as defined, `file:` sources are ignored, and a project with no secrets, or a compose file that
+  doesn't resolve, sees no change. One extra `docker compose config`. Other verbs (`run`, `restart`, `db ...`)
+  aren't checked.
 - **`dk <env> check` verifies compose `secrets:` sources (part of #149, slice 5).**
   A rendered compose env (`render: true`) whose compose file declares `secrets: x: {environment: NAME}`
   now fails `check` when `NAME` isn't defined in the settings dk gives compose (the env's credentials, as
