@@ -183,7 +183,10 @@ def test_secret_values() -> None:
         c, {"postgres_password": "pw", "altcha_hmac_secret": "", "sops": {}}, None
     )
     assert values == [("postgres_password", "pw", False)]
-    assert problems == ["altcha_hmac_secret: altcha_hmac_secret is empty (Podman refuses an empty secret)"]
+    (problem,) = problems
+    assert problem.startswith("altcha_hmac_secret: altcha_hmac_secret is present but empty in credentials.yaml")
+    assert "remove altcha_hmac_secret from credentials.yaml" in problem
+    assert 'ALTCHA_HMAC_SECRET: ""' in problem and "`env:`" in problem
     values, problems = h.secret_values(c, {}, ["nope"])
     assert problems == ["not in the manifest: nope"]
 

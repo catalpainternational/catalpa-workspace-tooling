@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`dk <env> check` on a quadlet env checks compose secrets; `secrets push` explains an empty credential
+  (#149, slice Q2).** `check` runs the compose-host rule (`declared_secret_problems`): a compose secret whose
+  source is neither a credential nor defined in `info.yaml` `env:` (empty is fine), or that reads a `file:`,
+  fails with what to do. `secrets push` on a credential that is present but empty now says to remove it from
+  `credentials.yaml` and define it empty in `info.yaml` `env:` if it is an optional secret that is off.
+  Untested on a real host.
 - **Quadlet (Fedora CoreOS) renders accept compose `secrets:` as file mounts (#149, slice Q1).** A top-level
   and per-service `secrets: x: {environment: NAME}` becomes `Secret=<name>,type=mount,target=<path>` in the
   service's unit (and its `-task` one-off), so the app reads the file instead of `/proc/<pid>/environ`.

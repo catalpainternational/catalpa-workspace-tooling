@@ -24,9 +24,10 @@ from catalpa_tooling.fcos.quadlets import (
     qualify_image,
 )
 from catalpa_tooling.fcos.render import (
-    declared_secret_problems,
+    Render,
     RenderError,
     compare_render,
+    declared_secret_problems,
     render_env,
     required_secret_problems,
     write_render,
@@ -646,6 +647,46 @@ def test_declared_secret_empty_or_defined_is_accepted() -> None:
 
 def test_file_sourced_secret_is_ignored() -> None:
     assert _declared({"f": {"file": "./nowhere"}}, {}) == []
+
+
+def test_file_sourced_secret_is_refused_on_a_rendered_host() -> None:
+    config = load_project_config(FIXTURES / "site")
+    (problem,) = declared_secret_problems(
+        config,
+        "compose.yml",
+        {},
+        resolver=lambda *_a: {"secrets": {"f": {"file": "./nowhere"}}},
+        allow_file=False,
+    )
+    assert problem.startswith("secret f: it is read from a file in the repository")
+    assert "environment: NAME" in problem
+
+
+def test_check_reports_an_unset_declared_secret(monkeypatch, capsys) -> None:
+    from catalpa_tooling.fcos import cli
+
+    config = load_project_config(FIXTURES / "site")
+    compose = FIXTURES / "site" / "compose.yml"
+    render = Render(files={}, compose_file=str(compose), env={"A": SECRET_MARK.format(key="A"), "OFF": ""})
+    secrets = {
+        "ok": {"environment": "A"},
+        "off": {"environment": "OFF"},
+        "missing": {"environment": "NOPE"},
+        "filed": {"file": "./x"},
+    }
+    real = cli.declared_secret_problems
+    monkeypatch.setattr(
+        cli,
+        "declared_secret_problems",
+        lambda cfg, f, e, **kw: real(cfg, f, e, resolver=lambda *_a: {"secrets": secrets}, **kw),
+    )
+    monkeypatch.setattr(cli, "compare_render", lambda *a: [])
+    monkeypatch.setattr(cli, "required_secret_problems", lambda *a, **k: [])
+    assert cli._check(config, "staging", render, strict=True) == 1
+    err = capsys.readouterr().err
+    assert "secret missing: its source variable NOPE is not defined" in err
+    assert "secret filed: it is read from a file" in err
+    assert "secret ok" not in err and "secret off" not in err
 
 
 def test_no_secrets_declared_adds_no_problems() -> None:
