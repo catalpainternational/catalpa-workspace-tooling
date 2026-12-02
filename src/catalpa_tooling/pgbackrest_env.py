@@ -130,13 +130,38 @@ def apply_pgbackrest_env(compose_config: dict, env_add: dict[str, str]) -> bool:
     return True
 
 
-def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[str, str]) -> bool:
-    """``apply_pgbackrest_env`` for the compose file dk is about to run (resolved with ``env_add``).
+def _declared_compose_config(config, compose_file: str, env: dict[str, str]) -> dict:
+    """The compose file as declared (``config --no-interpolate``): the opt-in needs only the
+    secrets' literal source names, so a variable that isn't resolved yet can't hide it."""
+    import json
+    import os
 
-    A compose file that doesn't resolve opts out, as for ``set_db_image_from_compose``.
+    from catalpa_tooling.run_cmd import run as run_cmd
+
+    proc = run_cmd(
+        ["docker", "compose", "-f", compose_file, "config", "--no-interpolate", "--format", "json"],
+        cwd=config.repo_root,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+        print_cmd=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        return json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[str, str]) -> bool:
+    """``apply_pgbackrest_env`` for the compose file dk is about to run.
+
+    Called once, where a deploy context's env is built (``load_managed_deploy_context``), so every
+    path that runs compose from a context (``dk <env>``, db restore, transfer, smoke, worktrees)
+    sees the same variables and secret sources. A compose file that doesn't resolve opts out.
     """
     if not compose_file:
         return False
-    from catalpa_tooling.stale_stack import _compose_config
-
-    return apply_pgbackrest_env(_compose_config(config, compose_file, env_add), env_add)
+    return apply_pgbackrest_env(_declared_compose_config(config, compose_file, env_add), env_add)

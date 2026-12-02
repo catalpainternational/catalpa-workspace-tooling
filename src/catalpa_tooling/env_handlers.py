@@ -22,7 +22,6 @@ from catalpa_tooling.managed_deploy_env import (
     remote_env_site_origin_error,
     resolve_compose_file_from_info,
 )
-from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
 from catalpa_tooling.pgbackrest_volume_config import (
     ensure_external_stack_volumes,
     materialize_configs,
@@ -603,7 +602,6 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     # Name the db image the way compose does, once, so every later step runs the same image.
     if compose_file:
         set_db_image_from_compose(config, compose_file, env_add)
-        apply_pgbackrest_env_from_compose(config, compose_file, env_add)
 
     # False unless the central hook below both ran and left the stack images in a known-good
     # state. Defaulting to False means every path that does not reach the hook — a pinned

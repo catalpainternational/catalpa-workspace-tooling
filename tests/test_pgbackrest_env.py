@@ -304,3 +304,103 @@ def test_apply_from_compose_with_no_compose_file(tmp_path: Path) -> None:
 
 def test_module_documents_its_secret_sources() -> None:
     assert set(pgbackrest_env.SECRET_SOURCES) == {"PGBR_S3_WRITE_KEY", "PGBR_S3_WRITE_SECRET"}
+
+
+# --- every path that runs compose from a deploy context (dk db / transfer / smoke / worktree) ---
+
+
+def _context(tmp_path: Path, compose: str, credentials: dict[str, str]):
+    """A deploy context for ``compose`` under a throwaway project (no sops: credentials given)."""
+    import yaml
+
+    from catalpa_tooling.config import load_project_config
+    from catalpa_tooling.managed_deploy_env import load_managed_deploy_context
+    from tests.helpers import write_minimal_tooling_tree
+
+    write_minimal_tooling_tree(tmp_path)
+    shutil.copy(FIXTURES / compose, tmp_path / "compose.test.yaml")
+    env_dir = tmp_path / "docker" / "envs" / "dev"
+    env_dir.mkdir(parents=True)
+    info = {
+        "compose_file": "compose.test.yaml",
+        "site_origin": "https://minimal-dev.localdev.temp.build",
+        "env": {"postgres_password": "pw"},
+    }
+    (env_dir / "info.yaml").write_text(yaml.safe_dump(info), encoding="utf-8")
+    config = load_project_config(tmp_path)
+    ctx = load_managed_deploy_context(config, "dev", credentials=credentials, register_host_key=False)
+    assert ctx is not None
+    return config, ctx
+
+
+LOWER = {k.lower(): v for k, v in WRITE.items()}
+READ_ONLY = {"pgbr_s3_read_bucket": "bkt", "pgbr_s3_read_key": KEY, "pgbr_s3_read_secret": SECRET,
+             "pgbr_s3_read_stanza": "prod"}
+
+
+@needs_compose
+def test_context_env_for_an_opted_in_project_with_credentials(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    from catalpa_tooling.stack_backend import ComposeBackend
+
+    _config, ctx = _context(tmp_path, "compose.new.yaml", LOWER)
+    for env in (ctx.env_add, ComposeBackend(ctx).env):  # the backend is what ensure-db and transfer use
+        assert env["PGBACKREST_STANZA"] == "prod"
+        assert env["PGBR_S3_WRITE_KEY"] == KEY
+        assert not SECRET_VARS & set(env)
+
+
+@needs_compose
+@pytest.mark.parametrize("credentials", [{}, READ_ONLY], ids=["no-backups", "restore_from"])
+def test_context_env_for_an_opted_in_project_without_write_credentials(
+    tmp_path: Path, isolated_tooling: None, credentials: dict[str, str]
+) -> None:
+    from catalpa_tooling.stack_backend import ComposeBackend
+
+    _config, ctx = _context(tmp_path, "compose.new.yaml", credentials)
+    for env in (ctx.env_add, ComposeBackend(ctx).env):
+        assert env["PGBR_S3_WRITE_KEY"] == "" and env["PGBR_S3_WRITE_SECRET"] == ""
+        assert not any(k.startswith("PGBACKREST_") for k in env)
+
+
+@needs_compose
+def test_context_env_for_a_project_that_did_not_opt_in(tmp_path: Path, isolated_tooling: None) -> None:
+    _config, ctx = _context(tmp_path, "compose.old.yaml", LOWER)
+    assert not any(k.startswith("PGBACKREST_") for k in ctx.env_add)
+    _config, ctx = _context(tmp_path / "b", "compose.old.yaml", {})
+    assert "PGBR_S3_WRITE_KEY" not in ctx.env_add
+
+
+@needs_compose
+@pytest.mark.parametrize(
+    ("credentials", "has_vars"), [(LOWER, True), ({}, False), (READ_ONLY, False)]
+)
+def test_ensure_db_running_up_sees_the_variables_and_sources(
+    tmp_path: Path,
+    isolated_tooling: None,
+    monkeypatch: pytest.MonkeyPatch,
+    credentials: dict[str, str],
+    has_vars: bool,
+) -> None:
+    from catalpa_tooling import pgbackrest_db
+    from catalpa_tooling.stack_backend import ComposeBackend
+
+    config, ctx = _context(tmp_path, "compose.new.yaml", credentials)
+    seen: list[dict[str, str]] = []
+
+    def fake_run(argv, **kwargs):
+        if "up" in argv:
+            seen.append(kwargs["env"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    answers = iter([False, True])  # not running, then up
+    monkeypatch.setattr(pgbackrest_db, "db_service_responds", lambda *a, **k: next(answers))
+    monkeypatch.setattr(pgbackrest_db, "ensure_db_compose_volumes", lambda *a, **k: 0)
+    monkeypatch.setattr(pgbackrest_db, "run_cmd", fake_run)
+    assert ComposeBackend(ctx).ensure_db_running() == 0
+    (up_env,) = seen
+    assert ("PGBACKREST_STANZA" in up_env) is has_vars
+    assert "PGBR_S3_WRITE_KEY" in up_env and "PGBR_S3_WRITE_SECRET" in up_env
+    if not has_vars:
+        assert up_env["PGBR_S3_WRITE_KEY"] == "" and up_env["PGBR_S3_WRITE_SECRET"] == ""

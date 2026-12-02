@@ -518,6 +518,12 @@ def load_managed_deploy_context(
             return None
         raise
 
+    # The one place every compose path's env is built (#149): variables and secret sources for an
+    # opted-in project, nothing for one that isn't.
+    from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
+
+    apply_pgbackrest_env_from_compose(config, compose_file, env_add)
+
     return ManagedDeployContext(
         env_name=env_name,
         compose_file=compose_file,
