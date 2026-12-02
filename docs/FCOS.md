@@ -190,6 +190,12 @@ The generated files therefore hold only tuning:
 
 No credential is in a file, a volume or `podman inspect`.
 
+That is as far as `type=env` goes: `podman inspect` masks the value, but it is in the container's
+`/proc/<pid>/environ` and in `podman exec … env` (tested on Fedora CoreOS 44, Podman 6.1.4). Compose
+`secrets:` mounted as files, which close that, aren't supported by the render yet: the spike
+and the build plan (Q1 to Q5) are in [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos)
+(#149).
+
 - **pgBackRest** runs inside `db`. `<stem>@.service` runs `podman exec … pgbackrest backup
   --type=%i`, started by the listed `-full`/`-incr`/`-diff` timers.
 - **restic** is a one-shot quadlet named after the listed `restic-files-backup` timer. It runs
