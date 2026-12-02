@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`db configure stanza-create` no longer fails as root on a Postgres image with no `USER postgres` (#269).**
+  pgBackRest refuses to run as root, and the one-off container that ran `stanza-create` (and the two
+  `pgbackrest info` probes that check the stanza's health) took the image's default user, which is root for
+  an image built from the stock `postgres` one. They now run `--user postgres`. Found hand-testing
+  `dev-2.0` on a throwaway host; before this, the manual workaround was the same command with `--user postgres`.
 - **dk no longer assumes a Django project in four places (part of #241, found setting up a Laravel app).**
   `dk --version` prints the version outside a project instead of a traceback. `dk <env> db restore`
   starts and runs in the service named by `stack.services.db` (also for `ops.post_db_restore`

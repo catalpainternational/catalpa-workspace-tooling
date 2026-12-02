@@ -1203,6 +1203,18 @@ def _docker_run_volume_work_args(image: str, docker_env: dict[str, str]) -> list
     ]
 
 
+def _docker_run_pgbackrest_user_args() -> list[str]:
+    """Run a one-off ``pgbackrest`` as ``postgres``, not as the image's default user.
+
+    pgBackRest refuses to run as root (``ERROR: [031]: the 'stanza-create' command must not be run
+    as the root user``). An image that sets ``USER postgres`` is already fine, but one built from
+    the stock ``postgres`` image has no ``USER`` line and runs as root unless told otherwise
+    (its compose ``db`` service sets ``user: postgres`` instead). Naming the user here works for
+    both (#269).
+    """
+    return ["--user", "postgres"]
+
+
 def _docker_run_cp(
     volume: str,
     dest_name: str,
@@ -1424,6 +1436,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "pgbackrest",
@@ -1456,6 +1469,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             "--entrypoint",
             "pgbackrest",
             "-v",
@@ -1522,6 +1536,7 @@ def run_pgbackrest_stanza_create(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "/bin/sh",
