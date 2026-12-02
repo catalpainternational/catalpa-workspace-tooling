@@ -14,6 +14,22 @@
   Nothing changes for an env that sets it: it always wins, and its render is byte-identical. `dk <env> diff`
   and `apply` on such an env now also ask the host for its `docker` group and print a warning (never a
   failure) when it isn't the ID the render gives the Docker proxy. Existing droplets keep their ID.
+=======
+- **`dk <env> check` on a quadlet env checks compose secrets; `secrets push` explains an empty credential
+  (#149, slice Q2).** `check` runs the compose-host rule (`declared_secret_problems`): a compose secret whose
+  source is neither a credential nor defined in `info.yaml` `env:` (empty is fine), or that reads a `file:`,
+  fails with what to do. `secrets push` on a credential that is present but empty now says to remove it from
+  `credentials.yaml` and define it empty in `info.yaml` `env:` if it is an optional secret that is off.
+  Untested on a real host.
+- **Quadlet (Fedora CoreOS) renders accept compose `secrets:` as file mounts (#149, slice Q1).** A top-level
+  and per-service `secrets: x: {environment: NAME}` becomes `Secret=<name>,type=mount,target=<path>` in the
+  service's unit (and its `-task` one-off), so the app reads the file instead of `/proc/<pid>/environ`.
+  Root-owned 0444 by default; long-form `uid`/`gid`/`mode` are passed through. `file:` sources, and sources
+  that are neither a credential nor defined empty in `info.yaml` `env:`, stop the render; an empty-defined
+  optional secret is not mounted. Credentials that aren't compose secrets stay `type=env`, and renders
+  without `secrets:` are byte-identical. Untested on a real host; see docs/COMPOSE_SECRETS.md.
+
+>>>>>>> origin/dev-2.0
 - **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
   Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
   the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so

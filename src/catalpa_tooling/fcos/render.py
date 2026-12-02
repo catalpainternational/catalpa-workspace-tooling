@@ -249,6 +249,8 @@ def render_env(
         extra_lines={db_service: plan.db_lines} if plan.db_lines else {},
         extra_volume_users={v: (restic_container,) for v in plan.restic_volumes} if restic_container else {},
         volume_owners=_volume_owners(config, settings),
+        credentials=frozenset(keys),
+        compose_env=env,
     )
     try:
         q = quadlets_from_compose(resolved, inputs)
@@ -437,6 +439,7 @@ def declared_secret_problems(
     *,
     resolver: Resolver = resolve_compose,
     exempt: Collection[str] | None = None,
+    allow_file: bool = True,
 ) -> list[str]:
     """Each compose ``secrets:`` entry sourced from ``environment: NAME`` needs ``NAME`` defined
     (empty is fine: that is how an optional secret is off) in the env dk gives compose.
@@ -450,6 +453,10 @@ def declared_secret_problems(
     write credentials) wherever it runs compose, but not in the marker env `check` resolves with.
     ``exempt`` replaces that list: the ``up`` preflight passes ``()``, because by then dk has really
     defined them in ``env`` and a missing one is a bug worth reporting.
+
+    ``allow_file=False`` (a quadlet host, #149 slice Q2) also reports a ``file:`` source: a rendered
+    host keeps credentials in ``credentials.yaml``, not in files of the repository, and the render
+    refuses it too.
     """
     from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
 
@@ -458,6 +465,12 @@ def declared_secret_problems(
     secrets = resolver(config.repo_root, compose_file, env).get("secrets") or {}
     problems = []
     for name, spec in sorted(secrets.items()):
+        if not allow_file and isinstance(spec, dict) and spec.get("file"):
+            problems.append(
+                f"secret {name}: it is read from a file in the repository; a rendered host keeps "
+                "credentials in credentials.yaml, so source it from `environment: NAME` instead"
+            )
+            continue
         source = spec.get("environment") if isinstance(spec, dict) else None
         if not source or source in exempt or source in env:
             continue
