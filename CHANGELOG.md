@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
+  Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
+  the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so
+  a dev env sharing the compose file stopped every command. The check now ignores credentials with an empty
+  value; real write credentials without `backups:` are still refused.
 - **`dk <env> up` refuses when a compose `secrets:` source is undefined, on every compose env (part of #149).**
   The slice 5 probe only reached `check`, which a plain compose env (no `render: true`, like Bero prod)
   doesn't have. Now `dk <env>`, `dk dev` and `dk <env> up [-d]` run it first, with the env dk really gives

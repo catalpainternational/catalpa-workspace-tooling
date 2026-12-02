@@ -309,7 +309,7 @@ def test_module_documents_its_secret_sources() -> None:
 # --- every path that runs compose from a deploy context (dk db / transfer / smoke / worktree) ---
 
 
-def _context(tmp_path: Path, compose: str, credentials: dict[str, str], **kwargs):
+def _context(tmp_path: Path, compose: str, credentials: dict[str, str], info_extra=None, **kwargs):
     """A deploy context for ``compose`` under a throwaway project (no sops: credentials given)."""
     import yaml
 
@@ -325,6 +325,7 @@ def _context(tmp_path: Path, compose: str, credentials: dict[str, str], **kwargs
         "compose_file": "compose.test.yaml",
         "site_origin": "https://minimal-dev.localdev.temp.build",
         "env": {"postgres_password": "pw"},
+        **(info_extra or {}),
     }
     (env_dir / "info.yaml").write_text(yaml.safe_dump(info), encoding="utf-8")
     config = load_project_config(tmp_path)
@@ -439,3 +440,54 @@ def test_render_settings_of_an_opted_in_project_are_unchanged(
     _f, env_b, _p = compose_env(config_b, "dev", info, markers)
     assert set(env_a) == set(env_b)
     assert not any(k.startswith("PGBACKREST_") for k in env_a)
+
+
+# --- the backup-roles check must not read slice 1's empty defaults as credentials ---
+
+
+def _roles_for(config, ctx):
+    from catalpa_tooling.env_handlers import _backup_roles
+
+    return _backup_roles(config, "dev", ctx.info, ctx.env_add)
+
+
+@needs_compose
+def test_opted_in_env_without_backups_and_credentials_is_not_refused(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, ctx = _context(tmp_path, "compose.new.yaml", {})
+    assert ctx.env_add["PGBR_S3_WRITE_KEY"] == ""  # the defaults are there, as slice 1 defines them
+    roles = _roles_for(config, ctx)
+    assert roles is not None and not roles.backups
+    assert "doesn't back up" not in capsys.readouterr().err
+
+
+@needs_compose
+def test_real_write_credentials_without_backups_are_still_refused(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, ctx = _context(tmp_path, "compose.new.yaml", LOWER)
+    assert _roles_for(config, ctx) is None
+    assert "doesn't back up db" in capsys.readouterr().err
+
+
+@needs_compose
+def test_read_credentials_behave_as_before(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, ctx = _context(tmp_path, "compose.new.yaml", READ_ONLY)
+    assert _roles_for(config, ctx) is None  # no restore_from: still refused
+    assert "read credentials" in capsys.readouterr().err
+
+
+@needs_compose
+def test_empty_write_credentials_with_backups_and_real_ones_with_backups(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    config, ctx = _context(tmp_path / "a", "compose.new.yaml", {}, info_extra={"backups": ["db"]})
+    roles = _roles_for(config, ctx)
+    assert roles is not None and roles.backups == {"db"}
+    config, ctx = _context(tmp_path / "b", "compose.new.yaml", LOWER, info_extra={"backups": ["db"]})
+    assert _roles_for(config, ctx) is not None
+    assert ctx.env_add["PGBACKREST_STANZA"] == "prod"
+    assert not SECRET_VARS & set(ctx.env_add)
