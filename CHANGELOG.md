@@ -14,7 +14,6 @@
   Nothing changes for an env that sets it: it always wins, and its render is byte-identical. `dk <env> diff`
   and `apply` on such an env now also ask the host for its `docker` group and print a warning (never a
   failure) when it isn't the ID the render gives the Docker proxy. Existing droplets keep their ID.
-=======
 - **`dk <env> check` on a quadlet env checks compose secrets; `secrets push` explains an empty credential
   (#149, slice Q2).** `check` runs the compose-host rule (`declared_secret_problems`): a compose secret whose
   source is neither a credential nor defined in `info.yaml` `env:` (empty is fine), or that reads a `file:`,
@@ -29,7 +28,6 @@
   optional secret is not mounted. Credentials that aren't compose secrets stay `type=env`, and renders
   without `secrets:` are byte-identical. Untested on a real host; see docs/COMPOSE_SECRETS.md.
 
->>>>>>> origin/dev-2.0
 - **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
   Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
   the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so
