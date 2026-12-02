@@ -48,7 +48,15 @@ Two things remain. **Container inspect** (`containers/<id>/json`, which the plug
 state) includes each container's environment, so an agent compromised as the zabbix user can read the
 environment of every container on the host. Anything passed as a plain environment variable is
 exposed that way ([COMPOSE_SECRETS.md](COMPOSE_SECRETS.md) and #149 are about moving those into
-files). Second, the **docker group id** (`zabbix_docker_group_gid`) is still needed, now for the proxy.
+files). Second, the **docker group id** is still needed, now for the proxy (`--group-add <gid>`), and a render
+can't look it up. On a host `dk <env> host create` built it is **900** on every one: the bundled cloud-config
+creates the `docker` group with that ID before it installs Docker, whose package keeps a group that already
+exists. `host create` records it as `docker_group_gid: 900` in `info.yaml` and the render uses it, so there
+is nothing to set. On any other host (an older droplet, one `host create` reused, one built by hand) set
+`zabbix_docker_group_gid: "<gid>"` under `env:` (`getent group docker` on the host). An explicit
+`zabbix_docker_group_gid` always wins over the recorded one. A wrong ID fails quietly (the proxy can't read the
+socket and the Docker items go unsupported), so `dk <env> diff` and `apply` ask the host for its group and
+print a warning when it differs from the one in the render; they still exit as before.
 
 ## The backup status timer
 

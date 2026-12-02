@@ -70,12 +70,13 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     timers = list(b.timers)
     service_files: dict[str, list[str]] = {}
     if monitored:
-        from catalpa_tooling.compose_render.monitoring import monitoring_files
+        from catalpa_tooling.compose_render.monitoring import built_docker_gid, monitoring_files
         from catalpa_tooling.remote_deploy import _zabbix_env_defaults
 
         restic_secret = next((d for d, spec in b.secret_files.items() if spec["kind"] == "restic"), None)
         m = monitoring_files(
-            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_file=restic_secret
+            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_file=restic_secret,
+            built_docker_gid=built_docker_gid(info),
         )
         files.update(m.files)
         install += m.install

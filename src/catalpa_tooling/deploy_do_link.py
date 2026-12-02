@@ -1271,6 +1271,10 @@ def cmd_env_host_create(
     )
     if rc != 0 or dry_run:
         return rc
+    if not existed:
+        # Only a droplet this run built has the bundled cloud-config's docker group: one it reused
+        # keeps whatever ID it has, so an older host never gets the marker.
+        record_docker_group_gid(config.deploy_envs_dir / env_name / "info.yaml")
     return _finish_host_provisioning(
         overridden,
         env_name,
@@ -1278,6 +1282,24 @@ def cmd_env_host_create(
         dry_run=False,
         new_droplet=not existed,
     )
+
+
+def record_docker_group_gid(info_path: Path, gid: int | None = None) -> None:
+    """Set ``docker_group_gid`` in ``info.yaml`` (the ID the cloud-config gave the new host's
+    ``docker`` group), keeping the file's comments. A compose render reads it instead of
+    ``env.zabbix_docker_group_gid``, which still wins when set."""
+    import re
+
+    from catalpa_tooling.cloud_config.render import DOCKER_GROUP_GID
+
+    line = f"docker_group_gid: {DOCKER_GROUP_GID if gid is None else gid}"
+    text = info_path.read_text(encoding="utf-8")
+    new, n = re.subn(r"(?m)^docker_group_gid:.*$", line, text, count=1)
+    if n == 0:
+        new = text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+    if new != text:
+        info_path.write_text(new, encoding="utf-8")
+    print(f"Recorded {line} in {info_path}: a compose render uses it as the host's docker group.", file=sys.stderr)
 
 
 def _with_do_overrides(

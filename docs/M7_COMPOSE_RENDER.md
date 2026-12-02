@@ -54,7 +54,8 @@ room for per-target renders):
    beside it (#144, [ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)).
    `apply` enables the unit and restarts it when its unit, userparameters or env file
    changed (not when it was just enabled). The docker group id can't be looked up by a render:
-   set `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent
+   a host `host create` built has 900 (recorded as `docker_group_gid`), any other needs
+   `zabbix_docker_group_gid` under `env:` (`getent group docker` on the host); an agent
    image other than the default via `zabbix_image`. `zabbix install` is refused with
    `render: true` (`enable`, `disable`, `restart`, `logs` still work).
 4. **Storage** (4a built; 4b is a decision, below): `diff` and `apply` cover each
