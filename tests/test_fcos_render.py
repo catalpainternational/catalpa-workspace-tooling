@@ -416,7 +416,19 @@ def test_restic_makes_a_private_label_shared() -> None:
 def test_zabbix_psk_becomes_system_secrets_and_metadata_tokens() -> None:
     _config, render = _render("bero")
     agent = render.files["quadlets/zabbix-agent2.container"]
-    assert "Secret=zbx_tlspsk,type=env,target=ZBX_TLSPSK" in agent
+    # The PSK is a mounted file for uid 1997, never an env variable (#149, Q3).
+    assert (
+        "Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1997,mode=0400\n" in agent
+    )
+    assert "Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk\n" in agent
+    assert "target=ZBX_TLSPSK\n" not in agent and "target=ZBX_TLSPSK," not in agent
+    assert not [ln for ln in agent.splitlines() if ln.startswith("Secret=zbx_tlspsk,type=env")]
+    # The identity isn't the PSK; it stays an env secret (its value is encrypted at render time).
+    assert "Secret=zbx_tlspskidentity,type=env,target=ZBX_TLSPSKIDENTITY" in agent
+    import json
+
+    manifest = json.loads(render.files["manifest.json"])
+    assert manifest["system_secrets"]["zbx_tlspsk"] == "ZBX_TLSPSK"
     assert "Environment=ZBX_TLSCONNECT=psk" in agent
     assert "Environment=ZBX_HOSTNAME=bero-staging.example" in agent
     assert "Environment=ZBX_METADATA=docker app" in agent

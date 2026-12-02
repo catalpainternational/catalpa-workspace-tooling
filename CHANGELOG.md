@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is
+  mounted as `/run/secrets/zbx_tlspsk` (`uid=1997,gid=1997,mode=0400`) and the unit sets
+  `ZBX_TLSPSKFILE`, instead of a `type=env` secret that `/proc/<pid>/environ` showed. The identity stays an
+  env secret; `system_secrets` is unchanged. Hosts running the old unit: `apply` rewrites it and restarts the
+  agent, no secret change needed. Untested on a real host.
 - **`dk <env> check` on a quadlet env checks compose secrets; `secrets push` explains an empty credential
   (#149, slice Q2).** `check` runs the compose-host rule (`declared_secret_problems`): a compose secret whose
   source is neither a credential nor defined in `info.yaml` `env:` (empty is fine), or that reads a `file:`,
