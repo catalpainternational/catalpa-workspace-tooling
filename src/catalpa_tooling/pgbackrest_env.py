@@ -65,14 +65,20 @@ def _yn(raw: str, default: str) -> str:
     return default
 
 
+def declared_pgbackrest_sources(compose_config: dict) -> dict[str, str]:
+    """Write-credential name → the compose secret declared from it (``PGBR_S3_WRITE_KEY`` → ``name``)."""
+    secrets = compose_config.get("secrets") or {}
+    return {
+        spec["environment"]: name
+        for name, spec in sorted(secrets.items())
+        if isinstance(spec, dict) and spec.get("environment") in SECRET_SOURCES
+    }
+
+
 def declares_pgbackrest_secrets(compose_config: dict) -> bool:
     """True when the resolved compose config has a secret sourced from a write-credential name:
     the project's opt-in."""
-    secrets = compose_config.get("secrets") or {}
-    return any(
-        isinstance(spec, dict) and spec.get("environment") in SECRET_SOURCES
-        for spec in secrets.values()
-    )
+    return bool(declared_pgbackrest_sources(compose_config))
 
 
 def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:

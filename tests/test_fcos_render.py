@@ -932,3 +932,100 @@ def test_no_secrets_leaves_the_units_as_they_were() -> None:
     )
     assert plain.files == with_keys.files
     assert "Secret=" not in _web_unit(plain)
+
+
+# --- pgBackRest's S3 key and secret as files (#149 slice Q5) -----------------------------------
+
+
+def _bero_with_pgbackrest_secrets(tmp_path: Path, *, key: bool = True, secret: bool = True, on_db: bool = True) -> Path:
+    """The bero fixture whose compose declares the two S3 credentials as compose secrets (the
+    opt-in of #149 slice 1) and, unless ``on_db`` is off, lists them on ``db``."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    compose = root / "base" / "compose.yaml"
+    text = compose.read_text()
+    names = [n for n, on in (("pgbr_s3_write_key", key), ("pgbr_s3_write_secret", secret)) if on]
+    assert "    shm_size: 256mb\n" in text
+    listed = "".join(f"      - {n}\n" for n in names)
+    # Compose drops a top-level secret no service lists, so "not on db" means another service has it.
+    anchor, after = ("    shm_size: 256mb\n", "    shm_size: 256mb\n") if on_db else ("    restart: unless-stopped\n    command: python manage.py rqworker default\n", "    restart: unless-stopped\n    command: python manage.py rqworker default\n")
+    assert anchor in text
+    text = text.replace(anchor, after + "    secrets:\n" + listed, 1)
+    top = "\nsecrets:\n" + "".join(
+        f"  {n}:\n    environment: {n.upper()}\n" for n in names
+    )
+    compose.write_text(text + top)
+    return root
+
+
+@needs_compose
+def test_pgbackrest_s3_credentials_are_files_when_the_project_opts_in(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter())
+    db = render.files["quadlets/db.container"].splitlines()
+    # No S3 key or secret in any env line of db: not as a secret variable, not as a value.
+    assert not [ln for ln in db if "PGBACKREST_REPO1_S3_KEY" in ln or "pgbr_s3_write_key,type=env" in ln]
+    assert not [ln for ln in db if "pgbr_s3_write_secret,type=env" in ln]
+    # Mounted by the compose-secrets render (Q1), at the compose default target.
+    assert "Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key" in db
+    assert "Secret=pgbr_s3_write_secret,type=mount,target=/run/secrets/pgbr_s3_write_secret" in db
+    # Everything else is as before: the other credentials stay type=env secrets, pg1-path an Environment=.
+    assert "Secret=pgbr_s3_write_bucket,type=env,target=PGBACKREST_REPO1_S3_BUCKET" in db
+    assert "Secret=pgbr_s3_write_stanza,type=env,target=PGBACKREST_STANZA" in db
+    assert any(ln.startswith("Environment=PGBACKREST_PG1_PATH=") for ln in db)
+    # The manifest still lists both, so `secrets push` creates them.
+    secrets = json.loads(render.files["manifest.json"])["secrets"]
+    assert secrets["pgbr_s3_write_key"] == "PGBR_S3_WRITE_KEY"
+    assert secrets["pgbr_s3_write_secret"] == "PGBR_S3_WRITE_SECRET"
+    # The status script and the backup units exec into db: no secret on their command lines.
+    status = render.files["backup/backup-status.sh"]
+    assert "pgbr_s3_write_key" not in status and "PGBACKREST_REPO1_S3" not in status
+    for path, text in render.files.items():
+        if path.startswith("systemd/") and "pgbackrest" in path:
+            assert "pgbr_s3_write_key" not in text and "S3_KEY" not in text
+    # Nothing but the db's secrets changed against a project that didn't opt in.
+    plain = render_env(load_project_config(FIXTURES / "bero"), "staging", adapter=_fake_adapter())
+    changed = {p for p in render.files if render.files[p] != plain.files.get(p)}
+    assert changed <= {"quadlets/db.container", "manifest.json"}, changed
+
+
+@needs_compose
+def test_one_off_db_containers_carry_the_mounts_not_the_keys(tmp_path: Path) -> None:
+    from catalpa_tooling.fcos.backend import podman_run_args
+
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    args = podman_run_args(render.files["quadlets/db.container"], volumes={"postgres_data.volume": "v"})
+    assert "pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key" in args
+    assert not [a for a in args if "S3_KEY" in a or "pgbr_s3_write_key,type=env" in a]
+
+
+@needs_compose
+def test_rotating_a_pgbackrest_s3_secret_finds_the_db_unit(tmp_path: Path) -> None:
+    from catalpa_tooling.fcos import host as h
+
+    for opted in (False, True):
+        root = _bero_with_pgbackrest_secrets(tmp_path / str(opted)) if opted else FIXTURES / "bero"
+        render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+        out = tmp_path / f"out{opted}"
+        write_render(out, render.files)
+        c = h.load_committed(out)
+        for name in ("pgbr_s3_write_key", "pgbr_s3_write_secret"):
+            r = h.restarts_for(c, [], secrets=[name])
+            assert "db.service" in r.user + r.system, (opted, name)
+
+
+@needs_compose
+@pytest.mark.parametrize("which", ["key", "secret"])
+def test_declaring_only_one_pgbackrest_s3_secret_is_refused(tmp_path: Path, which: str) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path, key=which == "key", secret=which == "secret")
+    with pytest.raises(RenderError, match="declare both pgBackRest S3 credentials as secrets"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+@needs_compose
+def test_pgbackrest_s3_secrets_not_listed_on_db_are_refused(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path, on_db=False)
+    with pytest.raises(RenderError, match="doesn't list the secret"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
