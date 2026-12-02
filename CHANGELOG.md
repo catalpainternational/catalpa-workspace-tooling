@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`dk <env> check` verifies compose `secrets:` sources (part of #149, slice 5).**
+  A rendered compose env (`render: true`) whose compose file declares `secrets: x: {environment: NAME}`
+  now fails `check` when `NAME` isn't defined in the settings dk gives compose (the env's credentials, as
+  markers, plus its settings), and says to define it or let dk define it. The existing `${KEY:?}` rule
+  can't see these, because `docker compose config` doesn't refuse for a missing secret source, only `up`
+  does. Empty counts as defined (optional secrets), `file:` sources are ignored, and
+  `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt because dk defines them. A plain Python check of
+  `config --format json`: no daemon, no pulls. A tree with no compose file is skipped.
 - **pgBackRest settings as `PGBACKREST_*` variables on compose, secrets as compose secrets (part of #149, slice 1; [docs/PGBACKREST_ENV.md](docs/PGBACKREST_ENV.md)).**
   Additive: a project whose compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
   `PGBR_S3_WRITE_SECRET` now gets, in the environment `dk <env>` gives compose, the non-secret settings

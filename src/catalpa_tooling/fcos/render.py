@@ -430,6 +430,40 @@ def required_secret_problems(
     return problems
 
 
+def declared_secret_problems(
+    config: ProjectConfig,
+    compose_file: str,
+    env: dict[str, str],
+    *,
+    resolver: Resolver = resolve_compose,
+) -> list[str]:
+    """Each compose ``secrets:`` entry sourced from ``environment: NAME`` needs ``NAME`` defined
+    (empty is fine: that is how an optional secret is off) in the env dk gives compose.
+
+    ``required_secret_problems``'s rule can't see these: ``docker compose config`` doesn't refuse
+    for a missing secret source, only ``up`` does (#149 spike, docs/COMPOSE_SECRETS.md). The
+    config is resolved with interpolation, as ``dk <env>`` runs it, because a source named
+    ``${X}`` is only known once resolved. ``file:`` sources aren't variables and are ignored.
+
+    ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` are exempt: dk defines them (empty when the env has no
+    write credentials) wherever it runs compose, but not in the marker env `check` resolves with.
+    """
+    from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
+
+    secrets = resolver(config.repo_root, compose_file, env).get("secrets") or {}
+    problems = []
+    for name, spec in sorted(secrets.items()):
+        source = spec.get("environment") if isinstance(spec, dict) else None
+        if not source or source in SECRET_SOURCES or source in env:
+            continue
+        problems.append(
+            f"secret {name}: its source variable {source} is not defined, so `docker compose up` "
+            f"refuses to start; define {source} (add it to credentials.yaml, or the env's settings; "
+            "empty is allowed for an optional secret), or let dk define it"
+        )
+    return problems
+
+
 def write_render(gen_dir: Path, files: dict[str, str]) -> list[str]:
     """Write ``files`` under ``gen_dir``, removing files a previous render left. Returns the
     paths that changed."""

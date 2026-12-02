@@ -807,3 +807,53 @@ def test_zabbix_config_mounts_are_in_an_included_directory(bero_zabbix) -> None:
     included = ("/etc/zabbix/zabbix_agent2.d/plugins.d/", "/etc/zabbix/zabbix_agentd.d/")
     for t in targets:
         assert t.rsplit("/", 1)[0] + "/" in included, t
+
+
+# --- #149 slice 5: `check` and compose `secrets:` ---------------------------------------------
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+needs_compose = pytest.mark.skipif(
+    shutil.which("docker") is None
+    or subprocess.run(["docker", "compose", "version"], capture_output=True).returncode != 0,
+    reason="docker compose not installed",
+)
+SECRET_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pgbackrest_env" / "compose.new.yaml"
+
+
+def _with_secret_fixture(config, extra_secret: bool) -> None:
+    text = SECRET_FIXTURE.read_text(encoding="utf-8")
+    if extra_secret:
+        # `config` drops a top-level secret no service uses, so db has to use this one.
+        text = text.replace("pgbackrest_s3_key_secret]", "pgbackrest_s3_key_secret, api_token]")
+        text += "  api_token:\n    environment: API_TOKEN\n"
+    (config.repo_root / config.compose_prod).write_text(text, encoding="utf-8")
+    d = config.deploy_envs_dir / "prod"
+    (d / "credentials.yaml").write_text(
+        "postgres_password: ENC[AES256_GCM,data:x,type:str]\nsops:\n  version: 3.9.0\n", encoding="utf-8"
+    )
+
+
+@needs_compose
+def test_check_refuses_an_unset_declared_secret_then_accepts_it(config, capsys) -> None:
+    assert handle(ns("render"), config, "prod") == 0
+    _with_secret_fixture(config, extra_secret=True)
+    # PGBR_S3_WRITE_* are dk's to define; API_TOKEN is in no credentials file.
+    assert handle(ns("check"), config, "prod") == 1
+    err = capsys.readouterr().err
+    assert "API_TOKEN is not defined" in err and "PGBR_S3_WRITE_KEY" not in err
+    creds = config.deploy_envs_dir / "prod" / "credentials.yaml"
+    creds.write_text(
+        creds.read_text(encoding="utf-8").replace("sops:", "api_token: ENC[AES256_GCM,data:x,type:str]\nsops:"),
+        encoding="utf-8",
+    )
+    assert handle(ns("check"), config, "prod") == 0
+    assert "every declared secret has a source" in capsys.readouterr().err
+
+
+@needs_compose
+def test_check_with_only_the_pgbackrest_secrets_is_clean(config) -> None:
+    assert handle(ns("render"), config, "prod") == 0
+    _with_secret_fixture(config, extra_secret=False)
+    assert handle(ns("check"), config, "prod") == 0

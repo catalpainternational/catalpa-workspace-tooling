@@ -123,13 +123,15 @@ with, on the machine dk runs on. That stays: they are now the *source variables*
 not container variables. Two things change: it must define every declared secret source (empty
 when off), and `check`'s rule ("resolve without this credential and expect compose to refuse",
 `required_secret_problems`) no longer works, because `config` doesn't refuse for a missing
-secret source (tested); the probe has to become `up --dry-run` or a check of the resolved
-`secrets:` instead. Tested: `docker compose up --dry-run` exits 1 for an unset source and
-writes nothing, but exits 0 for an *empty* one (which is how an optional secret is off), so it
-catches what `required_secret_problems` caught. A plain-Python probe is the alternative: parse
-`docker compose config --format json` and require every `secrets.*.environment` name to be in
-the environment dk gives compose; it needs no daemon and no image pulls. Note `required_secret_problems`
-lives in `fcos/render.py`, where rendered hosts use it too.
+secret source (tested). Slice 5 adds `declared_secret_problems` next to it (`fcos/render.py`),
+run by `dk <env> check` on compose envs with `render: true`: it parses `docker compose config --format json`
+(interpolated, so a source named `${X}` is known; a `file:` source is ignored) and requires every
+`secrets.*.environment` name to be defined in the environment dk gives compose, empty allowed (how an
+optional secret is off). It needs no daemon and no image pulls, so `up --dry-run` isn't used. Two
+things the build found: `config` drops a top-level secret that no service uses, so only used secrets
+are checked; and `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt, because dk defines them (empty when off).
+The old rule stays for projects that still use `${KEY:?}`. Quadlet renders reject `secrets:` altogether
+today. `required_secret_problems` lives in `fcos/render.py`, where rendered hosts use it too.
 
 **Zabbix and restic on rendered compose hosts (M7, catalpa-workspace-tooling#260 and #261).** The
 agent's `--env-file` puts the PSK in its `Config.Env` and process environment. The agent image takes

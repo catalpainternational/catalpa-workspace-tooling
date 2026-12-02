@@ -127,3 +127,16 @@ def _compose_settings(config: ProjectConfig, env_name: str, info: dict) -> dict[
     markers = credential_markers(config, env_name)
     _compose_file, env, _pulled = compose_env(config, env_name, info, markers)
     return env
+
+
+def declared_secret_problems_for_env(config: ProjectConfig, env_name: str) -> list[str]:
+    """``check``'s probe for compose ``secrets:`` (#149 slice 5), resolved with the same settings
+    ``dk <env>`` gives compose, credentials as markers (no SOPS, no SSH): a source variable that
+    names a credential counts as defined, one the credentials lack counts as unset."""
+    from catalpa_tooling.fcos.render import _read_info, compose_env, declared_secret_problems
+
+    info = _read_info(config, env_name)
+    compose_file, env, _pulled = compose_env(config, env_name, info, credential_markers(config, env_name))
+    if not Path(compose_file).is_file():
+        return []  # nothing to check (a tree with no compose file)
+    return declared_secret_problems(config, compose_file, env)
