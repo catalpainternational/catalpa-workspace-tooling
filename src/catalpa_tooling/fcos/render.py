@@ -235,7 +235,7 @@ def render_env(
     )
     if plan.problems:
         raise RenderError("backups:\n" + "\n".join(f"  - {p}" for p in plan.problems))
-    restic_container = (restic_unit_name(config) or "") if plan.restic else ""
+    restic_container = (restic_unit_name(config) or "") if plan.restic_on else ""
     inputs = RenderInputs(
         env_name=env_name,
         project=project,
@@ -284,7 +284,7 @@ def render_env(
             f"{env_name}: monitoring: zabbix, but tooling.yaml has no ops.zabbix (the agent's unit "
             "and userparams file names)"
         )
-    backups_on = bool(plan.pgbackrest or plan.restic)
+    backups_on = bool(plan.pgbackrest or plan.restic_on)
     mon_dir = monitor_dir(project) if (monitoring_on and backups_on) else None
     try:
         b = backup_files(
@@ -392,6 +392,8 @@ def render_env(
             "install": install,
         }
     )
+    if plan.composed:
+        manifest["composed_secrets"] = dict(sorted(plan.composed.items()))
     if restore:
         manifest["restore"] = restore
     files[MANIFEST] = json.dumps(manifest, indent=2) + "\n"

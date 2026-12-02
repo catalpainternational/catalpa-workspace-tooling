@@ -123,3 +123,35 @@ def test_a_render_without_backups_says_to_render_first(swlt, monkeypatch, capsys
                                         read_credentials=lambda: dict(store)) == 1  # fmt: skip
     assert r.calls == []
     assert "dk staging render" in capsys.readouterr().err
+
+
+def test_a_rotated_s3_key_refreshes_the_composed_secret(tmp_path, monkeypatch) -> None:
+    """restic's AWS credentials file is derived from two credentials: new values for either one
+    push the one composed secret (the one-shot unit reads it on its next run)."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root)
+    shutil.copytree(root / "expected", root / "docker" / "envs" / "staging" / "generated" / "fcos")
+    config = load_project_config(root)
+    store = {"restic_write_repository": "s3:x/y", "restic_write_password": "pw",
+             "restic_write_s3_access_key_id": "OLD", "restic_write_s3_secret_access_key": "SK"}  # fmt: skip
+    after = {**store, "restic_write_s3_access_key_id": "NEW"}
+    current = [store]
+
+    def provision(*a, **k):
+        current[0] = after
+        return 0
+
+    monkeypatch.setattr(dsp, "ensure_spaces_backup_credentials", provision)
+    monkeypatch.setattr(dsp, "restic_write_configured", lambda env: False)
+    r = Runner()
+    b = backend.open_backend(config, "staging", INFO, runner=r, register_key=False)
+    assert bc.ensure_backup_credentials(b, "restic", yes=True, dry_run=False, label="x",
+                                        read_credentials=lambda: dict(current[0])) == 0  # fmt: skip
+    (push,) = [inp.decode() for cmd, inp in r.calls if "secret create" in cmd]
+    (line,) = push.splitlines()
+    name, value = line.split(" ", 1)
+    assert name == "restic_write_aws_credentials"
+    import base64
+
+    assert base64.b64decode(value).decode() == "[default]\naws_access_key_id = NEW\naws_secret_access_key = SK\n"
+    assert not any("NEW" in cmd for cmd, _ in r.calls)

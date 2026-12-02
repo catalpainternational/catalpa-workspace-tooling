@@ -164,7 +164,7 @@ with an override. Nothing in it needs dk.
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
 the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
-**Q1 (the render) and Q2 (`check`, `secrets push`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q3 to Q5 are not.
+**Q1 (the render), Q2 (`check`, `secrets push`) and Q4 (restic) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`; `fcos/backups.py`, `_restic_secrets`); Q3 is a separate PR and Q5 is not built.
 Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
 every credential reaches a container as `Secret=<name>,type=env,target=<VAR>` (`_environment`,
 and the same line in `backups.py` and `monitoring.py`).
@@ -256,6 +256,56 @@ empty secret) now says what to do: remove it from `credentials.yaml`, define it 
 has a deliberately missing source (exit 1, the message); then define it empty in `info.yaml` and
 `check` is clean.
 
+### Q4 status: built, hand-test pending
+
+restic's secrets on a quadlet host are files (`fcos/backups.py`). In the backup unit, the status
+script and read mode's one-off restore container:
+
+| Credential | Podman secret | Mounted at | Variable (non-secret `Environment=`) |
+|---|---|---|---|
+| `restic_write_password` | `restic_write_password` | `/run/secrets/restic_password` | `RESTIC_PASSWORD_FILE` |
+| `restic_write_repository` | `restic_write_repository` | `/run/secrets/restic_repository` | `RESTIC_REPOSITORY_FILE` |
+| `restic_write_s3_access_key_id` + `restic_write_s3_secret_access_key` (+ `restic_write_s3_session_token`) | `restic_write_aws_credentials` (derived) | `/run/secrets/aws_credentials` | `AWS_SHARED_CREDENTIALS_FILE` |
+| `restic_write_s3_default_region` | `restic_write_s3_default_region` | stays `type=env` (`AWS_DEFAULT_REGION`): a region is not secret | |
+
+The same for `restic_read_*` (read mode, `restore_from`). Every mount is `mode=0400`: restic runs as
+root in its container (the image's user; under the unit's `UIDMap=0:…` that is the range's root), the
+only reader there is. Unit, status script and `podman_run_args` one-offs all carry the lines.
+
+**Decision on question 5: `secrets push` composes the credentials file.** Why: the alternative
+(S3 keys stay `type=env`) would leave the one part of restic that can spend money and read the
+bucket in `/proc`, for the one reason that restic has no `_FILE` form for them; the composition is 15 lines,
+and the keys are already two credentials in `credentials.yaml`, so nothing is stored twice. How:
+the manifest gets `composed_secrets: {name: {format: "aws-credentials", from: {aws_access_key_id:
+<credential key>, …}}}` (only when restic is on; renders without it are byte-identical). The credentials
+file itself is `[default]` plus `aws_access_key_id = …` and `aws_secret_access_key = …` lines
+(`backups.aws_credentials_file`), built by `host.secret_values` from `credentials.yaml` at push time; a
+value with a line break is refused. A composed secret is a Podman secret like any other for `diff`
+(missing if not on the host), `secrets push [name]`, `provision` and `restarts_for` (which finds units by
+`Secret=<name>,`; the restic unit is a one-shot, so nothing is restarted and its next run reads the new
+file). **Rotation of either key refreshes it**: both source credentials are read each push, and
+`ensure_backup_credentials` pushes the composed secret when either changed. The two source credentials
+are no longer Podman secrets of their own. One half-set pair (access key without the secret key) is a
+render error. Cost: the exposure of the old way is gone but the value is one more secret to know about
+(`restic_write_aws_credentials` is not a credential key; you name it, not the keys, in `secrets push`).
+
+**Not tested on a real host** (hand-test on a throwaway droplet): that restic reads the mounted
+files as root under the unit's `UIDMap` and `mode=0400` (the mechanism was tested with alpine and with
+restic 0.18.1 locally, above, separately); the AWS credentials file against a real Spaces bucket;
+`files backup`, `files snapshots` and `files restore`; `backup-status.sh` (the `restic.snapshots` Zabbix
+item). Plan: on a host with `backups: [files]`, `render`, commit, `secrets push`, `apply`; `files
+init` (new repository), `files backup`, `files snapshots`, `files restore`; `podman exec` is not
+possible in the one-shot, so while it runs check `sudo cat /proc/$(pgrep -f restic)/environ | tr '\0'
+'\n' | grep -E 'RESTIC|AWS'` shows `RESTIC_PASSWORD_FILE` and paths only; rotate (`dk <env> secrets
+push restic_write_aws_credentials`) and back up again.
+
+An **existing host** on the old unit: `render`, commit, `diff` (the unit changes; the new
+`restic_write_aws_credentials` secret is missing; the old `restic_write_s3_access_key_id` and
+`restic_write_s3_secret_access_key` are extra, and `restic_write_password`/`_repository` stay, now
+mounted), `secrets push`, `apply`. The old secrets are not removed by dk (`diff` lists them as extra:
+`podman secret rm` them by hand once the new unit has run). Until `secrets push` the new unit cannot
+start (a missing secret fails the unit), so push before `apply`.
+
 ### Design
 
 **Mapping.** Only secrets a service uses count (compose drops the rest). For each service entry:
@@ -344,7 +394,7 @@ both runtimes):
 | Q1 | Render compose secrets as mounts | `quadlets.py` accepts top-level and service `secrets:`, maps them as above, refuses `file:`/`external`/value-defined/undefined sources; the render gets the env and credential names; the manifest's `secrets` lists the credential | unit tests on a fixture compose: short and long form, two services sharing one, env plus mount for one credential, optional off, each refusal with its message; the golden test (no `secrets:` → byte-identical); `podman_run_args` carries the mounts to one-offs; `restarts_for` finds units by a mount line | throwaway droplet (`host create`), a two-secret compose: `secrets push`, `apply`, in the container `ls -ln /run/secrets`, `/proc/1/environ` has no value, rotate with `--restart` |
 | Q2 | `check` and `secrets push` | `declared_secret_problems` in `_check`; a clear `secrets push` message for an optional credential that is present and empty | unit: unset refused, credential accepted, empty `info.yaml` definition accepted, file refused; CLI test for `dk <env> check` | `dk <env> check` on a project with a deliberately missing source |
 | Q3 | Zabbix PSK as a file (quadlet) | `monitoring.py`: the PSK a system secret mounted at a path, `ZBX_TLSPSKFILE`, owner/mode for uid 1997; the identity stays an env line | render tests: no PSK in the env lines, the manifest's `system_secrets` has it | `apply` with monitoring on: the agent is up and the server shows it available |
-| Q4 | restic (quadlet) | password and repository as files; the S3 keys as an AWS credentials file, which is built from two credentials, so `secrets push` needs a *derived* secret (open question 5) | render tests per unit; credentials-file format test | `files backup`, `files snapshots`, `files restore` on a throwaway host |
+| Q4 | restic (quadlet), **built** | password and repository as files; the S3 keys as an AWS credentials file, which is built from two credentials, so `secrets push` needs a *derived* secret (open question 5) | render tests per unit; credentials-file format test | `files backup`, `files snapshots`, `files restore` on a throwaway host |
 | Q5 | pgBackRest (quadlet) | `backups.py` `db_lines`: the two S3 secrets as files, with the Bero entrypoint's conf (slice 6 of #149), non-secret `PGBACKREST_*` stay env | render tests; no secret in the db unit's env lines | archive-push, `db backup`, `db info`, `db restore` on the throwaway host |
 
 Q1 and Q2 are the gate for the Bero staging test of slice 6/7/8 and for the prod cutover (question 1);
@@ -368,9 +418,8 @@ droplet or Bero staging.
    but empty" as a compose env can.
 4. **`file:` sources.** Recommendation: refuse on a rendered host. Cost: a project that uses `file:`
    for a non-secret file needs a config mount instead.
-5. **Derived secrets** (restic's AWS credentials file is two credentials in an INI): `secrets
-   push` composes it, or restic's S3 keys stay `type=env` on quadlet (a transient container, the
-   weaker guarantee, recorded as an exposure). Decide at Q4.
+5. **Derived secrets** (restic's AWS credentials file is two credentials in an INI): **decided at Q4:
+   `secrets push` composes it** (see Q4 status: why, how, rotation).
 6. **Who hand-tests**, and where: recommendation, a throwaway droplet for Q1 (cheap, destroyed
    after) rather than Bero staging, which stays for the Bero slices.
 

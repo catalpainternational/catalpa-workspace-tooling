@@ -10,8 +10,10 @@ ContainerName=swlt-restic-files-backup
 Image=docker.io/restic/restic:0.18.1
 UIDMap=0:20000:5000
 GIDMap=0:20000:5000
-Secret=restic_write_password,type=env,target=RESTIC_PASSWORD
-Secret=restic_write_repository,type=env,target=RESTIC_REPOSITORY
+Secret=restic_write_password,type=mount,target=/run/secrets/restic_password,mode=0400
+Environment=RESTIC_PASSWORD_FILE=/run/secrets/restic_password
+Secret=restic_write_repository,type=mount,target=/run/secrets/restic_repository,mode=0400
+Environment=RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository
 Volume=/var/mnt/data/django_media:/backup/django_media:ro,z
 Volume=/var/mnt/data/django_private_uploads:/backup/django_private_uploads:ro,z
 # restic's cache, so each run doesn't download the repository index again.

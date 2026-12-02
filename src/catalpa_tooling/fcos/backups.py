@@ -65,6 +65,31 @@ _RESTIC_VAR = {
 }
 _RESTIC_REQUIRED = ("REPOSITORY", "PASSWORD")
 
+#: Where restic's secrets are mounted in its container, and the variable that names each file
+#: (restic reads ``RESTIC_PASSWORD_FILE`` and ``RESTIC_REPOSITORY_FILE``; the S3 backend reads the
+#: AWS shared-credentials file ``AWS_SHARED_CREDENTIALS_FILE`` names). A file is not in
+#: ``/proc/<pid>/environ``, which is what a ``type=env`` secret is (#149).
+RESTIC_SECRETS_DIR = "/run/secrets"
+_RESTIC_FILE = {
+    "REPOSITORY": ("RESTIC_REPOSITORY_FILE", "restic_repository"),
+    "PASSWORD": ("RESTIC_PASSWORD_FILE", "restic_password"),
+}
+#: The S3 key pair: composed into ONE secret, an AWS credentials file (see ``aws_credentials_file``).
+_RESTIC_AWS_KEYS = {"S3_ACCESS_KEY_ID": "aws_access_key_id", "S3_SECRET_ACCESS_KEY": "aws_secret_access_key"}
+_RESTIC_AWS_OPTIONAL = {"S3_SESSION_TOKEN": "aws_session_token"}
+_AWS_TARGET = "aws_credentials"
+AWS_CREDENTIALS_FORMAT = "aws-credentials"
+
+
+def aws_credentials_file(values: dict[str, str]) -> str:
+    """The AWS shared-credentials file for ``values`` (``aws_access_key_id`` …), the ``default``
+    profile that restic's S3 backend reads. A value with a line break is refused: it would add
+    a line to the file."""
+    for k, v in values.items():
+        if any(c in v for c in "\r\n"):
+            raise ValueError(f"{k}: a line break in the value")
+    return "[default]\n" + "".join(f"{k} = {values[k]}\n" for k in sorted(values))
+
 
 def pgbackrest_env_var(option: str) -> str:
     return "PGBACKREST_" + option.upper().replace("-", "_")
@@ -78,17 +103,28 @@ class BackupPlan:
     pgbackrest: dict[str, str] = field(default_factory=dict)
     """Credential key → the variable it sets in db."""
     restic: dict[str, str] = field(default_factory=dict)
+    """Credential key → the variable it sets in the restic unit, for a secret that stays
+    ``type=env`` (the region, which is not secret). The rest are files: ``restic_lines``."""
+    restic_lines: tuple[str, ...] = ()
+    """The write unit's ``Secret=`` (mounts) and ``Environment=`` lines for restic's secret files."""
+    restic_on: bool = False
     restic_volumes: tuple[str, ...] = ()
     db_lines: tuple[str, ...] = ()
     pgbackrest_read: dict[str, str] = field(default_factory=dict)
     """Read credential key → the variable it sets in the one-off restore container."""
     restic_read: dict[str, str] = field(default_factory=dict)
+    restic_read_lines: tuple[str, ...] = ()
+    restic_file_keys: tuple[str, ...] = ()
+    """Credential keys that are mounted as a file on their own (restic's password, repository)."""
+    composed: dict[str, dict] = field(default_factory=dict)
+    """Podman secret → how ``secrets push`` composes it from credentials: a derived secret
+    (restic's AWS credentials file). ``{"format": …, "from": {field: credential key}}``."""
     problems: list[str] = field(default_factory=list)
 
     @property
     def secrets(self) -> dict[str, str]:
-        """Podman secret → credential key."""
-        keys = (*self.pgbackrest, *self.restic, *self.pgbackrest_read, *self.restic_read)
+        """Podman secret → credential key (the composed ones are ``composed``)."""
+        keys = (*self.pgbackrest, *self.restic, *self.pgbackrest_read, *self.restic_read, *self.restic_file_keys)
         return {secret_name(k): k for k in keys}
 
 
@@ -162,17 +198,15 @@ def plan_backups(
             )
 
     if restic_keys:
-        for key in restic_keys:
-            suffix = key[len(RESTIC_PREFIX) :]
-            if suffix not in _RESTIC_VAR:
-                plan.problems.append(f"{key}: no restic variable for `{suffix}`")
-                continue
-            plan.restic[key] = _RESTIC_VAR[suffix]
+        lines, env, files, composed = _restic_secrets(RESTIC_PREFIX, restic_keys, plan.problems)
+        plan.restic, plan.restic_lines, plan.composed = env, lines, {**plan.composed, **composed}
+        plan.restic_file_keys += files
+        plan.restic_on = True
         if not any(u.endswith("restic-files-backup.timer") for u in config.ops.systemd_units.restic):
             plan.problems.append(
                 "backups: [files] but ops.systemd_units.restic lists no restic-files-backup.timer"
             )
-    if plan.restic or plan.restic_read:
+    if plan.restic_on or plan.restic_read_lines:
         volumes = config.ops.restic.data_volumes
         unknown = [v for v in volumes if v not in declared_volumes]
         plan.problems.extend(
@@ -189,12 +223,70 @@ def _plan_read(plan: BackupPlan, keys: set[str], pg_read: list[str], restic_read
             plan.problems.append(f"{key}: no pgBackRest option for `{suffix}`")
             continue
         plan.pgbackrest_read[key] = pgbackrest_env_var(PGBR_OPTION[suffix])
-    for key in restic_read:
-        suffix = key[len(RESTIC_READ_PREFIX) :]
-        if suffix not in _RESTIC_VAR:
-            plan.problems.append(f"{key}: no restic variable for `{suffix}`")
+    if restic_read:
+        lines, env, files, composed = _restic_secrets(RESTIC_READ_PREFIX, restic_read, plan.problems)
+        plan.restic_read, plan.restic_read_lines = env, lines
+        plan.composed.update(composed)
+        plan.restic_file_keys += files
+
+
+def _restic_secrets(
+    prefix: str, keys: list[str], problems: list[str]
+) -> tuple[tuple[str, ...], dict[str, str], tuple[str, ...], dict[str, dict]]:
+    """(unit lines, credential key → variable for the ``type=env`` ones, credential keys mounted
+    as their own file, composed secrets) for the restic credentials ``keys`` of one role.
+
+    The password and the repository are one file each, named by ``RESTIC_PASSWORD_FILE`` and
+    ``RESTIC_REPOSITORY_FILE``. The S3 keys are ONE composed secret, an AWS credentials file named
+    by ``AWS_SHARED_CREDENTIALS_FILE`` (``secrets push`` builds it; restic's S3 backend reads
+    it). The region is not secret and stays an environment variable. Each mount is
+    ``mode=0400``: restic runs as root in its container (the image's user, UIDMap 0), the only
+    reader there is."""
+    suffixes = {k[len(prefix) :]: k for k in keys}
+    lines: list[str] = []
+    env: dict[str, str] = {}
+    files: list[str] = []
+    composed: dict[str, dict] = {}
+
+    def mount(secret: str, name: str, var: str) -> None:
+        target = f"{RESTIC_SECRETS_DIR}/{name}"
+        lines.append(f"Secret={secret},type=mount,target={target},mode=0400")
+        lines.append(f"Environment={var}={target}")
+
+    for suffix, key in sorted(suffixes.items()):
+        if suffix in _RESTIC_FILE:
+            var, name = _RESTIC_FILE[suffix]
+            mount(secret_name(key), name, var)
+            files.append(key)
+        elif suffix in _RESTIC_AWS_KEYS or suffix in _RESTIC_AWS_OPTIONAL:
             continue
-        plan.restic_read[key] = _RESTIC_VAR[suffix]
+        elif suffix in _RESTIC_VAR:
+            env[key] = _RESTIC_VAR[suffix]
+        else:
+            problems.append(f"{key}: no restic variable for `{suffix}`")
+    aws = {**_RESTIC_AWS_KEYS, **_RESTIC_AWS_OPTIONAL}
+    given = {sfx: key for sfx, key in suffixes.items() if sfx in aws}
+    if given:
+        missing = [f"{prefix}{sfx}".lower() for sfx in _RESTIC_AWS_KEYS if sfx not in given]
+        if missing:
+            problems.append(
+                f"restic: {', '.join(sorted(k.lower() for k in given.values()))} without "
+                f"{', '.join(missing)}: the S3 keys are one credentials file and need both"
+            )
+        else:
+            name = f"{prefix.lower()}aws_credentials"
+            composed[name] = {
+                "format": AWS_CREDENTIALS_FORMAT,
+                "from": {aws[sfx]: key for sfx, key in sorted(given.items())},
+            }
+            mount(name, _AWS_TARGET, "AWS_SHARED_CREDENTIALS_FILE")
+    return tuple(lines), env, tuple(files), composed
+
+
+def _restic_unit_secret_lines(env: dict[str, str], lines: tuple[str, ...]) -> list[str]:
+    """The ``Secret=``/``Environment=`` lines of a restic container: the secret files, then the
+    secrets that stay ``type=env``."""
+    return [*lines, *(f"Secret={secret_name(k)},type=env,target={var}" for k, var in sorted(env.items()))]
 
 
 def _timer_kinds(units: tuple[str, ...], stem: str) -> list[str]:
@@ -265,7 +357,7 @@ def backup_files(
     from catalpa_tooling.fcos.settings import ID_RANGE_SIZE
 
     out = BackupFiles()
-    if not (plan.pgbackrest or plan.restic):
+    if not (plan.pgbackrest or plan.restic_on):
         return out
     ops = config.ops
     prefix = ops.systemd_unit_prefix
@@ -362,14 +454,12 @@ def backup_files(
             if timer in ops.systemd_units.timers_enable_pgbackrest:
                 out.timers.append(timer)
 
-    if plan.restic:
+    if plan.restic_on:
         volumes = plan.restic_volumes
         start = _restic_range(volumes, service_ranges, writers)
         name = restic_unit_name(config) or f"{prefix}restic-files-backup"
         mounts, paths, on_data = _restic_mounts(volumes, config, settings, bind_volumes)
-        secret_lines = [
-            f"Secret={secret_name(k)},type=env,target={var}" for k, var in sorted(plan.restic.items())
-        ]
+        secret_lines = _restic_unit_secret_lines(plan.restic, plan.restic_lines)
         from catalpa_tooling.restic_files import RESTIC_IMAGE
 
         image = qualify_image(RESTIC_IMAGE)
@@ -483,7 +573,7 @@ def restore_spec(
     from catalpa_tooling.fcos.settings import ID_RANGE_SIZE
     from catalpa_tooling.restic_files import RESTIC_IMAGE
 
-    if not (plan.pgbackrest_read or plan.restic_read):
+    if not (plan.pgbackrest_read or plan.restic_read_lines):
         return None
     out: dict = {"from": source}
     if plan.pgbackrest_read:
@@ -494,14 +584,14 @@ def restore_spec(
             f"Environment={pgbackrest_env_var('repo1-type')}=s3",
             f"Environment={pgbackrest_env_var('pg1-path')}={pg.pg1_path}",
         ]
-    if plan.restic_read:
+    if plan.restic_read_lines:
         volumes = plan.restic_volumes
         start = _restic_range(volumes, service_ranges, writers)
         mounts, _paths, _on_data = _restic_mounts(volumes, config, settings, bind_volumes)
         lines = [f"Image={qualify_image(RESTIC_IMAGE)}"]
         if start is not None:
             lines += [f"UIDMap=0:{start}:{ID_RANGE_SIZE}", f"GIDMap=0:{start}:{ID_RANGE_SIZE}"]
-        lines += [f"Secret={secret_name(k)},type=env,target={var}" for k, var in sorted(plan.restic_read.items())]
+        lines += _restic_unit_secret_lines(plan.restic_read, plan.restic_read_lines)
         out["restic"] = lines + mounts
     return out
 
@@ -529,9 +619,10 @@ def _status_files(out, plan, settings, header, prefix, conf_dir, db_service, mon
             "  rc=1",
             "fi",
         ]
-    if plan.restic:
+    if plan.restic_on:
         secrets = " ".join(
-            f"--secret {secret_name(k)},type=env,target={var}" for k, var in sorted(plan.restic.items())
+            "--secret " + line[len("Secret=") :] if line.startswith("Secret=") else "-e " + line[len("Environment=") :]
+            for line in _restic_unit_secret_lines(plan.restic, plan.restic_lines)
         )
         parts += [
             "",

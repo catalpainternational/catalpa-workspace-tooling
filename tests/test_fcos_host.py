@@ -37,7 +37,7 @@ def in_sync_state(c: h.Committed) -> h.HostState:
     for u in c.masked_units:
         s.links[f"/etc/systemd/system/{u}"] = "/dev/null"
     s.key_files = {e["dest"] for e in c.manifest["install"] if "/authorized_keys.d/" in e["dest"]}
-    s.secrets = set(c.manifest["secrets"])
+    s.secrets = set(c.manifest["secrets"]) | set(c.manifest.get("composed_secrets") or {})
     s.system_secrets = set(c.manifest["system_secrets"])
     return s
 
@@ -506,3 +506,70 @@ def test_other_ssh_failures_get_no_registry_hint() -> None:
     with pytest.raises(HostError) as e:
         Host("203.0.113.7", runner=runner).ssh("deploy", "true")
     assert "registry" not in str(e.value)
+
+
+# --- derived secrets: restic's AWS credentials file (#149 Q4) ----------------------------------
+
+S3 = {
+    "restic_write_s3_access_key_id": "AKIAEXAMPLE",
+    "restic_write_s3_secret_access_key": "s3cr3t/key+x==",
+}
+
+
+def test_the_credentials_file_is_composed_from_both_keys() -> None:
+    c = committed("bero")
+    values, problems = h.secret_values(c, S3, ["restic_write_aws_credentials"])
+    assert problems == []
+    assert values == [
+        (
+            "restic_write_aws_credentials",
+            "[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = s3cr3t/key+x==\n",
+            False,
+        )
+    ]
+    # Rotating either key changes the pushed value: a rotation is `secrets push` again.
+    values, _p = h.secret_values(c, {**S3, "restic_write_s3_secret_access_key": "new"}, ["restic_write_aws_credentials"])
+    rotated = values[0][1]
+    assert "aws_secret_access_key = new\n" in rotated
+
+
+def test_the_credentials_file_needs_both_keys_and_one_line_each() -> None:
+    c = committed("bero")
+    _v, problems = h.secret_values(c, {"restic_write_s3_access_key_id": "AK"}, ["restic_write_aws_credentials"])
+    (problem,) = problems
+    assert problem.startswith("restic_write_aws_credentials (built from restic_write_s3_access_key_id, ")
+    assert "credentials.yaml has no restic_write_s3_secret_access_key" in problem
+    _v, problems = h.secret_values(
+        c, {**S3, "restic_write_s3_secret_access_key": "a\nb"}, ["restic_write_aws_credentials"]
+    )
+    assert problems == ["restic_write_aws_credentials: aws_secret_access_key: a line break in the value"]
+    _v, problems = h.secret_values(c, {**S3, "restic_write_s3_access_key_id": ""}, ["restic_write_aws_credentials"])
+    assert "restic_write_s3_access_key_id is present but empty" in problems[0]
+
+
+def test_aws_credentials_file_format() -> None:
+    from catalpa_tooling.fcos.backups import aws_credentials_file
+
+    assert aws_credentials_file({"aws_secret_access_key": "S", "aws_access_key_id": "A"}) == (
+        "[default]\naws_access_key_id = A\naws_secret_access_key = S\n"
+    )
+    assert aws_credentials_file({"aws_session_token": "T", "aws_access_key_id": "A", "aws_secret_access_key": "S"}).endswith(
+        "aws_session_token = T\n"
+    )
+
+
+def test_the_composed_secret_is_in_diff_push_and_rotation() -> None:
+    c = committed("bero")
+    assert "restic_write_aws_credentials" not in c.manifest["secrets"]
+    # diff: a host without it is missing it; with it, nothing.
+    state = in_sync_state(c)
+    state.secrets.discard("restic_write_aws_credentials")
+    assert h.make_plan(c, state).secrets_missing == ["restic_write_aws_credentials"]
+    assert h.make_plan(c, in_sync_state(c)).secrets_missing == []
+    # the named secret pushes alone, and the unit that mounts it is found (a one-shot: none to restart).
+    values, _p = h.secret_values(c, S3, ["restic_write_aws_credentials"])
+    assert [n for n, _v, _s in values] == ["restic_write_aws_credentials"]
+    r = h.restarts_for(c, [], secrets=["restic_write_aws_credentials"])
+    assert r.user == [] and r.system == []
+    assert "Secret=restic_write_aws_credentials," in c.files["quadlets/bero_shape-restic-files-backup.container"]
+

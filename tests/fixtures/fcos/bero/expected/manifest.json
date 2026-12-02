@@ -110,9 +110,7 @@
     "postgres_password": "POSTGRES_PASSWORD",
     "restic_write_password": "RESTIC_WRITE_PASSWORD",
     "restic_write_repository": "RESTIC_WRITE_REPOSITORY",
-    "restic_write_s3_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID",
-    "restic_write_s3_default_region": "RESTIC_WRITE_S3_DEFAULT_REGION",
-    "restic_write_s3_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY"
+    "restic_write_s3_default_region": "RESTIC_WRITE_S3_DEFAULT_REGION"
   },
   "install": [
     {
@@ -390,5 +388,14 @@
     "bero_shape-pgbackrest-backup-full.timer",
     "bero_shape-pgbackrest-backup-incr.timer",
     "bero_shape-restic-files-backup.timer"
-  ]
+  ],
+  "composed_secrets": {
+    "restic_write_aws_credentials": {
+      "format": "aws-credentials",
+      "from": {
+        "aws_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID",
+        "aws_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY"
+      }
+    }
+  }
 }
