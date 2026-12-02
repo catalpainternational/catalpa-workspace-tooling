@@ -108,6 +108,15 @@ def test_quadlet_volume_and_socket_changes() -> None:
     assert any("django_static.volume" in n for n in r.notes)
 
 
+def test_rotating_the_zabbix_psk_restarts_the_agent() -> None:
+    c = committed("bero")
+    r = h.restarts_for(c, [], secrets=["zbx_tlspsk"])
+    assert r.system == ["zabbix-agent2.service"]
+    # `Secret=zbx_tlspsk,` must not match `Secret=zbx_tlspskidentity,`: the identity alone
+    # restarts the agent through its own line, but a name that is only a prefix matches nothing.
+    assert h.restarts_for(c, [], secrets=["zbx_tls"]).system == []
+
+
 def test_a_timer_driven_one_shot_is_never_restarted() -> None:
     c = committed("swlt")
     r = h.restarts_for(c, [], secrets=["restic_write_password", "postgres_password"])

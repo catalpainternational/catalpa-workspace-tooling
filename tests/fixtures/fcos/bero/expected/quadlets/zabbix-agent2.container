@@ -33,7 +33,8 @@ Environment=ZBX_METADATA=docker app
 Environment=ZBX_PASSIVE_ALLOW=false
 Environment=ZBX_SERVER_HOST=zabbix.catalpa.build
 Environment=ZBX_TLSCONNECT=psk
-Secret=zbx_tlspsk,type=env,target=ZBX_TLSPSK
+Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400
+Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk
 Secret=zbx_tlspskidentity,type=env,target=ZBX_TLSPSKIDENTITY
 
 [Service]
