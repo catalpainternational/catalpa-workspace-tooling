@@ -165,7 +165,7 @@ with an override. Nothing in it needs dk.
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
 the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
-**Q1 (the render), Q2 (`check`, `secrets push`), Q3 (the Zabbix PSK as a file, `fcos/monitoring.py`) Q4 (restic, `fcos/backups.py`, `_restic_secrets`) and Q5 (pgBackRest's S3 key and secret, `fcos/backups.py`, `plan_backups`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q5 is not hand-tested yet.
+**Q1 (the render), Q2 (`check`, `secrets push`), Q3 (the Zabbix PSK as a file, `fcos/monitoring.py`), Q4 (restic, `fcos/backups.py`, `_restic_secrets`) and Q5 (pgBackRest's S3 key and secret, `fcos/backups.py`, `plan_backups`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q5 is not hand-tested yet.
 
 **Q3 (#149).** The agent's unit mounts the system secret `zbx_tlspsk` as `Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400` (the agent image's zabbix user and group) and sets `Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk`; the PSK, as a credential, is no longer in any env line or the process environment (a literal `ZBX_TLSPSK` in `info.yaml` `env:` would still be an `Environment=` line, but that is committed and `secrets push`/`dk zabbix` refuse it in credentials-only setups; use `zbx_tlspsk` in credentials.yaml). Setting `ZBX_TLSPSKFILE` yourself alongside a credential PSK fails the render. `system_secrets` still lists it, so `secrets push` creates it. The identity (`zbx_tlspskidentity`) stays a `type=env` secret: it is not secret in the agent's sense, but it is encrypted in `credentials.yaml`, so the render can't write its value into the unit. The compose-rendered agent still takes both in `zabbix-agent2.secret.env` (see the M7 note above); not changed here. **Hand-tested** (2026-12-02, together with Q4, on a Fedora CoreOS droplet; results on #284): the agent is `active`; `/run/secrets/zbx_tlspsk` is `1997:1995`, mode `0400`; `podman exec zabbix-agent2 env` lists `ZBX_TLSCONNECT`, `ZBX_TLSPSKFILE` and `ZBX_TLSPSKIDENTITY` and no `ZBX_TLSPSK`; the agent's log has no PSK-file error; all of it survives a reboot (the system secret store too). **Not proven:** the Zabbix server accepting the PSK and showing the host available (it needs server-side rules for the host; the agent connects and the server closes the connection for a host it doesn't know), and the `/proc/<pid>/environ` check: inside the container it is unreadable for the exec user, and from the host the agent process has no `ZBX_*` variables at all (the image's entrypoint starts the agent with a scrubbed environment), so it cannot tell this from the old behaviour; `podman exec … env` is the check that can. A host that already runs the old unit: `apply` rewrites the unit and restarts the agent; the existing `zbx_tlspsk` system secret needs no change (same value, same name), and no rotation is required, though the old value was exposed in the agent's environment, so rotate it if that matters.
 Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
@@ -332,8 +332,10 @@ pgBackRest's S3 key and secret on a quadlet host are files for a project that op
 and `PGBR_S3_WRITE_SECRET` and lists them on the `db` service. Then (`fcos/render.py`
 `_pgbackrest_s3_as_files`, `fcos/backups.py` `plan_backups(s3_as_files=…)`):
 
-* the `db` unit gets the Q1 mount lines (`Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/<secret name>`,
-  likewise `…_secret`) and **no** `Secret=…,type=env,target=PGBACKREST_REPO1_S3_KEY` / `…_KEY_SECRET`;
+* the `db` unit gets the Q1 mount lines (`Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/<secret name>,mode=0400`,
+  likewise `…_secret`; dk defaults the mode to `0400`, root-only like restic's and the PSK, instead of Podman's
+  `0444`. A project whose entrypoint runs unprivileged sets `uid`/`gid`/`mode` in the long form: that is honoured,
+  but a mode readable by everyone is a render error) and **no** `Secret=…,type=env,target=PGBACKREST_REPO1_S3_KEY` / `…_KEY_SECRET`;
 * the manifest's `secrets` still lists both, so `secrets push` creates them (they are mounted even before
   `credentials.yaml` has them, as the env lines were);
 * the other `PGBACKREST_*` are **unchanged**: bucket, region, endpoint, repo path, stanza (and `verify_tls`,
@@ -346,8 +348,10 @@ and `PGBR_S3_WRITE_SECRET` and lists them on the `db` service. Then (`fcos/rende
 * a project that does **not** declare them renders byte-identical (golden tests unchanged), so existing envs
   and the Bero base keep `type=env` until the maintainer ships the entrypoint (slice 6 of #149).
 
-Render errors: only one of the two declared; `db` doesn't list both (it would get neither a variable nor a
-file). An opted-in compose file with an env that has no write credentials renders (dk defines the two sources
+Render errors: only one of the two declared (even in an env without `backups:`, where the compose side only
+warns); any secret declared from either source that `db` doesn't list (it would get neither a variable nor a
+file); the source variable is matched ignoring case, as the mounts are. Unsupported: pgBackRest's cipher pass
+and a session token (an unknown `pgbr_s3_write_*` suffix is rejected at render). An opted-in compose file with an env that has no write credentials renders (dk defines the two sources
 empty, as on compose hosts).
 
 **Rotation.** Unchanged: `restarts_for` finds units by `Secret=<name>,` in their text, which a mount line
@@ -365,10 +369,16 @@ entrypoint support the write side waits for; not done here.
 files and write a 0600 pgBackRest conf; until then `db` of an opted-in project has no S3 credentials, so
 archive-push, `db backup`, `db info` and `db restore` fail. **Open item found while building this:** `db
 restore` and `restorable` start a one-off with `--entrypoint sh|pgbackrest`, which skips the image's
-entrypoint, so the conf is not written there. The entrypoint (or a helper it installs) has to be callable from
-those one-offs, or dk has to wrap them; not done, as it depends on what slice 6 looks like. **Testable
+entrypoint, so the conf could not be written there. So **for an opted-in env, `db restore`, `restore`'s database
+part and the restore check `host create` makes on a new data volume are refused** (the manifest says
+`pgbackrest_s3_files: true`; the message names slice 6 of #149 and `M8_SECRETS_AS_FILES.md`), and `host create
+--empty` is the way to start such an env until the image gives one-offs a way to read the files (a helper the
+one-offs call, or a wrapper in dk; not guessed here). Read mode is not refused (the read keys are variables).
+Separately, `restorable()` no longer treats a failing lookup as an empty repository for any env: a non-zero
+exit or unparseable output stops `host create` ("not starting an empty volume over backups that may exist"); an
+exit 0 with no backup (restic: no repository) is still "nothing to restore". **Testable
 now, without that image:** render and `dk <env> diff` against the host; on the host `podman exec db sh -c 'ls
--l /run/secrets; tr "\0" "\n" < /proc/1/environ | grep -c S3_KEY'` (the two files are there, `0`);
+-l /run/secrets; tr "\0" "\n" < /proc/1/environ | grep -c S3_KEY || true'` (the two files are there, `0`);
 `secrets push --dry-run` lists both; the unit starts and postgres comes up, with archive-push failing for
 missing credentials, which is the expected state.
 

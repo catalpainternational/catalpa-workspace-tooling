@@ -391,6 +391,20 @@ class Backend:
             "and has no repository of its own to write to"
         )
 
+    def _s3_files_refusal(self, what: str) -> Usage | None:
+        """For an env whose pgBackRest S3 key and secret are mounted files (#149 Q5): ``what``
+        starts a one-off with ``--entrypoint``, which skips the image's entrypoint, the only thing
+        that would turn the files into pgBackRest's configuration. Refused until the image
+        provides a way (Bero slice 6)."""
+        if not self.committed.manifest.get("pgbackrest_s3_files") or self.restore.get("pgbackrest"):
+            return None
+        return Usage(
+            f"dk {self.env_name} {what}: this env's pgBackRest S3 key and secret are mounted files "
+            "(#149 Q5), and this one-off container skips the image's entrypoint, so nothing would "
+            "read them. Refused until the image gives one-offs a way to read the files (slice 6 of "
+            "#149, docs/M8_SECRETS_AS_FILES.md). `host create --empty` starts with no restore"
+        )
+
     def _db_read_args(self) -> list[str]:
         """``podman run`` options for a one-off like db, with the read credentials instead of
         db's own pgBackRest settings."""
@@ -517,6 +531,9 @@ class Backend:
             if any(a.startswith("--type=") for a in extra) and not any(a.startswith("--target-action") for a in extra):
                 extra.append("--target-action=promote")  # pgBackRest's default pauses: we wait for the end
         else:
+            refusal = self._s3_files_refusal("db restore")
+            if refusal:
+                raise refusal
             text = self._db_quadlet()
             if "PGBACKREST_" not in text:
                 raise Usage(f"{self.env_name}'s db has no pgBackRest repository (backups: [db] in info.yaml)")
@@ -657,6 +674,9 @@ class Backend:
         out: dict[str, bool] = {}
         for kind in self.restore_kinds():
             if kind == "db":
+                refusal = self._s3_files_refusal("restore check")
+                if refusal:
+                    raise refusal
                 args = self._db_read_args() if self.restore.get("pgbackrest") else podman_run_args(
                     self._db_quadlet(), volumes=volume_names(self.committed)
                 )
@@ -670,10 +690,26 @@ class Backend:
                     raise Usage("the restic unit mounts no backed-up directory")
                 cmd = ["podman", "run", "--rm", *args, *self._restic_lock_flag(), "snapshots", "--json", "--path", path]
             r = self.host.ssh(self.login, shlex.join(cmd), check=False)
-            try:
-                data = json.loads((r.stdout or b"").decode() or "null") if r.returncode == 0 else None
-            except json.JSONDecodeError:
+            stderr = (r.stderr or b"").decode(errors="replace").strip()
+            # A repository with no backup yet is an answer (pgBackRest: exit 0 and no backup;
+            # restic: its "no repository" exit 10 or message). Anything else failed to look, and
+            # must not read as "empty": the new volume would start empty over existing backups.
+            no_repo = kind == "files" and (
+                r.returncode == 10 or "does not exist" in stderr or "Is there a repository" in stderr
+            )
+            if no_repo:
                 data = None
+            else:
+                try:
+                    if r.returncode != 0:
+                        raise ValueError(f"exit {r.returncode}")
+                    data = json.loads((r.stdout or b"").decode() or "null")
+                except ValueError as exc:
+                    raise Usage(
+                        f"could not look in the {'pgBackRest' if kind == 'db' else 'restic'} repository "
+                        f"for something to restore ({exc}): {stderr[-300:] or 'no error output'}. "
+                        "Not starting an empty volume over backups that may exist"
+                    ) from exc
             if kind == "db":
                 out[kind] = bool(data) and any(st.get("backup") for st in data if isinstance(st, dict))
             else:

@@ -65,14 +65,20 @@ def _yn(raw: str, default: str) -> str:
     return default
 
 
-def declared_pgbackrest_sources(compose_config: dict) -> dict[str, str]:
-    """Write-credential name → the compose secret declared from it (``PGBR_S3_WRITE_KEY`` → ``name``)."""
+def declared_pgbackrest_sources(compose_config: dict, *, fold: bool = False) -> dict[str, list[str]]:
+    """Write-credential name → every compose secret declared from it (``PGBR_S3_WRITE_KEY`` →
+    ``[name, …]``). ``fold``: match the variable name ignoring case, as the quadlet render's
+    mounts do (a rendered host's credentials are case-insensitive); compose is exact."""
     secrets = compose_config.get("secrets") or {}
-    return {
-        spec["environment"]: name
-        for name, spec in sorted(secrets.items())
-        if isinstance(spec, dict) and spec.get("environment") in SECRET_SOURCES
-    }
+    out: dict[str, list[str]] = {}
+    for name, spec in sorted(secrets.items()):
+        source = spec.get("environment") if isinstance(spec, dict) else None
+        if not isinstance(source, str):
+            continue
+        source = source.upper() if fold else source
+        if source in SECRET_SOURCES:
+            out.setdefault(source, []).append(name)
+    return out
 
 
 def declares_pgbackrest_secrets(compose_config: dict) -> bool:

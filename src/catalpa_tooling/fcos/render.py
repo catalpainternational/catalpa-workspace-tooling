@@ -172,7 +172,7 @@ def _pgbackrest_s3_as_files(resolved: dict, db_service: str, env_name: str) -> b
     the other would stay an environment variable, and the entrypoint would find half a pair."""
     from catalpa_tooling.pgbackrest_env import SECRET_SOURCES, declared_pgbackrest_sources
 
-    declared = declared_pgbackrest_sources(resolved)
+    declared = declared_pgbackrest_sources(resolved, fold=True)
     if not declared:
         return False
     missing = sorted(set(SECRET_SOURCES) - set(declared))
@@ -186,7 +186,7 @@ def _pgbackrest_s3_as_files(resolved: dict, db_service: str, env_name: str) -> b
     listed = {
         e if isinstance(e, str) else e.get("source") for e in (db.get("secrets") or [])
     }
-    unused = sorted(n for n in declared.values() if n not in listed)
+    unused = sorted(n for names in declared.values() for n in names if n not in listed)
     if unused:
         raise RenderError(
             f"{env_name}: service `{db_service}` doesn't list the secret(s) {', '.join(unused)}, "
@@ -428,6 +428,10 @@ def render_env(
             "install": install,
         }
     )
+    if plan.pgbackrest_files:
+        # Opted in (#149 Q5): the S3 key and secret are mounted files, which the one-offs that skip
+        # the image's entrypoint (`db restore`, `restorable`) cannot read; `backend` refuses them.
+        manifest["pgbackrest_s3_files"] = True
     if plan.composed:
         manifest["composed_secrets"] = dict(sorted(plan.composed.items()))
     if restore:

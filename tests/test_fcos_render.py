@@ -968,8 +968,9 @@ def test_pgbackrest_s3_credentials_are_files_when_the_project_opts_in(tmp_path: 
     assert not [ln for ln in db if "PGBACKREST_REPO1_S3_KEY" in ln or "pgbr_s3_write_key,type=env" in ln]
     assert not [ln for ln in db if "pgbr_s3_write_secret,type=env" in ln]
     # Mounted by the compose-secrets render (Q1), at the compose default target.
-    assert "Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key" in db
-    assert "Secret=pgbr_s3_write_secret,type=mount,target=/run/secrets/pgbr_s3_write_secret" in db
+    # Root-only by default (Podman's would be 0444), like restic's and the Zabbix PSK's.
+    assert "Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key,mode=0400" in db
+    assert "Secret=pgbr_s3_write_secret,type=mount,target=/run/secrets/pgbr_s3_write_secret,mode=0400" in db
     # Everything else is as before: the other credentials stay type=env secrets, pg1-path an Environment=.
     assert "Secret=pgbr_s3_write_bucket,type=env,target=PGBACKREST_REPO1_S3_BUCKET" in db
     assert "Secret=pgbr_s3_write_stanza,type=env,target=PGBACKREST_STANZA" in db
@@ -988,6 +989,8 @@ def test_pgbackrest_s3_credentials_are_files_when_the_project_opts_in(tmp_path: 
     plain = render_env(load_project_config(FIXTURES / "bero"), "staging", adapter=_fake_adapter())
     changed = {p for p in render.files if render.files[p] != plain.files.get(p)}
     assert changed <= {"quadlets/db.container", "manifest.json"}, changed
+    assert json.loads(render.files["manifest.json"])["pgbackrest_s3_files"] is True
+    assert "pgbackrest_s3_files" not in json.loads(plain.files["manifest.json"])
 
 
 @needs_compose
@@ -997,7 +1000,7 @@ def test_one_off_db_containers_carry_the_mounts_not_the_keys(tmp_path: Path) -> 
     root = _bero_with_pgbackrest_secrets(tmp_path)
     render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
     args = podman_run_args(render.files["quadlets/db.container"], volumes={"postgres_data.volume": "v"})
-    assert "pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key" in args
+    assert "pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key,mode=0400" in args
     assert not [a for a in args if "S3_KEY" in a or "pgbr_s3_write_key,type=env" in a]
 
 
@@ -1029,3 +1032,158 @@ def test_pgbackrest_s3_secrets_not_listed_on_db_are_refused(tmp_path: Path) -> N
     root = _bero_with_pgbackrest_secrets(tmp_path, on_db=False)
     with pytest.raises(RenderError, match="doesn't list the secret"):
         render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+def _edit_bero(root: Path, *, info=None, drop_credentials: tuple[str, ...] = (), compose=None) -> None:
+    envdir = root / "docker" / "envs" / "staging"
+    if info:
+        (envdir / "info.yaml").write_text(info((envdir / "info.yaml").read_text()))
+    if drop_credentials:
+        creds = envdir / "credentials.yaml"
+        creds.write_text("".join(ln for ln in creds.read_text().splitlines(True) if not ln.startswith(drop_credentials)))
+    if compose:
+        f = root / "base" / "compose.yaml"
+        f.write_text(compose(f.read_text()))
+
+
+@needs_compose
+def test_opted_in_env_without_backups_renders_with_no_s3_lines(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    _edit_bero(root, info=lambda t: t.replace("backups: [db, files]", ""), drop_credentials=("pgbr_s3_write_", "restic_write_"))
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    db = render.files["quadlets/db.container"]
+    assert "pgbr_s3_write" not in db and "S3_KEY" not in db
+    assert "pgbackrest_s3_files" not in json.loads(render.files["manifest.json"])
+
+
+@needs_compose
+def test_opted_in_files_only_with_leftover_write_credentials_is_refused(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    _edit_bero(root, info=lambda t: t.replace("backups: [db, files]", "backups: [files]"))
+    with pytest.raises(RenderError, match="pgbr_s3_write"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+@needs_compose
+def test_two_secrets_from_one_source_must_all_be_listed_on_db(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    _edit_bero(root, compose=lambda t: t.replace(
+        "  pgbr_s3_write_key:\n    environment: PGBR_S3_WRITE_KEY\n",
+        "  pgbr_s3_write_key:\n    environment: PGBR_S3_WRITE_KEY\n  key_copy:\n    environment: PGBR_S3_WRITE_KEY\n", 1,
+    ).replace("    restart: unless-stopped\n    command: python manage.py rqworker default\n",
+              "    restart: unless-stopped\n    command: python manage.py rqworker default\n    secrets:\n      - key_copy\n", 1))
+    with pytest.raises(RenderError, match="key_copy"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+@needs_compose
+def test_opt_in_matches_the_source_name_ignoring_case(tmp_path: Path) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    _edit_bero(root, compose=lambda t: t.replace("environment: PGBR_S3_WRITE_SECRET", "environment: pgbr_s3_write_secret"))
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    assert json.loads(render.files["manifest.json"])["pgbackrest_s3_files"] is True
+    assert "pgbr_s3_write_secret,type=env" not in render.files["quadlets/db.container"]
+
+
+@needs_compose
+@pytest.mark.parametrize("mode,ok", [("0400", True), ("0440", True), ("0444", False), ("0404", False)])
+def test_pgbackrest_s3_secret_mode_is_never_world_readable(tmp_path: Path, mode: str, ok: bool) -> None:
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    _edit_bero(root, compose=lambda t: t.replace(
+        "    secrets:\n      - pgbr_s3_write_key\n",
+        f"    secrets:\n      - source: pgbr_s3_write_key\n        mode: \"{mode}\"\n", 1,
+    ))
+    cfg = load_project_config(root)
+    if ok:
+        db = render_env(cfg, "staging", adapter=_fake_adapter()).files["quadlets/db.container"]
+        assert f"pgbr_s3_write_key,type=mount,target=/run/secrets/pgbr_s3_write_key,mode={mode}" in db
+    else:
+        with pytest.raises(RenderError, match="readable by everyone"):
+            render_env(cfg, "staging", adapter=_fake_adapter())
+
+
+def _opted_in_backend(tmp_path: Path, runner):
+    from catalpa_tooling.fcos import backend
+    from catalpa_tooling.fcos.host import Host
+
+    root = _bero_with_pgbackrest_secrets(tmp_path)
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter())
+    write_render(root / "docker" / "envs" / "staging" / "generated" / "fcos", render.files)
+    info = {"docker_host": "ssh://deploy@h.example/run/user/1001/podman/podman.sock"}
+    b = backend.open_backend(config, "staging", info, runner=runner, register_key=False)
+    b.host = Host(address="h.example", runner=runner)
+    return b
+
+
+def _runner(calls: list):
+    import subprocess
+
+    def run(argv, *, input=None, tty=False):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, b"", b"stanza: no credentials")
+
+    return run
+
+
+@needs_compose
+def test_restorable_is_refused_for_an_opted_in_env_and_runs_nothing(tmp_path: Path) -> None:
+    from catalpa_tooling.fcos.backend import Usage
+
+    calls: list = []
+    b = _opted_in_backend(tmp_path, _runner(calls))
+    calls.clear()
+    with pytest.raises(Usage, match=r"slice 6 of #149"):
+        b.restorable()
+    assert calls == []
+
+
+@needs_compose
+def test_db_restore_line_is_refused_for_an_opted_in_env(tmp_path: Path) -> None:
+    from catalpa_tooling.fcos.backend import Usage
+
+    b = _opted_in_backend(tmp_path, _runner([]))
+    with pytest.raises(Usage, match=r"M8_SECRETS_AS_FILES"):
+        b._db_restore_line([])
+
+
+@needs_compose
+def test_the_refusal_does_not_apply_in_read_mode(tmp_path: Path) -> None:
+    b = _opted_in_backend(tmp_path, _runner([]))
+    b.committed.manifest["restore"] = {"from": "prod", "pgbackrest": ["Secret=x,type=env,target=PGBACKREST_REPO1_S3_KEY"]}
+    assert b._s3_files_refusal("db restore") is None
+
+
+@needs_compose
+def test_a_failed_repository_lookup_is_not_an_empty_repository() -> None:
+    """On an env that isn't opted in, a failing `pgbackrest info` used to read as "no backup yet"
+    and host create started an empty cluster over existing backups; now it stops."""
+    import subprocess
+
+    from catalpa_tooling.fcos import backend
+    from catalpa_tooling.fcos.backend import Usage
+    from catalpa_tooling.fcos.host import Host
+
+    def fail(argv, *, input=None, tty=False):
+        return subprocess.CompletedProcess(argv, 1, b"", b"ERROR: [037]: no credentials")
+
+    def empty(argv, *, input=None, tty=False):
+        return subprocess.CompletedProcess(argv, 0, b"[]", b"")
+
+    config, _render_ = _render("bero")
+    # The committed render of the plain bero fixture:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) / "bero"
+    shutil.copytree(FIXTURES / "bero", root)
+    shutil.copytree(root / "expected", root / "docker" / "envs" / "staging" / "generated" / "fcos")
+    config = load_project_config(root)
+    info = {"docker_host": "ssh://deploy@h.example/run/user/1001/podman/podman.sock"}
+    for runner, expect in ((fail, "could not look in the pgBackRest repository"), (empty, None)):
+        b = backend.open_backend(config, "staging", info, runner=runner, register_key=False)
+        b.host = Host(address="h.example", runner=runner)
+        if expect:
+            with pytest.raises(Usage, match=expect):
+                b.restorable()
+        else:
+            assert b.restorable() == {"db": False, "files": False}

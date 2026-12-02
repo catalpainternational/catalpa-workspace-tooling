@@ -42,7 +42,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | Q2 | `check` and `secrets push` for compose secrets | merged (#283), hand-tested |
 | Q3 | Zabbix agent PSK as a mounted file | merged (#284), hand-tested together with Q4 |
 | Q4 | restic as files; `secrets push` composes the AWS credentials file | merged (#286), hand-tested |
-| Q5 | pgBackRest S3 key and secret as files | **built**, [PR #289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289), not hand-tested. dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; it must also cover the `db restore`/`restorable` one-offs, which skip the image entrypoint. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-not-hand-tested) |
+| Q5 | pgBackRest S3 key and secret as files | **built**, [PR #289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289), not hand-tested. dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; `db restore`, `restore` and `host create`'s restore check are refused for an opted-in env until the image gives the one-offs (which skip its entrypoint) a way to read the files. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-not-hand-tested) |
 
 ## Decisions already made
 
