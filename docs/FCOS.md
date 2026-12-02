@@ -201,7 +201,9 @@ out is compose `secrets:` sourced from `environment: NAME`, which the render tur
 same credential used as a variable and as a file is one Podman secret. An optional secret is absent
 from `credentials.yaml` and defined empty in `info.yaml` `env:`: it is not mounted. A `file:` source,
 or any source that is neither a credential nor defined empty, stops the render. Credentials that
-aren't compose secrets stay `type=env`, as do dk's own (pgBackRest, Zabbix) until slices Q3 and Q5; restic's are files (Q4).
+aren't compose secrets stay `type=env`. dk's own: restic's are files (Q4), the Zabbix PSK is a file (Q3), and
+pgBackRest's S3 key and secret are files when the project declares them as compose secrets (Q5; the other
+pgBackRest settings stay `type=env`).
 Status, what is untested on a real host and the plan: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos) (#149).
 
 - **pgBackRest** runs inside `db`. `<stem>@.service` runs `podman exec … pgbackrest backup
