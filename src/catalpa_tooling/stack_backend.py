@@ -492,11 +492,16 @@ class BackendError(Exception):
     pass
 
 
-def backend_for(config: ProjectConfig, env_name: str) -> StackBackend:
+def backend_for(config: ProjectConfig, env_name: str, *, secrets: bool = True) -> StackBackend:
     """The env's backend: the rendered quadlet host for ``runtime: quadlet``, else compose.
 
     The compose context decrypts the env's credentials (SOPS); a quadlet env reads only its
     ``docker_host`` and committed render. Raises ``BackendError`` when either can't be loaded.
+
+    ``secrets=False`` is for commands that need no secret value (``fetch media`` only finds the
+    host and the media volume): the compose context gets a marker per credential key, read
+    without decrypting, so a developer who can't open the env's credentials still gets a backend.
+    The SSH host key is still registered and the worktree overlay still applies.
     """
     from catalpa_tooling.fcos.backend import EnvError, quadlet_backend
     from catalpa_tooling.managed_deploy_env import load_managed_deploy_context
@@ -507,7 +512,22 @@ def backend_for(config: ProjectConfig, env_name: str) -> StackBackend:
         raise BackendError(f"{env_name}: {exc}") from None
     if quadlet is not None:
         return quadlet
-    ctx = load_managed_deploy_context(config, env_name)
+    if secrets:
+        ctx = load_managed_deploy_context(config, env_name)
+    else:
+        from catalpa_tooling.compose_render.render import credential_markers
+        from catalpa_tooling.fcos.render import RenderError
+
+        try:
+            markers = credential_markers(config, env_name)
+        except RenderError as exc:
+            raise BackendError(f"{env_name}: {exc}") from None
+        ctx = load_managed_deploy_context(config, env_name, credentials=markers)
     if ctx is None:  # it has printed why
-        raise BackendError(f"{env_name}: no deploy context")
+        hint = (
+            ""
+            if secrets
+            else "; to skip the environment's settings, name the server: --host USER@HOST --compose-project NAME"
+        )
+        raise BackendError(f"{env_name}: no deploy context{hint}")
     return ComposeBackend(ctx)

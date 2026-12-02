@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`fetch media` no longer decrypts the environment's credentials just to find the server (#271).**
+  Since 2.0.0b4 a compose env's `dk fetch media` / `native fetch media` (and the deprecated
+  `pull_media`) ran `sops -d` on `credentials.yaml`, so a developer with SSH access but no SOPS key for
+  that env stopped at `<env>: no deploy context`. It now builds the env's settings with a marker per
+  credential key (the key names are plaintext in a SOPS file, as `dk <env> render` already does), which is
+  all it needs to find the host and the media volume. The SSH host key is still registered and a worktree
+  overlay still applies. Commands that need the secrets (`db restore`, `transfer`, ...) still decrypt. If
+  `no deploy context` still happens for `fetch media`, the error now names `--host USER@HOST
+  --compose-project NAME`.
 - **`db configure stanza-create` no longer fails as root on a Postgres image with no `USER postgres` (#269).**
   pgBackRest refuses to run as root, and the one-off container that ran `stanza-create` (and the two
   `pgbackrest info` probes that check the stanza's health) took the image's default user, which is root for
