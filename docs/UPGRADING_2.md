@@ -149,8 +149,14 @@ works as before.
 render: true
 monitoring: zabbix                  # only if the host runs the Zabbix agent
 env:
-  zabbix_docker_group_gid: "988"    # with monitoring: `getent group docker` on the host
+  zabbix_docker_group_gid: "988"    # with monitoring, on a host `host create` did not build:
+                                    # `getent group docker` on the host
 ```
+
+A host `dk <env> host create` builds from now on has docker group **900** (recorded as
+`docker_group_gid` in `info.yaml`), and the render uses that when `zabbix_docker_group_gid` is not set. An
+existing host keeps the ID it has, so keep `zabbix_docker_group_gid` for it
+([ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)).
 
 ```bash
 uv run dk prod render        # writes docker/envs/prod/generated/compose/; commit it

@@ -36,6 +36,17 @@ DOCKER_API_ALLOWED = (
 )
 
 
+def built_docker_gid(info: dict) -> int | None:
+    """The docker group ID of a host ``dk <env> host create`` built (``docker_group_gid`` in
+    info.yaml, written by it), or None for a host it didn't build."""
+    raw = info.get("docker_group_gid")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not str(raw).strip().isdigit() or int(str(raw).strip()) < 1:
+        raise RenderError(f"docker_group_gid: {raw!r} is not a group id (a positive integer)")
+    return int(str(raw).strip())
+
+
 @dataclass
 class MonitoringFiles:
     files: dict[str, str] = field(default_factory=dict)
@@ -54,6 +65,7 @@ def monitoring_files(
     *,
     config_dir: str,
     restic_secret_file: str | None = None,
+    built_docker_gid: int | None = None,
 ) -> MonitoringFiles:
     from catalpa_tooling import zabbix_systemd as z
 
@@ -63,11 +75,15 @@ def monitoring_files(
             "userparams file names)"
         )
     gid_raw = (zbx_env.get("ZABBIX_DOCKER_GROUP_GID") or "").strip()
+    if not gid_raw.isdigit() and built_docker_gid is not None:
+        # No explicit setting: the host `host create` built has the group ID its cloud-config gave.
+        gid_raw = str(built_docker_gid)
     if not gid_raw.isdigit():
         raise RenderError(
-            "monitoring: zabbix needs the host's docker group id, which a render can't look up: "
-            "set `zabbix_docker_group_gid: <gid>` under `env:` in info.yaml "
-            "(`getent group docker` on the host)"
+            "monitoring: zabbix needs the host's docker group id, which a render can't look up. "
+            "A host `dk <env> host create` builds gets a fixed one, which `host create` records "
+            "in info.yaml (`docker_group_gid`): run it, or for any other host set "
+            "`zabbix_docker_group_gid: <gid>` under `env:` in info.yaml (`getent group docker` on the host)"
         )
     site_host = z.hostname_from_site_origin(env.get("SITE_ORIGIN"))
     hostname = (zbx_env.get("ZBX_HOSTNAME") or "").strip() or site_host

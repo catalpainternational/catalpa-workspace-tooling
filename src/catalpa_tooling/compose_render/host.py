@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import posixpath
+import re
 import shlex
 import sys
 from dataclasses import dataclass, field, replace
@@ -97,6 +98,8 @@ def state_script(c: Committed) -> str:
         "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; else printf 'X\\t%s\\n' \"$1\"; fi; }",
     ]
     lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
+    if rendered_docker_gid(c) is not None:
+        lines.append("printf 'G\\t%s\\n' \"$(getent group docker | cut -d: -f3)\"")
     lines += [f"s {q(p)}" for p in c.manifest.get("secret_files") or {}]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [
@@ -106,6 +109,30 @@ def state_script(c: Committed) -> str:
     for spec in storage_paths(c).values():
         lines += [f"d {q(spec['path'])}", f"m {q(spec['path'])}"]
     return "\n".join(lines) + "\n"
+
+
+def rendered_docker_gid(c: Committed) -> int | None:
+    """The docker group the committed proxy unit adds (``--group-add``), or None without one."""
+    for entry in c.manifest["install"]:
+        if entry["dest"].endswith("-docker-ro.service"):
+            m = re.search(r"--group-add (\d+)", c.files[entry["file"]])
+            return int(m.group(1)) if m else None
+    return None
+
+
+def docker_gid_note(c: Committed, state: "HostState") -> str | None:
+    """A line when the host's ``docker`` group isn't the one the render uses: the proxy then can't
+    read the Docker socket and the agent's Docker items go unsupported. Advisory only."""
+    want = rendered_docker_gid(c)
+    if want is None or state.docker_gid == want:
+        return None
+    have = "no docker group" if state.docker_gid is None else f"group id {state.docker_gid}"
+    return (
+        f"warning: the host has {have}, but the render adds {want} to the Docker proxy "
+        f"(zabbix_docker_group_gid / docker_group_gid in info.yaml): the Zabbix Docker items "
+        f"won't work until they agree. `getent group docker` on the host gives the real one; "
+        f"set `zabbix_docker_group_gid` under `env:`, render and apply."
+    )
 
 
 def storage_paths(c: Committed) -> dict[str, dict]:
@@ -122,6 +149,8 @@ class HostState:
     """Path → is it a directory."""
     mounts: dict[str, bool] = field(default_factory=dict)
     """Path → is it a mount point."""
+    docker_gid: int | None = None
+    """The host's ``docker`` group id; None when it has none or wasn't asked."""
 
 
 def parse_state(out: str) -> HostState:
@@ -146,6 +175,8 @@ def parse_state(out: str) -> HostState:
             s.dirs[p[1]] = p[0] == "D"
         elif p[0] in ("T", "U") and len(p) == 2:
             s.mounts[p[1]] = p[0] == "T"
+        elif p[0] == "G" and len(p) == 2 and p[1].strip().isdigit():
+            s.docker_gid = int(p[1])
     return s
 
 

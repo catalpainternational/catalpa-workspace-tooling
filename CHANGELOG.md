@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Every host `dk <env> host create` builds has the same docker group ID, so `zabbix_docker_group_gid` is no longer a per-host value (#272; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).**
+  The bundled cloud-config now runs `groupadd --system --gid 900 docker` before it installs Docker, whose
+  package keeps a `docker` group that already exists (its postinst only creates one when `getent group
+  docker` finds none). Before, the ID was whatever the installer took (987, 988 and 999 on fresh Ubuntu
+  24.04 droplets), and every new host needed `ssh … getent group docker`, an edit and a re-render. When
+  `host create` builds a new droplet it records `docker_group_gid: 900` in `info.yaml`; a compose render
+  with `monitoring: zabbix` uses it when `env.zabbix_docker_group_gid` is not set, so that key becomes
+  optional for such a host. A host `host create` did not build (an older droplet, one it reused, one made by
+  hand) has no `docker_group_gid` and still needs `zabbix_docker_group_gid`; the missing-ID error says which.
+  Nothing changes for an env that sets it: it always wins, and its render is byte-identical. `dk <env> diff`
+  and `apply` on such an env now also ask the host for its `docker` group and print a warning (never a
+  failure) when it isn't the ID the render gives the Docker proxy. Existing droplets keep their ID.
 - **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
   Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
   the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so
