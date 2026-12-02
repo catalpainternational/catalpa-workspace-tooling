@@ -166,7 +166,7 @@ Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the main
 the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
 **Q1 (the render), Q2 (`check`, `secrets push`), Q3 (the Zabbix PSK as a file, `fcos/monitoring.py`) and Q4 (restic, `fcos/backups.py`, `_restic_secrets`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q5 is not.
 
-**Q3 (#149).** The agent's unit mounts the system secret `zbx_tlspsk` as `Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400` (the agent image's zabbix user and group) and sets `Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk`; the PSK, as a credential, is no longer in any env line or the process environment (a literal `ZBX_TLSPSK` in `info.yaml` `env:` would still be an `Environment=` line, but that is committed and `secrets push`/`dk zabbix` refuse it in credentials-only setups; use `zbx_tlspsk` in credentials.yaml). Setting `ZBX_TLSPSKFILE` yourself alongside a credential PSK fails the render. `system_secrets` still lists it, so `secrets push` creates it. The identity (`zbx_tlspskidentity`) stays a `type=env` secret: it is not secret in the agent's sense, but it is encrypted in `credentials.yaml`, so the render can't write its value into the unit. The compose-rendered agent still takes both in `zabbix-agent2.secret.env` (see the M7 note above); not changed here. **Hand-test (not done):** `apply` with monitoring on; the agent is up (`systemctl status zabbix-agent2`, `sudo podman exec zabbix-agent2 ls -ln /run/secrets`, `sudo cat /proc/$(pgrep -f zabbix_agent2 | head -1)/environ | tr "\0" "\n" | grep -c TLSPSK=` gives 0) and the Zabbix server shows it available. A host that already runs the old unit: `apply` rewrites the unit and restarts the agent; the existing `zbx_tlspsk` system secret needs no change (same value, same name), and no rotation is required, though the old value was exposed in the agent's environment, so rotate it if that matters.
+**Q3 (#149).** The agent's unit mounts the system secret `zbx_tlspsk` as `Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400` (the agent image's zabbix user and group) and sets `Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk`; the PSK, as a credential, is no longer in any env line or the process environment (a literal `ZBX_TLSPSK` in `info.yaml` `env:` would still be an `Environment=` line, but that is committed and `secrets push`/`dk zabbix` refuse it in credentials-only setups; use `zbx_tlspsk` in credentials.yaml). Setting `ZBX_TLSPSKFILE` yourself alongside a credential PSK fails the render. `system_secrets` still lists it, so `secrets push` creates it. The identity (`zbx_tlspskidentity`) stays a `type=env` secret: it is not secret in the agent's sense, but it is encrypted in `credentials.yaml`, so the render can't write its value into the unit. The compose-rendered agent still takes both in `zabbix-agent2.secret.env` (see the M7 note above); not changed here. **Hand-tested** (2026-12-02, together with Q4, on a Fedora CoreOS droplet; results on #284): the agent is `active`; `/run/secrets/zbx_tlspsk` is `1997:1995`, mode `0400`; `podman exec zabbix-agent2 env` lists `ZBX_TLSCONNECT`, `ZBX_TLSPSKFILE` and `ZBX_TLSPSKIDENTITY` and no `ZBX_TLSPSK`; the agent's log has no PSK-file error; all of it survives a reboot (the system secret store too). **Not proven:** the Zabbix server accepting the PSK and showing the host available (it needs server-side rules for the host; the agent connects and the server closes the connection for a host it doesn't know), and the `/proc/<pid>/environ` check: inside the container it is unreadable for the exec user, and from the host the agent process has no `ZBX_*` variables at all (the image's entrypoint starts the agent with a scrubbed environment), so it cannot tell this from the old behaviour; `podman exec … env` is the check that can. A host that already runs the old unit: `apply` rewrites the unit and restarts the agent; the existing `zbx_tlspsk` system secret needs no change (same value, same name), and no rotation is required, though the old value was exposed in the agent's environment, so rotate it if that matters.
 Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
 every credential reaches a container as `Secret=<name>,type=env,target=<VAR>` (`_environment`,
 and the same line in `backups.py` and `monitoring.py`).
@@ -214,15 +214,16 @@ Compose side (Compose 5.6.0, `config` only, nothing started):
 | a top-level secret no service uses | dropped from the output (as noted for slice 5) |
 | an `environment:` source that is empty | no `Config`-visible difference from a set one in `config` |
 
-**Not tested**: a real droplet (`host create`) and the `deploy` account (different subuid base; the
-`UIDMap` arithmetic is the same); a reboot (the account's secret store is on disk and should
-persist, not checked); Postgres, Django or Zabbix reading a mounted file under a quadlet
-`UIDMap` (the file mechanism was shown with alpine; the consumers were shown on compose above); the
-`-task` and `db restore` one-offs with mount lines (`podman_run_args` passes `Secret=` to
-`--secret` verbatim, by reading the code); other Podman versions (the host image tracks FCOS
-stable; check the version on the real host); a secret's value in the journal.
+**Not tested by the spike** (the first three were hand-tested on real droplets afterwards: see the
+Q1, Q3 and Q4 status below): a real droplet (`host create`) and the `deploy` account (different subuid
+base; the `UIDMap` arithmetic is the same); a reboot (the account's secret store is on disk and should
+persist); other Podman versions (the real host had 5.8.4, the spike 6.1.4); Postgres, Django or Zabbix
+reading a mounted file under a quadlet `UIDMap` (the file mechanism was shown with alpine; the consumers
+were shown on compose above; still not done); the `-task` and `db restore` one-offs with mount lines
+(`podman_run_args` passes `Secret=` to `--secret` verbatim, by reading the code; restic's one-offs were
+since run, see Q4); a secret's value in the journal.
 
-### Q1 status: built, hand-test pending
+### Q1 status: built, hand-tested on a real droplet
 
 Built as designed below, with these specifics: the render gets `RenderInputs.credentials` (the names
 in `credentials.yaml`) and `compose_env`; a source that is a credential is mounted; empty in
@@ -235,16 +236,22 @@ pass unchanged). A `PGBR_S3_WRITE_*` source that is a credential is mounted like
 addition to the `type=env` line `backups.py` gives `db` (until Q5); if it isn't a credential and
 is defined empty it is off.
 
-**Untested on a real host** (hand-test on a throwaway droplet): the real `deploy` account and its
-subuid base; reboot persistence; Postgres or Django reading a mounted file under the ID-range map;
-rotation with `secrets push --restart`; `/proc/1/environ` clean on the droplet. Plan: `host create`
-a throwaway; compose with two secrets (one default, one long form `uid`/`mode`) and one
-env-and-file credential; `render`, `secrets push`, `apply`; check `ls -l /run/secrets` and
-`cat /proc/1/environ` in the container, `podman exec … id`; change a value, `secrets push
---restart`, check the new value; reboot and check again; then remove the secret from
-`credentials.yaml` with the `info.yaml` empty definition and render again: the mount is gone.
+**Hand-tested** (2026-12-02, a throwaway env in a Bero checkout on a Fedora CoreOS droplet, Podman
+5.8.4, the `deploy` account; results on #283). An override file added three compose secrets to
+`django`: a default one, a long form (`uid`/`gid` 999, `mode: 0400`, a renamed target) and an optional
+one defined empty. Render: the mounts are in `django` and its `-task` unit, none elsewhere, the optional
+secret has no mount and is not in the manifest, and a credential used as both env and file is both. On
+the droplet: `/run/secrets/dj_key` is `0:0` `0444` and `db_pw_long` is `999:999` `0400`, with no file for
+the optional one; the mounted-only secret is absent from `/proc/1/environ` (the env-and-file one is
+there once, by design); the file equals the env value of the same credential; `secrets push --restart
+django_secret_key` restarted the units that use it and the file's hash changed; after a reboot the
+stack is back with the same modes and the rotated value; `diff` matched the render.
+**Not tested:** Postgres or Django reading a mounted file under the ID-range map (Bero doesn't read
+these yet: only owner, mode and hash were checked); the `-task` and `db restore` one-offs with mount lines
+(rendered, not run); a secret's value in the journal. Note: the spike saw `/run/secrets/rhsm` in every
+container; the `django` container on this host had none.
 
-### Q2 status: built, hand-test pending
+### Q2 status: built, hand-tested
 
 `dk <env> check` on a quadlet env also runs `declared_secret_problems` (with `allow_file=False`) on
 the resolved compose file and the env the render used (credentials as markers, `info.yaml` `env:`):
@@ -254,11 +261,13 @@ The render itself already refuses both (Q1), so `check` reports them from the re
 the preflight is the same rule as on compose hosts, kept so the two runtimes can't drift.
 `secrets push` on a credential that is present but empty in `credentials.yaml` (Podman refuses an
 empty secret) now says what to do: remove it from `credentials.yaml`, define it empty in
-`info.yaml` `env:`, render and commit. Hand-test: `dk <env> check` on a project whose compose secret
-has a deliberately missing source (exit 1, the message); then define it empty in `info.yaml` and
-`check` is clean.
+`info.yaml` `env:`, render and commit. **Hand-tested** (2026-12-02, the same env as Q1; results on
+#283): a clean env gives no secret complaint; a compose secret pointed at an undefined variable fails
+`check` with exit 1 and a message naming the service, secret and variable; defining that variable empty
+in `info.yaml` makes `check` stop reporting it (and the mount disappears from the render); an empty
+credential makes `secrets push --dry-run` exit 1 with the message above.
 
-### Q4 status: built, hand-test pending
+### Q4 status: built, hand-tested on a real droplet
 
 restic's secrets on a quadlet host are files (`fcos/backups.py`). In the backup unit, the status
 script and read mode's one-off restore container:
@@ -292,15 +301,21 @@ are no longer Podman secrets of their own. The `from` map is fixed when the unit
 render error. Cost: the exposure of the old way is gone but the value is one more secret to know about
 (`restic_write_aws_credentials` is not a credential key; you name it, not the keys, in `secrets push`).
 
-**Not tested on a real host** (hand-test on a throwaway droplet): that restic reads the mounted
-files as root under the unit's `UIDMap` and `mode=0400` (the mechanism was tested with alpine and with
-restic 0.18.1 locally, above, separately); the AWS credentials file against a real Spaces bucket;
-`files backup`, `files snapshots` and `files restore`; `backup-status.sh` (the `restic.snapshots` Zabbix
-item). Plan: on a host with `backups: [files]`, `render`, commit, `secrets push`, `apply`; `files
-init` (new repository), `files backup`, `files snapshots`, `files restore`; `podman exec` is not
-possible in the one-shot, so while it runs check `sudo cat /proc/$(pgrep -f restic)/environ | tr '\0'
-'\n' | grep -E 'RESTIC|AWS'` shows `RESTIC_PASSWORD_FILE` and paths only; rotate (`dk <env> secrets
-push restic_write_aws_credentials`) and back up again.
+**Hand-tested** (2026-12-02, together with Q3, on a Fedora CoreOS droplet with a real Spaces bucket,
+`backups: [files]`, `host create --empty`; results on #286). `files init` created the repository (the
+password, repository and S3 keys were read from the mounted `0400` files under the unit's ID range;
+restic 0.18.1 honours `AWS_SHARED_CREDENTIALS_FILE` with a `[default]` profile); `files backup` twice
+(the second used the first as parent and picked up a file the Django container wrote); `files
+snapshots`; `files restore` after deleting that file (restored with the same owner, size, content and
+timestamp); `diff` matches the render; rotation: a bogus access key, `secrets push
+restic_write_aws_credentials`, `files snapshots` fails with `Access Denied`, then the real key
+pushed again and it works, with nothing restarted; `backup-status.sh` ran after the backup and wrote
+its file, and `zabbix_agent2 -t restic.snapshots` returns the snapshot JSON; after a reboot `files
+snapshots` still lists the snapshots.
+**Not tested:** read mode's restore container (`restic_read_*`, `host create` without `--empty` from
+another env's repository); the old-unit migration on an existing host (push before `apply`); a
+repository that is not S3; the one-shot backup process's own environment while it runs (it lives about
+two seconds; the unit and `backup-status.sh` have no secret in an `Environment=` line by the render).
 
 An **existing host** on the old unit: `render`, commit, `diff` (the unit changes; the new
 `restic_write_aws_credentials` secret is missing; the old `restic_write_s3_access_key_id` and
