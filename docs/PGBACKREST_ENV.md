@@ -1,6 +1,7 @@
 # pgBackRest settings as environment variables on compose (design draft)
 
-Status: draft for review, nothing built. Follows from the M7 rendered-compose-host work (the design is
+Status: draft for review, nothing built. Spike run 2026-12-02 on a local compose stack ("What I tested"
+below); one design correction came out of it (`PGBACKREST_PG1_PATH`). Follows from the M7 rendered-compose-host work (the design is
 [M7_COMPOSE_RENDER.md](M7_COMPOSE_RENDER.md); its slice 4b found that `db init`
 has nothing to render) and from the question of how well a rendered compose
 env serves a partner who keeps some, all or none of our tooling.
@@ -42,8 +43,8 @@ files. Two facts remove the need for values in files:
    `--stanza=` to template. `pg1-path`, which is a stanza option, is `PGBACKREST_PG1_PATH`,
    which the quadlet render already sets.
 
-I have not run this on compose. The quadlet render depends on both facts and has been exercised
-(async archiving is on by default there), which is the evidence.
+The quadlet render depends on both facts and has been exercised (async archiving is on by default
+there). The compose spike below ran them too.
 
 ## Design
 
@@ -74,8 +75,7 @@ A name with no value forwards the variable from the environment compose runs in 
 `.env`, or what dk supplies), and leaves it **unset** in the container when it isn't defined
 (tested with Compose 5.6.0: the name is listed bare in `Config.Env` and absent from the process
 environment). So one compose file serves an env with backups and one without, with no overlay and no
-`${VAR:-}`, which would set an empty value (and I expect pgBackRest to reject an empty option; to
-confirm). A plain `docker compose up` with none of them runs a database that doesn't archive, as now.
+`${VAR:-}`, which would set an empty value (and pgBackRest rejects an empty option: tested). A plain `docker compose up` with none of them runs a database that doesn't archive, as now.
 
 **Project `db` image (entrypoint).** The entrypoint (already project-owned, in
 `bero/docker/postgres/`), when `PGBACKREST_STANZA` is set:
@@ -84,7 +84,10 @@ confirm). A plain `docker compose up` with none of them runs a database that doe
    into `/etc/postgresql/conf.d` inside the container;
 2. writes `/etc/pgbackrest/conf.d/10-secret.conf` (mode 0600, owner postgres) with
    `repo1-s3-key` and `repo1-s3-key-secret`, read from `/run/secrets/`;
-3. exports `PGBACKREST_PG1_PATH` from `PGDATA`.
+3. ~~exports `PGBACKREST_PG1_PATH` from `PGDATA`~~ (**changed after the spike**: a variable an entrypoint
+   exports is invisible to `docker exec`, so `pgbackrest stanza-create`, `backup` and `info` run by
+   exec failed with `requires option: pg1-path`. Put `PGBACKREST_PG1_PATH` in the `db` service's
+   `environment:` with the image's `PGDATA`, or write `pg1-path` into the conf file.)
 
 The secrets are written to a **config file**, not exported as variables, on purpose: the backup units
 and the Zabbix item run `docker exec db pgbackrest …`, and `docker exec` starts from the container's
@@ -120,8 +123,8 @@ I haven't scoped it past that.
 
 ## Migration
 
-pgBackRest documents precedence as command line, then environment, then config file (to confirm
-on the version we run). If so, an existing host is safe to move in either order: with the new
+pgBackRest documents precedence as command line, then environment, then config file (tested on
+2.59.3: with `repo1-retention-full=2` in `conf.d` and the variable set to 5, `help` reports 5). So an existing host is safe to move in either order: with the new
 variables set, the old `50-managed.conf` in the volume is overridden, and the stale file can be
 removed later. The Postgres side needs more care: the old `30-pgbackrest-archive.conf` sets
 `archive_command` with `--stanza=`, and the entrypoint's file would set it too. Drop the volume mount
@@ -157,20 +160,29 @@ them up (or ignore them) once nothing mounts them.
 - **Leave it, and document that backups need dk.** Cheapest, and honest about today's coupling,
   but it fails the handover goal for the one backup the database needs.
 
-## Verify before building
+## What I tested
 
-On a throwaway compose host (or a local stack with a MinIO repository):
+2026-12-02, Docker 29.8.2 and Compose 5.6.0 on a Mac, a throwaway project, dummy values.
+The `db` image was `swlt-postgres:v0.18` (PostgreSQL 18.6, pgBackRest **2.59.3**) with a wrapper
+entrypoint as designed above. The repository was **posix on a tmpfs, encrypted** (`repo1-cipher-type`
+as a variable, `repo1-cipher-pass` as the secret in the 0600 file), because MinIO's images could not be
+pulled here. The mechanism is the same for the two S3 options; **S3 itself was not tested**.
 
-1. `PGBACKREST_*` only, no conf file: `stanza-create`, a backup, and `archive-push` from
-   `archive_command` with `archive-async=y`, through the entrypoint-written Postgres file.
-2. `docker exec` runs of `pgbackrest` inherit the variables (the units rely on it).
-3. A pass-through name with no value leaves the variable unset in the container, so a db with no
-   backups starts and doesn't archive.
-4. The precedence claim, with an old `50-managed.conf` present.
-5. How long `db` is down when `compose up` recreates it after a variable changes.
-6. The entrypoint-written `10-secret.conf` is read by `archive_command`, by `docker exec db
-   pgbackrest …` and by a one-off container, and an `archive-async` spool process started before a
-   key rotation picks up the new key (or is restarted by the recreate).
+| Check | Result |
+|---|---|
+| 1. Archiving with `PGBACKREST_*` only plus the entrypoint-written Postgres file, `archive-async=y` | works: `stanza-create`, a full backup (`info`: status ok, cipher aes-256-cbc) and `archive-push` from `archive_command = 'pgbackrest archive-push %p'` with no `--stanza=`. `pg_stat_archiver` counted the pre-stanza push as one failure, then archived |
+| 2. `docker exec -u postgres db pgbackrest …` | sees the variables in `Config.Env` and the `conf.d` secret file. **Not** variables the entrypoint exported (see the design correction). The unit must exec as `postgres`; pgBackRest won't run as root |
+| 2b. One-off container from the same image | only started (`pgbackrest version`); reading the repository from a one-off was **not** tested. It would need the secret mounted and a conf file written, or the option as a variable |
+| 3. Pass-through name with no value | with `PGBACKREST_STANZA` undefined, the names are listed bare in `Config.Env`, the entrypoint writes no files, and `archive_mode` is off. A db with no backups starts normally |
+| 4. Precedence, env vs `conf.d` file | the environment wins (file 2, variable 5: `help` reports 5) |
+| 5. Downtime when a variable changes | `compose up -d` stopped and recreated the container and it accepted connections again within about 1 s (an empty, idle database; a real one adds its shutdown checkpoint and crash-free start-up). Not measured on a real database |
+| 6. Secret in `/proc` and `docker inspect` | neither the cipher pass nor `POSTGRES_PASSWORD` in `Config.Env` or any process environment (scanned as `postgres`) |
+| 6b. Without the file | `info` fails (`requires option: repo1-cipher-pass`), so a missing secret fails loudly |
+| 7. Empty `PGBACKREST_*` value | rejected: `environment variable 'repo1-path' must have a value` (also for `repo1-retention-full`) when the command uses it. So never `${VAR:-}` |
+
+Not tested: S3 and MinIO; the `archive-async` spool process across a key rotation (the container is
+recreated by a changed secret, which restarts it, so the stale-key case shouldn't arise, but it is
+untested); `restore_from` read mode; a real Bero `db` image and its `01-init.sh`.
 
 ## Open questions
 
