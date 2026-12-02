@@ -20,7 +20,7 @@ credentials is not an error here: the commands that need them say how to make th
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,8 +94,15 @@ def backup_settings(config: ProjectConfig, env: str, info: dict[str, Any]) -> Ba
     return BackupSettings(env=env, backups=backups, restore_from=source, restores=restores)
 
 
-def credential_kinds(names: Iterable[str]) -> tuple[set[str], set[str]]:
-    """(kinds with write credentials, kinds with read credentials) among ``names``."""
+def credential_kinds(names: Iterable[str] | Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """(kinds with write credentials, kinds with read credentials) among ``names``.
+
+    Given a mapping (an env), only keys with a non-empty value count: an empty value means the
+    feature is off, which is how optional compose secrets are defined (dk defines
+    ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` as empty for an opted-in project whatever the env).
+    Given plain names (credential keys from a file) every name counts."""
+    if isinstance(names, Mapping):
+        names = [k for k, v in names.items() if v not in (None, "")]
     upper = {n.upper() for n in names}
     write, read = set(), set()
     for kind, (_tool, w, r) in KINDS.items():
@@ -108,7 +115,7 @@ def credential_kinds(names: Iterable[str]) -> tuple[set[str], set[str]]:
     return write, read
 
 
-def credential_problems(s: BackupSettings, names: Iterable[str]) -> list[str]:
+def credential_problems(s: BackupSettings, names: Iterable[str] | Mapping[str, Any]) -> list[str]:
     """Credentials that don't match the settings (credentials without their setting)."""
     write, read = credential_kinds(names)
     out = []
