@@ -602,6 +602,14 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     # Name the db image the way compose does, once, so every later step runs the same image.
     if compose_file:
         set_db_image_from_compose(config, compose_file, env_add)
+        # Before anything below can start a container: an unset secret source makes `up` exit 1
+        # with the container created and not started (#149). Only `up`: it is the verb that
+        # creates containers for a stack (bare `dk <env>`, `dk dev` and `up -d` all land here).
+        if env_command in (None, "compose") and compose_args and compose_args[0] == "up":
+            from catalpa_tooling.compose_secrets import compose_secret_preflight
+
+            if compose_secret_preflight(config, compose_file, env_add) != 0:
+                return 1
 
     # False unless the central hook below both ran and left the stack images in a known-good
     # state. Defaulting to False means every path that does not reach the hook — a pinned
