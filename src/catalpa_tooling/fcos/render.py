@@ -148,6 +148,7 @@ def compose_env(
         apply_worktree=False,
         credentials=markers,
         register_host_key=False,
+        pgbackrest_env=False,
     )
     if ctx is None:
         raise RenderError(f"could not build {env_name}'s settings (the message is above)")

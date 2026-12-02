@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **pgBackRest settings as `PGBACKREST_*` variables on compose, secrets as compose secrets (part of #149, slice 1; [docs/PGBACKREST_ENV.md](docs/PGBACKREST_ENV.md)).**
+  Additive: a project whose compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
+  `PGBR_S3_WRITE_SECRET` now gets, in the environment `dk <env>` gives compose, the non-secret settings
+  (bucket, region, endpoint, path, stanza, tuning from `info.yaml`, with the defaults the conf volume uses
+  today) as `PGBACKREST_*` for `db` to list as pass-through names. The two S3 credentials are never
+  variables: they are the secrets' source variables (defined empty when the env has no write credentials),
+  so they reach the container only under `/run/secrets`. A setting with no value is left out, because
+  pgBackRest rejects an empty one and a bare pass-through name stays unset. A project that doesn't declare
+  those secrets behaves exactly as before, and `up` still materializes the conf volumes (removed in
+  a later slice). `PGBACKREST_PG1_PATH` is left to the project's compose; `restore_from` is unchanged.
 - **`fetch media` no longer decrypts the environment's credentials just to find the server (#271).**
   Since 2.0.0b4 a compose env's `dk fetch media` / `native fetch media` (and the deprecated
   `pull_media`) ran `sops -d` on `credentials.yaml`, so a developer with SSH access but no SOPS key for
