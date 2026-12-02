@@ -92,6 +92,11 @@ def monitoring_files(
     if keys.get("ZBX_TLSPSK") and keys.get("ZBX_TLSPSKIDENTITY") and not keys.get("ZBX_TLSCONNECT"):
         keys["ZBX_TLSCONNECT"] = "psk"
     ensure_zbx_metadata_tokens(keys, target="app")
+    if "ZBX_TLSPSKFILE" in keys and re.fullmatch(_SECRET_RE, keys.get("ZBX_TLSPSK", "")):
+        raise ValueError(
+            "ZBX_TLSPSKFILE is set, but dk mounts the PSK credential at "
+            f"{PSK_TARGET} and sets it itself: remove ZBX_TLSPSKFILE"
+        )
     env_lines = []
     for key, value in sorted(keys.items()):
         m = re.fullmatch(_SECRET_RE, value)
@@ -101,7 +106,7 @@ def monitoring_files(
             name = secret_name(m.group(1))
             out.system_secrets[name] = m.group(1)
             env_lines.append(
-                f"Secret={name},type=mount,target={PSK_TARGET},uid={ZABBIX_UID},gid={ZABBIX_UID},mode=0400"
+                f"Secret={name},type=mount,target={PSK_TARGET},uid={ZABBIX_UID},gid={ZABBIX_GID},mode=0400"
             )
             env_lines.append(f"Environment=ZBX_TLSPSKFILE={PSK_TARGET}")
         elif m:
