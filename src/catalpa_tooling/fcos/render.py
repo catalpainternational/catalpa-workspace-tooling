@@ -333,7 +333,7 @@ def render_env(
                 userparams_file=config.ops.zabbix.userparams_file,
                 zbx_env=zbx_env,
                 hostname=site_host or hostname,
-                backups=tuple(k for k in ("pgbackrest", "restic") if getattr(plan, k)),
+                backups=tuple(k for k, on in (("pgbackrest", plan.pgbackrest), ("restic", plan.restic_on)) if on),
             )
         except ValueError as exc:
             raise RenderError(f"zabbix: {exc}") from exc

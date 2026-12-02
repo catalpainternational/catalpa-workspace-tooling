@@ -461,6 +461,34 @@ def test_restic_one_s3_key_without_the_other_is_refused(tmp_path: Path) -> None:
 
 
 @needs_compose
+@pytest.mark.parametrize("backups", ["[db, files]", "[files]"])
+def test_restic_monitoring_does_not_depend_on_the_region_credential(tmp_path: Path, backups: str) -> None:
+    """With monitoring on and no `restic_write_s3_default_region` (nothing left in `plan.restic`
+    that is a type=env secret), restic is still monitored: UserParameter and alias, the monitor
+    directory mount and its tmpfiles entry, next to the status script that writes there."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    env_dir = root / "docker" / "envs" / "staging"
+    creds = env_dir / "credentials.yaml"
+    lines = [ln for ln in creds.read_text().splitlines() if not ln.startswith("restic_write_s3_default_region")]
+    if backups == "[files]":
+        lines = [ln for ln in lines if not ln.startswith("pgbr_s3_write")]
+    creds.write_text("\n".join(lines) + "\n")
+    info = env_dir / "info.yaml"
+    info.write_text(info.read_text().replace("backups: [db, files]", f"backups: {backups}"))
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    files = render.files
+    params = files["monitoring/zabbix-userparams.conf"]
+    assert "restic.snapshots" in params
+    assert "Alias=backup.status.restic.mtime:vfs.file.time[/var/lib/bero_shape-monitor/restic-snapshots.json,modify]" in params
+    assert ("pgbackrest.info" in params) == (backups == "[db, files]")
+    assert "Volume=/var/lib/bero_shape-monitor:/var/lib/bero_shape-monitor:ro" in files["quadlets/zabbix-agent2.container"]
+    assert "/var/lib/bero_shape-monitor" in files["monitoring/tmpfiles.conf"]
+    assert "backup/backup-status.sh" in files
+    assert "type=env" not in files["quadlets/bero_shape-restic-files-backup.container"]
+
+
+@needs_compose
 def test_restic_makes_a_private_label_shared() -> None:
     _config, render = _render("swlt")
     assert "/app/private_uploads:z" in render.files["quadlets/django.container"]

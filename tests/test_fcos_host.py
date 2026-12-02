@@ -547,6 +547,15 @@ def test_the_credentials_file_needs_both_keys_and_one_line_each() -> None:
     assert "restic_write_s3_access_key_id is present but empty" in problems[0]
 
 
+def test_aws_credentials_file_refuses_values_an_ini_parser_would_change() -> None:
+    from catalpa_tooling.fcos.backups import aws_credentials_file
+
+    for bad in (" lead", "trail ", '"quoted"', "'q'"):
+        with pytest.raises(ValueError, match="aws_access_key_id: the value has leading or trailing whitespace"):
+            aws_credentials_file({"aws_access_key_id": bad})
+    assert "a b" in aws_credentials_file({"aws_access_key_id": "a b"})
+
+
 def test_aws_credentials_file_format() -> None:
     from catalpa_tooling.fcos.backups import aws_credentials_file
 

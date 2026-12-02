@@ -88,6 +88,11 @@ def aws_credentials_file(values: dict[str, str]) -> str:
     for k, v in values.items():
         if any(c in v for c in "\r\n"):
             raise ValueError(f"{k}: a line break in the value")
+        if v != v.strip() or (len(v) > 1 and v[0] == v[-1] and v[0] in "\"'"):
+            raise ValueError(
+                f"{k}: the value has leading or trailing whitespace, or is wrapped in quotes; an "
+                "INI parser would change it"
+            )
     return "[default]\n" + "".join(f"{k} = {values[k]}\n" for k in sorted(values))
 
 
@@ -270,8 +275,8 @@ def _restic_secrets(
         missing = [f"{prefix}{sfx}".lower() for sfx in _RESTIC_AWS_KEYS if sfx not in given]
         if missing:
             problems.append(
-                f"restic: {', '.join(sorted(k.lower() for k in given.values()))} without "
-                f"{', '.join(missing)}: the S3 keys are one credentials file and need both"
+                f"restic: {', '.join(missing)} is missing, but {', '.join(sorted(k.lower() for k in given.values()))} "
+                "is set: the S3 keys are one credentials file and need both"
             )
         else:
             name = f"{prefix.lower()}aws_credentials"

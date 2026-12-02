@@ -285,7 +285,8 @@ value with a line break is refused. A composed secret is a Podman secret like an
 `Secret=<name>,`; the restic unit is a one-shot, so nothing is restarted and its next run reads the new
 file). **Rotation of either key refreshes it**: both source credentials are read each push, and
 `ensure_backup_credentials` pushes the composed secret when either changed. The two source credentials
-are no longer Podman secrets of their own. One half-set pair (access key without the secret key) is a
+are no longer Podman secrets of their own. The `from` map is fixed when the unit is rendered: adding
+`restic_write_s3_session_token` later needs a `render` (and commit) before `secrets push` includes it. One half-set pair (access key without the secret key) is a
 render error. Cost: the exposure of the old way is gone but the value is one more secret to know about
 (`restic_write_aws_credentials` is not a credential key; you name it, not the keys, in `secrets push`).
 
