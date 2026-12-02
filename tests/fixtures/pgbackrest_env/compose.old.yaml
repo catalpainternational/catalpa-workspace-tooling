@@ -1,0 +1,12 @@
+# A project that has not opted in: the two conf volumes, no pgBackRest variables, no secrets.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_conf:/etc/postgresql/conf.d
+      - pgbackrest_conf:/etc/pgbackrest/conf.d
+volumes:
+  postgres_conf:
+  pgbackrest_conf:

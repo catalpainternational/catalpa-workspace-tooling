@@ -1,0 +1,142 @@
+"""pgBackRest settings as ``PGBACKREST_*`` variables for compose (#149 slice 1; docs/PGBACKREST_ENV.md).
+
+A project opts in by declaring the two S3 credentials as compose ``secrets:`` sourced from
+``PGBR_S3_WRITE_KEY`` and ``PGBR_S3_WRITE_SECRET`` (the credentials' own names, which dk already
+has in the environment it runs compose with). Without those secrets in the resolved compose
+config nothing here runs, and the conf-volume path (``materialize_configs``) is the only one.
+
+For an opted-in project dk adds to that environment:
+
+* the non-secret settings (bucket, region, endpoint, path, stanza, tuning) as ``PGBACKREST_<OPTION>``,
+  which the project's ``db`` service lists as bare pass-through names. A name with no value stays
+  unset in the container, and pgBackRest rejects an empty one, so nothing is added for a setting
+  that has no value;
+* nothing for the two secrets: ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` already are the secrets' source
+  variables, so the values reach the container only as files under ``/run/secrets``, never as
+  ``PGBACKREST_REPO1_S3_KEY`` or ``_KEY_SECRET`` variables. When the env has no write credentials
+  they are defined as empty, so ``up`` doesn't refuse (an empty source mounts no secret) and a
+  plain no-backup env keeps working.
+
+``PGBACKREST_PG1_PATH`` is left to the project's compose (``environment:`` with the image's PGDATA):
+an entrypoint can't export it, and the design puts it there. Read mode (``restore_from``) is
+unchanged: ``db`` gets no read keys.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from catalpa_tooling.fcos.backups import PGBR_OPTION, pgbackrest_env_var
+from catalpa_tooling.pgbackrest_volume_config import (
+    PREFIX_WRITE,
+    conflict_error_message,
+    resolve_mode,
+)
+
+#: The credentials that are secrets: write-credential suffix → the compose secret's source variable.
+SECRET_SUFFIXES = ("KEY", "SECRET")
+SECRET_SOURCES = {f"{PREFIX_WRITE}{s}": s for s in SECRET_SUFFIXES}
+_REQUIRED = ("BUCKET", "REGION", "KEY", "SECRET", "REPO_PATH", "STANZA")
+
+#: Tuning that has a value even when ``info.yaml`` says nothing, the same defaults
+#: ``render_pgbackrest_ini`` and the quadlet render write today (so moving a project over doesn't
+#: change its repository settings): process env name → (option, default, boolean).
+_TUNING = (
+    ("PGBR_REPO1_BUNDLE", "repo1-bundle", "y", True),
+    ("PGBR_REPO1_BLOCK", "repo1-block", "y", True),
+    ("PGBR_PROCESS_MAX", "process-max", "2", False),
+    ("PGBR_ARCHIVE_ASYNC", "archive-async", "y", True),
+    ("PGBR_REPO1_RETENTION_FULL_TYPE", "repo1-retention-full-type", "time", False),
+    ("PGBR_COMPRESS_LEVEL", "compress-level", "3", False),
+)
+_RETENTION = ("PGBR_REPO1_RETENTION_FULL", "repo1-retention-full", "30")
+
+
+def _text(env: dict[str, str], key: str) -> str:
+    return str(env.get(key) or "").strip()
+
+
+def _yn(raw: str, default: str) -> str:
+    low = raw.lower()
+    if low in ("y", "yes", "1", "true", "on"):
+        return "y"
+    if low in ("n", "no", "0", "false", "off"):
+        return "n"
+    return default
+
+
+def declares_pgbackrest_secrets(compose_config: dict) -> bool:
+    """True when the resolved compose config has a secret sourced from a write-credential name:
+    the project's opt-in."""
+    secrets = compose_config.get("secrets") or {}
+    return any(
+        isinstance(spec, dict) and spec.get("environment") in SECRET_SOURCES
+        for spec in secrets.values()
+    )
+
+
+def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:
+    """The ``PGBACKREST_*`` variables for ``db`` from the env's write credentials and tuning.
+
+    Empty unless the env is in write mode. Never holds a secret option, and never an empty value.
+    """
+    if resolve_mode(env) != "write":
+        return {}
+    options: dict[str, str] = {"repo1-type": "s3"}
+    for suffix, option in PGBR_OPTION.items():
+        if suffix in SECRET_SUFFIXES:
+            continue
+        options[option] = _text(env, f"{PREFIX_WRITE}{suffix}")
+    for name, option, default, boolean in _TUNING:
+        raw = _text(env, name)
+        options[option] = _yn(raw, default) if boolean and raw else (raw or default)
+    # Only when asked for, as the volume config does (#250).
+    if _yn(_text(env, "PGBR_START_FAST"), "n") == "y":
+        options["start-fast"] = "y"
+    name, option, default = _RETENTION
+    options["repo1-retention-full"] = (
+        _text(env, f"{PREFIX_WRITE}RETENTION_FULL") or _text(env, name) or default
+    )
+    from catalpa_tooling.dc_backup.hosts import DC_BACKUP_CA_CONTAINER_PATH, dc_backup_ca_host_path
+
+    if dc_backup_ca_host_path(env):
+        options["repo1-storage-ca-file"] = DC_BACKUP_CA_CONTAINER_PATH
+    return {pgbackrest_env_var(o): v for o, v in options.items() if v}
+
+
+def problems(env: dict[str, str]) -> list[str]:
+    """What stops the settings being complete (the conf-volume path reports the same)."""
+    conflict = conflict_error_message(env)
+    if conflict:
+        return [conflict]
+    if resolve_mode(env) != "write":
+        return []
+    missing = [f"{PREFIX_WRITE}{s}" for s in _REQUIRED if not _text(env, f"{PREFIX_WRITE}{s}")]
+    return [f"pgBackRest: missing required env for write mode: {', '.join(missing)}"] if missing else []
+
+
+def apply_pgbackrest_env(compose_config: dict, env_add: dict[str, str]) -> bool:
+    """Add the opted-in project's ``PGBACKREST_*`` variables and secret sources to ``env_add``.
+
+    Returns whether the project opted in; when it didn't, ``env_add`` is untouched.
+    """
+    if not declares_pgbackrest_secrets(compose_config):
+        return False
+    for message in problems(env_add):
+        print(message, file=sys.stderr)
+    env_add.update(pgbackrest_container_env(env_add))
+    for source in SECRET_SOURCES:
+        env_add.setdefault(source, "")
+    return True
+
+
+def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[str, str]) -> bool:
+    """``apply_pgbackrest_env`` for the compose file dk is about to run (resolved with ``env_add``).
+
+    A compose file that doesn't resolve opts out, as for ``set_db_image_from_compose``.
+    """
+    if not compose_file:
+        return False
+    from catalpa_tooling.stale_stack import _compose_config
+
+    return apply_pgbackrest_env(_compose_config(config, compose_file, env_add), env_add)

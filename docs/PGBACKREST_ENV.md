@@ -96,8 +96,14 @@ rewritten on each start. The two named volumes go away. The image's own
 
 **dk (all-tooling path).** dk maps `info.yaml` tuning and the non-secret credentials to the same
 variables in the process environment it gives compose, and the two secret credentials to the secrets'
-source variables (the `_PGBR_OPTION` table used by the quadlet render). `up` no longer
-materializes anything. `backups: [db]` still decides what an env does; the credentials still have
+source variables (the `PGBR_OPTION` table used by the quadlet render). **Built in slice 1 of #149
+(`pgbackrest_env.py`), additive:** a project opts in by declaring compose `secrets:` sourced from
+`PGBR_S3_WRITE_KEY` and `PGBR_S3_WRITE_SECRET` (the credentials' own names, so dk maps nothing for
+them: it only defines them, empty when the env has no write credentials, so `up` doesn't refuse). Then
+dk adds the non-secret `PGBACKREST_*` values, omitting any setting with no value, and
+`PGBACKREST_PG1_PATH` stays the project's own `environment:` entry. A project without those secrets
+is unchanged, and `up` still materializes the conf volumes until slice 2 removes them: after that
+`up` no longer materializes anything. `backups: [db]` still decides what an env does; the credentials still have
 to match it.
 
 **Read mode (`restore_from`).** Unchanged in spirit: `db` never gets the read keys. The restore's

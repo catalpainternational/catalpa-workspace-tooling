@@ -38,8 +38,9 @@ RESTIC_PREFIX = "RESTIC_WRITE_"
 PGBR_READ_PREFIX = "PGBR_S3_READ_"
 RESTIC_READ_PREFIX = "RESTIC_READ_"
 
-#: PGBR_S3_WRITE_<suffix> → the pgBackRest option it sets (same table as compose deploys).
-_PGBR_OPTION = {
+#: PGBR_S3_WRITE_<suffix> → the pgBackRest option it sets (same table as compose deploys; shared with
+#: ``pgbackrest_env``, which maps it to ``PGBACKREST_*`` for compose).
+PGBR_OPTION = {
     "BUCKET": "repo1-s3-bucket",
     "REGION": "repo1-s3-region",
     "ENDPOINT": "repo1-s3-endpoint",
@@ -133,10 +134,10 @@ def plan_backups(
     if pg_keys:
         for key in pg_keys:
             suffix = key[len(PGBR_PREFIX) :]
-            if suffix not in _PGBR_OPTION:
+            if suffix not in PGBR_OPTION:
                 plan.problems.append(f"{key}: no pgBackRest option for `{suffix}`")
                 continue
-            plan.pgbackrest[key] = pgbackrest_env_var(_PGBR_OPTION[suffix])
+            plan.pgbackrest[key] = pgbackrest_env_var(PGBR_OPTION[suffix])
         pg = config.ops.pgbackrest
         conf_dir = f"{settings.home}/.config/{project}"
         plan.db_lines = (
@@ -184,10 +185,10 @@ def plan_backups(
 def _plan_read(plan: BackupPlan, keys: set[str], pg_read: list[str], restic_read: list[str]) -> None:
     for key in pg_read:
         suffix = key[len(PGBR_READ_PREFIX) :]
-        if suffix not in _PGBR_OPTION:
+        if suffix not in PGBR_OPTION:
             plan.problems.append(f"{key}: no pgBackRest option for `{suffix}`")
             continue
-        plan.pgbackrest_read[key] = pgbackrest_env_var(_PGBR_OPTION[suffix])
+        plan.pgbackrest_read[key] = pgbackrest_env_var(PGBR_OPTION[suffix])
     for key in restic_read:
         suffix = key[len(RESTIC_READ_PREFIX) :]
         if suffix not in _RESTIC_VAR:
