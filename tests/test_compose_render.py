@@ -333,6 +333,62 @@ def test_zabbix_needs_the_docker_group_id(bero_zabbix) -> None:
         render_compose_env(bero_zabbix, "staging")
 
 
+def _info_without_explicit_gid(bero, extra: str = "") -> None:
+    info = bero.deploy_envs_dir / "staging" / "info.yaml"
+    text = info.read_text(encoding="utf-8").replace('  zabbix_docker_group_gid: "988"\n', "")
+    info.write_text(text + extra, encoding="utf-8")
+
+
+def test_zabbix_docker_group_defaults_to_the_one_host_create_recorded(bero_zabbix) -> None:
+    _info_without_explicit_gid(bero_zabbix, "docker_group_gid: 900\n")
+    proxy = render_compose_env(bero_zabbix, "staging").files["zabbix/bero_shape-zabbix-agent2-docker-ro.service"]
+    assert "--group-add 900" in proxy
+
+
+def test_explicit_zabbix_docker_group_wins_over_the_recorded_one(bero_zabbix) -> None:
+    info = bero_zabbix.deploy_envs_dir / "staging" / "info.yaml"
+    info.write_text(info.read_text(encoding="utf-8") + "docker_group_gid: 900\n", encoding="utf-8")
+    proxy = render_compose_env(bero_zabbix, "staging").files["zabbix/bero_shape-zabbix-agent2-docker-ro.service"]
+    assert "--group-add 988" in proxy and "--group-add 900" not in proxy
+
+
+def test_zabbix_without_the_marker_still_needs_the_id_and_says_how(bero_zabbix) -> None:
+    _info_without_explicit_gid(bero_zabbix)
+    with pytest.raises(RenderError, match="host create") as exc:
+        render_compose_env(bero_zabbix, "staging")
+    assert "zabbix_docker_group_gid" in str(exc.value)
+
+
+def test_a_bad_recorded_group_id_is_refused(bero_zabbix) -> None:
+    _info_without_explicit_gid(bero_zabbix, "docker_group_gid: nine hundred\n")
+    with pytest.raises(RenderError, match="docker_group_gid"):
+        render_compose_env(bero_zabbix, "staging")
+
+
+def test_render_output_is_unchanged_for_an_env_that_sets_the_id(bero_zabbix) -> None:
+    """The proxy unit and the manifest carry nothing new: existing renders stay byte-identical."""
+    files = render_compose_env(bero_zabbix, "staging").files
+    assert "docker_group_gid" not in "".join(files.values())
+
+
+def test_diff_warns_when_the_host_docker_group_differs_from_the_render(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    assert ch.rendered_docker_gid(c) == 988
+    assert "G\t" in ch.state_script(c) or "getent group docker" in ch.state_script(c)
+    assert ch.docker_gid_note(c, ch.parse_state("G\t988\n")) is None
+    note = ch.docker_gid_note(c, ch.parse_state("G\t987\n"))
+    assert note and "group id 987" in note and "adds 988" in note
+    assert "no docker group" in ch.docker_gid_note(c, ch.parse_state("G\t\n"))
+
+
+def test_no_docker_group_probe_without_the_proxy(bero) -> None:
+    """An env without the Zabbix proxy asks nothing new of the host."""
+    c = _committed(bero)
+    assert ch.rendered_docker_gid(c) is None
+    assert "getent" not in ch.state_script(c)
+    assert ch.docker_gid_note(c, ch.parse_state("")) is None
+
+
 def _zbx_state(c: ch.Committed, *, env_text: str | None = None):
     """A host that has every rendered file; ``env_text`` replaces the Zabbix env file's content."""
     state = ch.HostState(

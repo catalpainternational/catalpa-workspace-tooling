@@ -870,6 +870,8 @@ def test_cmd_env_host_create_wait_and_write(
     assert ensure_calls == ["ssh://root@203.0.113.5"]
     # Every new droplet gets its cloud firewall (doctl_firewall).
     assert firewalls == ["test-prod"]
+    # A droplet this run built has the cloud-config's docker group: recorded for the render.
+    assert yaml.safe_load((env_dir / "info.yaml").read_text(encoding="utf-8"))["docker_group_gid"] == 900
 
 
 def test_cmd_env_host_create_dry_run_skips_write(
@@ -903,6 +905,41 @@ def test_cmd_env_host_create_dry_run_skips_write(
 
     assert cmd_env_host_create(config, "prod", ["--dry-run"], global_dry_run=False) == 0
     assert write_called is False
+    assert "docker_group_gid" not in (env_dir / "info.yaml").read_text(encoding="utf-8")
+
+
+def test_cmd_env_host_create_reused_droplet_gets_no_docker_gid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A droplet that already existed keeps the group id it has: nothing is recorded for it."""
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config = _load_test_config(tmp_path)
+    env_dir = tmp_path / "docker" / "envs" / "prod"
+    env_dir.mkdir(parents=True)
+    (env_dir / "info.yaml").write_text("description: test\n", encoding="utf-8")
+    monkeypatch.setattr("catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: Path("/doctl"))
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id", lambda *_a, **_k: "proj-1")
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *_a, **_k: 0)
+    monkeypatch.setattr(
+        "catalpa_tooling.deploy_do_link.find_droplet_for_link", lambda *_a, **_k: _active_droplet("test-prod")
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.deploy_do_link._finish_host_provisioning", lambda *_a, **_k: 0
+    )
+    assert cmd_env_host_create(config, "prod", ["--size", "s-1vcpu-1gb", "--region", "sgp1"]) == 0
+    assert "docker_group_gid" not in (env_dir / "info.yaml").read_text(encoding="utf-8")
+
+
+def test_record_docker_group_gid_keeps_comments_and_replaces(tmp_path: Path) -> None:
+    from catalpa_tooling.deploy_do_link import record_docker_group_gid
+
+    info = tmp_path / "info.yaml"
+    info.write_text("# keep me\ndescription: test", encoding="utf-8")
+    record_docker_group_gid(info)
+    assert info.read_text(encoding="utf-8") == "# keep me\ndescription: test\ndocker_group_gid: 900\n"
+    record_docker_group_gid(info, 901)
+    assert info.read_text(encoding="utf-8") == "# keep me\ndescription: test\ndocker_group_gid: 901\n"
 
 
 def test_cmd_env_host_create_rejects_wait_flag(tmp_path: Path) -> None:

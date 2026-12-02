@@ -88,6 +88,9 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
         )
     state = h.read_host(target, c)
     plan = h.make_plan(c, state)
+    gid_note = h.docker_gid_note(c, state)
+    if gid_note:
+        print(gid_note, file=sys.stderr)  # advisory: never changes the exit code
     lines = h.describe_plan(plan, show_diff=not getattr(ns, "names_only", False))
     in_sync = plan.files_in_sync and plan.secrets_in_sync and not plan.dir_problems
     if command == "diff":
