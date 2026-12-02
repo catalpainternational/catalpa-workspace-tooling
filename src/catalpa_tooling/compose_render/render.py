@@ -108,15 +108,22 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     return Render(files=files, compose_file="")
 
 
-def _compose_settings(config: ProjectConfig, env_name: str, info: dict) -> dict[str, str]:
-    """What the env's compose settings resolve to (credentials as markers: no SOPS, no SSH)."""
+def credential_markers(config: ProjectConfig, env_name: str) -> dict[str, str]:
+    """A marker per credential key of the project and the env, read without decrypting (key
+    names are plaintext in a SOPS file). Stands in for the values wherever none are needed."""
     from catalpa_tooling.fcos.quadlets import SECRET_MARK
-    from catalpa_tooling.fcos.render import compose_env
     from catalpa_tooling.project_credentials import env_credentials_path, project_credentials_path
 
     keys = credential_keys(project_credentials_path(config)) | credential_keys(
         env_credentials_path(config, env_name)
     )
-    markers = {k: SECRET_MARK.format(key=k.upper()) for k in keys}
+    return {k: SECRET_MARK.format(key=k.upper()) for k in keys}
+
+
+def _compose_settings(config: ProjectConfig, env_name: str, info: dict) -> dict[str, str]:
+    """What the env's compose settings resolve to (credentials as markers: no SOPS, no SSH)."""
+    from catalpa_tooling.fcos.render import compose_env
+
+    markers = credential_markers(config, env_name)
     _compose_file, env, _pulled = compose_env(config, env_name, info, markers)
     return env

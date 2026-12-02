@@ -77,7 +77,8 @@ def _fetch_from_backend(config: ProjectConfig, dk_env: str, local_base: Path, *,
     from catalpa_tooling.media_storage import MediaStorageError
 
     try:
-        b = stack_backend.backend_for(config, dk_env)
+        # No secret value is needed to find the host and the media volume.
+        b = stack_backend.backend_for(config, dk_env, secrets=False)
         print(f"Fetching media from {b.describe()} → {local_base}", file=sys.stderr)
         if not partial:
             rc = b.pull_media(local_base)
