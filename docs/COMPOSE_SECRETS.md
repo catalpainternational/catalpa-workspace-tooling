@@ -1,7 +1,8 @@
 # Sensitive values off `Config.Env` on compose hosts (design draft)
 
-Status: draft for review, nothing built. The "to confirm" items were run as a spike on 2026-12-02
-(results below; what could not be tested is marked). Tracks catalpa-workspace-tooling#149 (pass secrets to
+Status: a design, partly built: which slices are merged, what is decided and how to continue are in
+[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md). The "to confirm" items were run as a spike on
+2026-12-02 (results below; what could not be tested is marked). Tracks catalpa-workspace-tooling#149 (pass secrets to
 containers as files, not environment variables). The goal is that no credential on a compose host
 can be read from a container's environment: not from `docker inspect`, and not from
 `/proc/<pid>/environ`. It starts from [PGBACKREST_ENV.md](PGBACKREST_ENV.md), which needs the pattern,
