@@ -671,3 +671,114 @@ def test_old_style_check_still_works_next_to_declared_secrets(tmp_path: Path) ->
     render = render_env(config, "staging", adapter=_fake_adapter(_ENTRYPOINTS["site"]))
     assert [p.split(":", 1)[0] for p in required_secret_problems(config, render)] == ["POSTGRES_PASSWORD"]
     assert declared_secret_problems(config, render.compose_file, render.env) == []
+
+
+# --- compose secrets as mounts (#149 slice Q1) -------------------------------------------------
+
+
+def _with_secrets(svc_secrets: list, top: dict, **kw):
+    resolved = _resolved({"web": {"image": "ghcr.io/x/web:1", "secrets": svc_secrets}})
+    resolved["secrets"] = top
+    return quadlets_from_compose(resolved, _inputs(**kw))
+
+
+def _web_unit(q) -> str:
+    return q.files["quadlets/web.container"]
+
+
+def test_short_form_secret_is_a_mount_named_after_the_credential() -> None:
+    q = _with_secrets(
+        [{"source": "db_password", "target": "/run/secrets/db_password"}],
+        {"db_password": {"name": "p_db_password", "environment": "DB_PASSWORD"}},
+        credentials=frozenset({"DB_PASSWORD"}),
+    )
+    assert "Secret=db_password,type=mount,target=/run/secrets/db_password\n" in _web_unit(q)
+    assert q.manifest["secrets"] == {"db_password": "DB_PASSWORD"}
+    assert "type=env" not in _web_unit(q)
+
+
+def test_long_form_options_and_relative_target() -> None:
+    q = _with_secrets(
+        [{"source": "k", "target": "key_file", "uid": "999", "gid": "999", "mode": "0400"}],
+        {"k": {"name": "p_k", "environment": "API_KEY"}},
+        credentials=frozenset({"API_KEY"}),
+    )
+    assert "Secret=api_key,type=mount,target=/run/secrets/key_file,uid=999,gid=999,mode=0400\n" in _web_unit(q)
+
+
+def test_mode_given_as_a_number_is_written_in_octal() -> None:
+    q = _with_secrets(
+        [{"source": "k", "target": "/x/k", "mode": 0o440}],
+        {"k": {"environment": "API_KEY"}},
+        credentials=frozenset({"API_KEY"}),
+    )
+    assert "target=/x/k,mode=0440" in _web_unit(q)
+
+
+def test_credential_as_env_and_mount_is_one_podman_secret() -> None:
+    resolved = _resolved(
+        {
+            "web": {
+                "image": "ghcr.io/x/web:1",
+                "environment": {"API_KEY": SECRET_MARK.format(key="API_KEY")},
+                "secrets": [{"source": "k", "target": "/run/secrets/k"}],
+            }
+        }
+    )
+    resolved["secrets"] = {"k": {"environment": "API_KEY"}}
+    q = quadlets_from_compose(resolved, _inputs(credentials=frozenset({"API_KEY"})))
+    unit = _web_unit(q)
+    assert "Secret=api_key,type=env,target=API_KEY" in unit
+    assert "Secret=api_key,type=mount,target=/run/secrets/k" in unit
+    assert unit.index("type=env") < unit.index("type=mount")
+    assert q.manifest["secrets"] == {"api_key": "API_KEY"}
+
+
+def test_task_unit_gets_the_mounts_too() -> None:
+    resolved = _resolved({"web": {"image": "ghcr.io/x/web:1", "secrets": [{"source": "k", "target": "/run/secrets/k"}]}})
+    resolved["secrets"] = {"k": {"environment": "API_KEY"}}
+    q = quadlets_from_compose(resolved, _inputs(web="web", credentials=frozenset({"API_KEY"})))
+    assert "type=mount,target=/run/secrets/k" in q.files["quadlets/web-task.container"]
+
+
+def test_optional_secret_defined_empty_is_not_mounted() -> None:
+    q = _with_secrets(
+        [{"source": "o", "target": "/run/secrets/o"}],
+        {"o": {"environment": "OPT_SRC"}},
+        compose_env={"OPT_SRC": ""},
+    )
+    assert "type=mount" not in _web_unit(q)
+    assert q.manifest["secrets"] == {}
+
+
+@pytest.mark.parametrize(
+    ("top", "env", "message"),
+    [
+        ({"f": {"file": "/repo/secret.txt"}}, {}, "read from a file in the repository"),
+        ({"f": {"environment": "NOPE"}}, {}, "neither a credential"),
+        ({"f": {"environment": "VALUED"}}, {"VALUED": "x"}, "has a value in info.yaml"),
+        ({"f": {"external": True}}, {}, "no `environment:` source"),
+    ],
+)
+def test_secret_sources_that_are_refused(top: dict, env: dict, message: str) -> None:
+    with pytest.raises(ComposeNotSupported, match=message):
+        _with_secrets([{"source": "f", "target": "/run/secrets/f"}], top, compose_env=env)
+
+
+def test_two_secrets_at_one_target_are_refused() -> None:
+    with pytest.raises(ComposeNotSupported, match="two secrets are mounted at /run/secrets/x"):
+        _with_secrets(
+            [{"source": "a", "target": "x"}, {"source": "b", "target": "/run/secrets/x"}],
+            {"a": {"environment": "A"}, "b": {"environment": "B"}},
+            credentials=frozenset({"A", "B"}),
+        )
+
+
+def test_no_secrets_leaves_the_units_as_they_were() -> None:
+    plain = quadlets_from_compose(_resolved({"web": {"image": "ghcr.io/x/web:1"}}), _inputs())
+    with_keys = quadlets_from_compose(
+        _resolved({"web": {"image": "ghcr.io/x/web:1"}}),
+        _inputs(credentials=frozenset({"A"}), compose_env={"A": "m"}),
+    )
+    assert plain.files == with_keys.files
+    assert "Secret=" not in _web_unit(plain)
