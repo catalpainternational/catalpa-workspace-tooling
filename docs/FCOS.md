@@ -253,7 +253,9 @@ With `monitoring: zabbix`, the render adds these parts:
 
 The settings use the keys `dk <env> zabbix install` reads (`zbx_*`, `ZBX_*`). `zbx_tlspsk` and
 `zbx_tlspskidentity` become secrets of the system's Podman, listed under `system_secrets` in
-the manifest.
+the manifest. The PSK is mounted into the agent as a file (`/run/secrets/zbx_tlspsk`, uid 1997,
+mode 0400, `ZBX_TLSPSKFILE`), so it isn't in the agent's process environment; the identity stays an
+env secret.
 
 ## The host: host.bu
 

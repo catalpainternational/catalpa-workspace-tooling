@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is
+  mounted as `/run/secrets/zbx_tlspsk` (`uid=1997,gid=1995,mode=0400`) and the unit sets
+  `ZBX_TLSPSKFILE`, instead of a `type=env` secret that `/proc/<pid>/environ` showed (for the credential form; a literal `ZBX_TLSPSK` in `info.yaml` `env:` is still an `Environment=` line, so keep the PSK in `credentials.yaml`). Setting `ZBX_TLSPSKFILE` yourself next to a credential PSK fails the render. The identity stays an
+  env secret; `system_secrets` is unchanged. Hosts running the old unit: `apply` rewrites it and restarts the
+  agent, no secret change needed. Untested on a real host.
 - **Every host `dk <env> host create` builds has the same docker group ID, so `zabbix_docker_group_gid` is no longer a per-host value (#272; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).**
   The bundled cloud-config now runs `groupadd --system --gid 900 docker` before it installs Docker, whose
   package keeps a `docker` group that already exists (its postinst only creates one when `getent group

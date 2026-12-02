@@ -416,7 +416,19 @@ def test_restic_makes_a_private_label_shared() -> None:
 def test_zabbix_psk_becomes_system_secrets_and_metadata_tokens() -> None:
     _config, render = _render("bero")
     agent = render.files["quadlets/zabbix-agent2.container"]
-    assert "Secret=zbx_tlspsk,type=env,target=ZBX_TLSPSK" in agent
+    # The PSK is a mounted file for uid 1997, never an env variable (#149, Q3).
+    assert (
+        "Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400\n" in agent
+    )
+    assert "Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk\n" in agent
+    assert "target=ZBX_TLSPSK\n" not in agent and "target=ZBX_TLSPSK," not in agent
+    assert not [ln for ln in agent.splitlines() if ln.startswith("Secret=zbx_tlspsk,type=env")]
+    # The identity isn't the PSK; it stays an env secret (its value is encrypted at render time).
+    assert "Secret=zbx_tlspskidentity,type=env,target=ZBX_TLSPSKIDENTITY" in agent
+    import json
+
+    manifest = json.loads(render.files["manifest.json"])
+    assert manifest["system_secrets"]["zbx_tlspsk"] == "ZBX_TLSPSK"
     assert "Environment=ZBX_TLSCONNECT=psk" in agent
     assert "Environment=ZBX_HOSTNAME=bero-staging.example" in agent
     assert "Environment=ZBX_METADATA=docker app" in agent
@@ -440,6 +452,21 @@ def test_status_file_age_keys_only_for_configured_backups() -> None:
     only_db = userparams(("pgbackrest",))
     assert "restic" not in only_db and "pgbackrest.info" in only_db
     assert userparams(()) == ""
+
+
+def test_a_user_set_tlspskfile_next_to_a_credential_psk_is_refused() -> None:
+    import pytest
+
+    from catalpa_tooling.fcos.monitoring import monitoring_files
+    from catalpa_tooling.fcos.settings import FcosSettings
+
+    kw = dict(settings=FcosSettings(), header="", project="p", config_dir="/etc/p",
+              userparams_file="99-p.conf", hostname="h", backups=())  # fmt: skip
+    psk = {"ZBX_TLSPSK": "@@dk-secret:zbx_tlspsk@@", "ZBX_TLSPSKIDENTITY": "@@dk-secret:zbx_tlspskidentity@@"}
+    with pytest.raises(ValueError, match="ZBX_TLSPSKFILE"):
+        monitoring_files(zbx_env={**psk, "ZBX_TLSPSKFILE": "/x"}, **kw)
+    ok = monitoring_files(zbx_env=psk, **kw).files["quadlets/zabbix-agent2.container"]
+    assert ok.count("ZBX_TLSPSKFILE") == 1 and "gid=1995,mode=0400" in ok
 
 
 def test_zabbix_template_keys_match_the_rendered_aliases() -> None:
