@@ -309,7 +309,7 @@ def test_module_documents_its_secret_sources() -> None:
 # --- every path that runs compose from a deploy context (dk db / transfer / smoke / worktree) ---
 
 
-def _context(tmp_path: Path, compose: str, credentials: dict[str, str]):
+def _context(tmp_path: Path, compose: str, credentials: dict[str, str], **kwargs):
     """A deploy context for ``compose`` under a throwaway project (no sops: credentials given)."""
     import yaml
 
@@ -328,7 +328,7 @@ def _context(tmp_path: Path, compose: str, credentials: dict[str, str]):
     }
     (env_dir / "info.yaml").write_text(yaml.safe_dump(info), encoding="utf-8")
     config = load_project_config(tmp_path)
-    ctx = load_managed_deploy_context(config, "dev", credentials=credentials, register_host_key=False)
+    ctx = load_managed_deploy_context(config, "dev", credentials=credentials, register_host_key=False, **kwargs)
     assert ctx is not None
     return config, ctx
 
@@ -404,3 +404,38 @@ def test_ensure_db_running_up_sees_the_variables_and_sources(
     assert "PGBR_S3_WRITE_KEY" in up_env and "PGBR_S3_WRITE_SECRET" in up_env
     if not has_vars:
         assert up_env["PGBR_S3_WRITE_KEY"] == "" and up_env["PGBR_S3_WRITE_SECRET"] == ""
+
+
+@needs_compose
+def test_a_marker_context_is_not_touched(tmp_path: Path, isolated_tooling: None) -> None:
+    """`dk <env> render` and `fetch media` build a context from credentials=markers: the opt-in
+    must not add anything to it, whatever the compose file declares."""
+    from catalpa_tooling.fcos.quadlets import SECRET_MARK
+
+    markers = {k: SECRET_MARK.format(key=k.upper()) for k in LOWER}
+    _config, opted_in = _context(tmp_path / "a", "compose.new.yaml", markers, pgbackrest_env=False)
+    _config, plain = _context(tmp_path / "b", "compose.old.yaml", markers)
+    assert not any(k.startswith("PGBACKREST_") for k in opted_in.env_add)
+    assert opted_in.env_add["PGBR_S3_WRITE_KEY"] == SECRET_MARK.format(key="PGBR_S3_WRITE_KEY")
+    # Same settings as a project that never opted in (modulo the dirs each was built under).
+    keys = set(opted_in.env_add) ^ set(plain.env_add)
+    assert not keys, keys
+
+
+@needs_compose
+def test_render_settings_of_an_opted_in_project_are_unchanged(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    """The render's compose_env, which is what the committed files are resolved with."""
+    from catalpa_tooling.fcos.quadlets import SECRET_MARK
+    from catalpa_tooling.fcos.render import compose_env
+
+    markers = {k: SECRET_MARK.format(key=k.upper()) for k in LOWER}
+    config_a, _ = _context(tmp_path / "a", "compose.new.yaml", markers, pgbackrest_env=False)
+    config_b, _ = _context(tmp_path / "b", "compose.old.yaml", markers)
+    info = {"compose_file": "compose.test.yaml", "site_origin": "https://minimal-dev.localdev.temp.build",
+            "env": {"postgres_password": "pw"}}
+    _f, env_a, _p = compose_env(config_a, "dev", info, markers)
+    _f, env_b, _p = compose_env(config_b, "dev", info, markers)
+    assert set(env_a) == set(env_b)
+    assert not any(k.startswith("PGBACKREST_") for k in env_a)

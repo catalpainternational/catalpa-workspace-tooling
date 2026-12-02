@@ -261,6 +261,7 @@ def load_managed_deploy_context(
     apply_worktree: bool = True,
     credentials: dict | None = None,
     register_host_key: bool = True,
+    pgbackrest_env: bool = True,
 ) -> ManagedDeployContext | None:
     """Load ``info.yaml`` + ``credentials.yaml`` and build ``env_add`` for docker compose.
 
@@ -273,6 +274,8 @@ def load_managed_deploy_context(
     ``credentials``, when given, is used in place of decrypting ``credentials.yaml`` (``dk <env>
     render`` passes a marker per key, so nothing is decrypted). ``register_host_key=False``
     skips adding ``docker_host`` to ``~/.ssh/known_hosts``, for callers that never connect.
+    ``pgbackrest_env=False`` skips the opted-in project's ``PGBACKREST_*`` variables and secret
+    sources (#149), for callers that build the context from markers and never run compose.
     """
     repo_root = config.repo_root
     deploy_dir = config.deploy_envs_dir / env_name
@@ -519,10 +522,14 @@ def load_managed_deploy_context(
         raise
 
     # The one place every compose path's env is built (#149): variables and secret sources for an
-    # opted-in project, nothing for one that isn't.
-    from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
+    # opted-in project, nothing for one that isn't. Not for a context built from credential
+    # markers (`dk <env> render`, `fetch media` pass pgbackrest_env=False): those never run compose with these variables, and
+    # a marker-derived value would land in the render's settings, where the render maps the
+    # pgBackRest credentials itself.
+    if pgbackrest_env:
+        from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
 
-    apply_pgbackrest_env_from_compose(config, compose_file, env_add)
+        apply_pgbackrest_env_from_compose(config, compose_file, env_add)
 
     return ManagedDeployContext(
         env_name=env_name,

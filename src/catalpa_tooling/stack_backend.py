@@ -522,7 +522,7 @@ def backend_for(config: ProjectConfig, env_name: str, *, secrets: bool = True) -
             markers = credential_markers(config, env_name)
         except RenderError as exc:
             raise BackendError(f"{env_name}: {exc}") from None
-        ctx = load_managed_deploy_context(config, env_name, credentials=markers)
+        ctx = load_managed_deploy_context(config, env_name, credentials=markers, pgbackrest_env=False)
     if ctx is None:  # it has printed why
         hint = (
             ""
