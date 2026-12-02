@@ -124,12 +124,23 @@ not container variables. Two things change: it must define every declared secret
 when off), and `check`'s rule ("resolve without this credential and expect compose to refuse",
 `required_secret_problems`) no longer works, because `config` doesn't refuse for a missing
 secret source (tested). Slice 5 adds `declared_secret_problems` next to it (`fcos/render.py`),
-run by `dk <env> check` on compose envs with `render: true`: it parses `docker compose config --format json`
+run by `dk <env> check` on compose envs with `render: true` and, as a preflight, by `dk <env> up`
+on every compose env (below): it parses `docker compose config --format json`
 (interpolated, so a source named `${X}` is known; a `file:` source is ignored) and requires every
 `secrets.*.environment` name to be defined in the environment dk gives compose, empty allowed (how an
 optional secret is off). It needs no daemon and no image pulls, so `up --dry-run` isn't used. Two
 things the build found: `config` drops a top-level secret that no service uses, so only used secrets
-are checked; and `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt, because dk defines them (empty when off).
+are checked; and in `check`, `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt, because dk defines them
+(empty when off) only when it runs compose, not in the marker env `check` resolves with.
+
+**The `up` preflight (plain compose envs).** Bero prod is plain compose: no `render: true`, so no
+`check`. `dk <env> up` (also bare `dk <env>`, `dk dev`, `up -d`) therefore runs the same probe first,
+before volumes, builds or `docker compose up`, with the real env: decrypted credentials, slice 1's
+defaults for the pgBackRest sources (so no exemption is needed there), over the operator's own
+environment, which compose also reads. An unset source exits 1 with the `check` message and starts
+nothing; a real `up` would exit 1 too, but with the container created and not started. Only `up` is
+covered (it is what creates a stack's containers); `run`, `restart` and the `db`/`files` commands that
+start the db are not. A project with no secrets, or a compose file that doesn't resolve, sees nothing.
 The old rule stays for projects that still use `${KEY:?}`. Quadlet renders reject `secrets:` altogether
 today. `required_secret_problems` lives in `fcos/render.py`, where rendered hosts use it too.
 
