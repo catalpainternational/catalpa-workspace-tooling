@@ -7,7 +7,11 @@ import sys
 
 import yaml
 
-from catalpa_tooling.compose_render.render import generated_dir, render_compose_env
+from catalpa_tooling.compose_render.render import (
+    declared_secret_problems_for_env,
+    generated_dir,
+    render_compose_env,
+)
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.fcos.host import HostError
 from catalpa_tooling.fcos.render import RenderError, compare_render, write_render
@@ -48,7 +52,13 @@ def handle(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int:
             print(f"dk {env_name} {command}: not touching the host until the render is committed.", file=sys.stderr)
         return 1
     if command == "check":
-        print(f"{rel}: matches a fresh render.", file=sys.stderr)
+        problems = declared_secret_problems_for_env(config, env_name)
+        if problems:
+            print("compose secrets whose source variable is not defined:", file=sys.stderr)
+            for p in problems:
+                print(f"  - {p}", file=sys.stderr)
+            return 1
+        print(f"{rel}: matches a fresh render; every declared secret has a source.", file=sys.stderr)
         return 0
     try:
         return _host_command(ns, config, env_name, command, gen_dir)

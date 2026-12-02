@@ -24,6 +24,7 @@ from catalpa_tooling.fcos.quadlets import (
     qualify_image,
 )
 from catalpa_tooling.fcos.render import (
+    declared_secret_problems,
     RenderError,
     compare_render,
     render_env,
@@ -620,3 +621,53 @@ def test_runtime_decides_how_a_host_is_set_up() -> None:
             runtime_of({"runtime": "quadlet", key: "x"})
     with pytest.raises(FcosConfigError, match="add `runtime: quadlet`"):
         runtime_of({"fcos": {"user": "deploy"}})
+
+
+# --- declared compose secrets (#149 slice 5) ---------------------------------------------------
+
+
+def _declared(secrets: dict, env: dict[str, str]) -> list[str]:
+    config = load_project_config(FIXTURES / "site")
+    return declared_secret_problems(
+        config, "compose.yml", env, resolver=lambda _root, _file, _env: {"secrets": secrets}
+    )
+
+
+def test_declared_secret_unset_is_refused_with_what_to_do() -> None:
+    (problem,) = _declared({"tok": {"environment": "TOK_SRC"}}, {"OTHER": "x"})
+    assert problem.startswith("secret tok: its source variable TOK_SRC is not defined")
+    assert "define TOK_SRC" in problem and "let dk define it" in problem
+
+
+def test_declared_secret_empty_or_defined_is_accepted() -> None:
+    secrets = {"a": {"environment": "A_SRC"}, "b": {"environment": "B_SRC"}}
+    assert _declared(secrets, {"A_SRC": "", "B_SRC": SECRET_MARK.format(key="B_SRC")}) == []
+
+
+def test_file_sourced_secret_is_ignored() -> None:
+    assert _declared({"f": {"file": "./nowhere"}}, {}) == []
+
+
+def test_no_secrets_declared_adds_no_problems() -> None:
+    config = load_project_config(FIXTURES / "site")
+    assert declared_secret_problems(config, "compose.yml", {}, resolver=lambda *a: {"services": {}}) == []
+
+
+def test_pgbackrest_sources_are_dks_to_define() -> None:
+    secrets = {"k": {"environment": "PGBR_S3_WRITE_KEY"}, "s": {"environment": "PGBR_S3_WRITE_SECRET"}}
+    assert _declared(secrets, {}) == []
+
+
+@needs_compose
+def test_old_style_check_still_works_next_to_declared_secrets(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    shutil.copytree(FIXTURES / "site", root, ignore=shutil.ignore_patterns("expected"))
+    compose = root / "compose.yml"
+    text = compose.read_text(encoding="utf-8").replace(
+        "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}", "${POSTGRES_PASSWORD:-}"
+    )
+    compose.write_text(text, encoding="utf-8")
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter(_ENTRYPOINTS["site"]))
+    assert [p.split(":", 1)[0] for p in required_secret_problems(config, render)] == ["POSTGRES_PASSWORD"]
+    assert declared_secret_problems(config, render.compose_file, render.env) == []
