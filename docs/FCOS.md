@@ -179,8 +179,11 @@ deploys have the same exposure unless the db service sets `init: true`.
 A render never decrypts, so the repository settings can't go into pgBackRest's config as they
 do on compose hosts. Instead, every `pgbr_s3_write_*` key reaches `db` as a Podman secret in
 the variable pgBackRest reads: `PGBACKREST_REPO1_S3_BUCKET`, `PGBACKREST_REPO1_PATH`,
-`PGBACKREST_STANZA`, and so on. Every `restic_write_*` key reaches the restic container as
-`RESTIC_REPOSITORY`, `AWS_ACCESS_KEY_ID`, and so on.
+`PGBACKREST_STANZA`, and so on. restic's secrets are files, not variables (#149 Q4): the password and the
+repository are mounted (`RESTIC_PASSWORD_FILE`, `RESTIC_REPOSITORY_FILE`), and the two S3 keys are
+built by `secrets push` into one AWS credentials file (the Podman secret `restic_write_aws_credentials`,
+`AWS_SHARED_CREDENTIALS_FILE`), so rotating either key is a `secrets push`. Only the region stays a
+variable. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q4-status-built-hand-test-pending).
 
 The generated files therefore hold only tuning:
 
@@ -198,7 +201,7 @@ out is compose `secrets:` sourced from `environment: NAME`, which the render tur
 same credential used as a variable and as a file is one Podman secret. An optional secret is absent
 from `credentials.yaml` and defined empty in `info.yaml` `env:`: it is not mounted. A `file:` source,
 or any source that is neither a credential nor defined empty, stops the render. Credentials that
-aren't compose secrets stay `type=env`, as do dk's own (pgBackRest, restic, Zabbix) until slices Q3 to Q5.
+aren't compose secrets stay `type=env`, as do dk's own (pgBackRest, Zabbix) until slices Q3 and Q5; restic's are files (Q4).
 Status, what is untested on a real host and the plan: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos) (#149).
 
 - **pgBackRest** runs inside `db`. `<stem>@.service` runs `podman exec … pgbackrest backup

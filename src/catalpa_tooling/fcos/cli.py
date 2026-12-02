@@ -564,7 +564,7 @@ def _provision(ns, config, env_name, c, target, *, dry_run: bool) -> int:
         user_units, system_units = h.stack_units(c)
         print(
             f"dry-run: on {target.address}: check the files match, push "
-            f"{len(c.manifest.get('secrets') or {})} secrets and "
+            f"{len(c.manifest.get('secrets') or {}) + len(c.manifest.get('composed_secrets') or {})} secrets and "
             f"{len(c.manifest.get('system_secrets') or {})} system secrets, pull the images"
             + (
                 f" ({'stored login' if c.manifest.get('auto_update') else 'a login for this pull only'}: "

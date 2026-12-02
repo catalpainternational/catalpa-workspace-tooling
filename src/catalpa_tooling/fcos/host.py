@@ -266,7 +266,7 @@ def parse_state(out: str) -> HostState:
 
 def read_host(host: Host, c: Committed) -> HostState:
     state = parse_state(host.root_script(state_script(c)))
-    if c.manifest.get("secrets"):
+    if c.manifest.get("secrets") or c.manifest.get("composed_secrets"):
         out = host.ssh(c.user, "podman secret ls --format '{{.Name}}'").stdout.decode()
         state.secrets = {s.strip() for s in out.splitlines() if s.strip()}
     return state
@@ -383,7 +383,7 @@ def make_plan(c: Committed, state: HostState) -> Plan:
     p.stray_keys = sorted(state.key_files - rendered)
     p.masks = [u for u in c.masked_units if state.links.get(_unit_path(u)) != "/dev/null"]
 
-    want = set(c.manifest.get("secrets") or {})
+    want = set(c.manifest.get("secrets") or {}) | set(c.manifest.get("composed_secrets") or {})
     p.secrets_missing = sorted(want - state.secrets)
     p.secrets_extra = sorted(state.secrets - want)
     want_sys = set(c.manifest.get("system_secrets") or {})
@@ -634,6 +634,8 @@ def secret_values(
     by_key = {str(k).upper(): v for k, v in credentials.items() if k != "sops"}
     wanted = [(n, k, False) for n, k in sorted((c.manifest.get("secrets") or {}).items())]
     wanted += [(n, k, True) for n, k in sorted((c.manifest.get("system_secrets") or {}).items())]
+    composed = c.manifest.get("composed_secrets") or {}
+    wanted += [(n, "", False) for n in sorted(composed)]
     if names:
         unknown = sorted(set(names) - {n for n, _k, _s in wanted})
         if unknown:
@@ -641,6 +643,13 @@ def secret_values(
         wanted = [w for w in wanted if w[0] in names]
     out, problems = [], []
     for name, key, system in wanted:
+        if name in composed:
+            value, problem = compose_secret(name, composed[name], by_key)
+            if problem:
+                problems.append(problem)
+            else:
+                out.append((name, value, system))
+            continue
         value = by_key.get(key.upper())
         if value is None or isinstance(value, dict | list):
             problems.append(f"{name}: credentials.yaml has no {key.lower()}{_makes(key)}")
@@ -654,6 +663,32 @@ def secret_values(
         else:
             out.append((name, str(value), system))
     return out, problems
+
+
+def compose_secret(name: str, spec: dict, by_key: dict) -> tuple[str, str]:
+    """(value, problem) for a derived secret: ``spec`` is the manifest's ``composed_secrets``
+    entry, ``{"format": "aws-credentials", "from": {field: credential key}}``. The credentials
+    file for restic's S3 keys is built here, from the keys in ``credentials.yaml``, so the
+    next ``secrets push`` refreshes it when either one is rotated."""
+    from catalpa_tooling.fcos.backups import AWS_CREDENTIALS_FORMAT, aws_credentials_file
+
+    if spec.get("format") != AWS_CREDENTIALS_FORMAT:
+        return "", f"{name}: unknown composed secret format {spec.get('format')!r}"
+    fields, problems = {}, []
+    for field, key in sorted((spec.get("from") or {}).items()):
+        value = by_key.get(key.upper())
+        if value is None or isinstance(value, dict | list):
+            problems.append(f"credentials.yaml has no {key.lower()}{_makes(key)}")
+        elif str(value) == "":
+            problems.append(f"{key.lower()} is present but empty in credentials.yaml")
+        else:
+            fields[field] = str(value)
+    if problems:
+        return "", f"{name} (built from {', '.join(k.lower() for k in spec['from'].values())}): " + "; ".join(problems)
+    try:
+        return aws_credentials_file(fields), ""
+    except ValueError as exc:
+        return "", f"{name}: {exc}"
 
 
 #: Credentials dk makes itself: which command, by prefix.

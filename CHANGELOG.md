@@ -7,6 +7,15 @@
   `ZBX_TLSPSKFILE`, instead of a `type=env` secret that `/proc/<pid>/environ` showed (for the credential form; a literal `ZBX_TLSPSK` in `info.yaml` `env:` is still an `Environment=` line, so keep the PSK in `credentials.yaml`). Setting `ZBX_TLSPSKFILE` yourself next to a credential PSK fails the render. The identity stays an
   env secret; `system_secrets` is unchanged. Hosts running the old unit: `apply` rewrites it and restarts the
   agent, no secret change needed. Untested on a real host.
+- **restic on quadlet (Fedora CoreOS) hosts gets its secrets as files, not environment variables (#149, slice
+  Q4).** The backup unit, `backup-status.sh` and read mode's restore container mount the repository password
+  and repository (`RESTIC_PASSWORD_FILE`, `RESTIC_REPOSITORY_FILE`) and an AWS credentials file for the S3 keys
+  (`AWS_SHARED_CREDENTIALS_FILE`), `mode=0400`; only the region stays a variable. The credentials file is a
+  *derived* secret: the manifest's new `composed_secrets` entry says `secrets push` builds it from
+  `restic_write_s3_access_key_id` and `restic_write_s3_secret_access_key`, so rotating either one and pushing
+  refreshes it (the two keys are no longer Podman secrets of their own). Renders without restic are
+  byte-identical. An existing host: `render`, commit, `secrets push`, then `apply`; remove the old
+  `restic_write_s3_*` Podman secrets by hand (`diff` lists them as extra). Untested on a real host.
 - **Every host `dk <env> host create` builds has the same docker group ID, so `zabbix_docker_group_gid` is no longer a per-host value (#272; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).**
   The bundled cloud-config now runs `groupadd --system --gid 900 docker` before it installs Docker, whose
   package keeps a `docker` group that already exists (its postinst only creates one when `getent group

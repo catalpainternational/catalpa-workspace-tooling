@@ -63,8 +63,15 @@ def ensure_backup_credentials(
     after = _flat(read_credentials())
     changed = {k for k, v in after.items() if _flat(before).get(k) != v}
     c = b.committed
-    names = sorted(n for n, key in (c.manifest.get("secrets") or {}).items() if key.upper() in changed)
-    rendered = {key.upper() for key in (c.manifest.get("secrets") or {}).values()}
+    secrets = c.manifest.get("secrets") or {}
+    composed = c.manifest.get("composed_secrets") or {}
+    composed_keys = {key.upper() for spec in composed.values() for key in spec["from"].values()}
+    # A derived secret (restic's AWS credentials file) is replaced when ANY of its credentials changed.
+    names = sorted(
+        {n for n, key in secrets.items() if key.upper() in changed}
+        | {n for n, spec in composed.items() if {k.upper() for k in spec["from"].values()} & changed}
+    )
+    rendered = {key.upper() for key in secrets.values()} | composed_keys
     if changed - rendered:
         # The committed render predates `backups:` (or these optional keys): render again.
         print(

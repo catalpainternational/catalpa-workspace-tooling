@@ -203,7 +203,10 @@ def test_files_commands(swlt) -> None:
     # The one-off container is the backup unit's: image, ID range, secrets, mounts.
     assert cmd[-2].startswith("docker.io/restic/restic:")
     assert "--uidmap" in cmd and "--secret" in cmd and "-v" in cmd
-    assert "restic_write_password,type=env,target=RESTIC_PASSWORD" in cmd
+    # The password is a file (#149), not an environment variable.
+    assert "restic_write_password,type=mount,target=/run/secrets/restic_password,mode=0400" in cmd
+    assert "RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in cmd
+    assert not any("type=env" in a and "restic_write_password" in a for a in cmd)
     assert not any(a.startswith("backup") for a in cmd)  # not the unit's Exec=
 
 

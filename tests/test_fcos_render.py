@@ -8,6 +8,7 @@ Golden renders of three synthetic projects shaped like catalpa-site, the Bero fa
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -401,9 +402,90 @@ def test_backup_repository_settings_are_secrets_not_files() -> None:
     assert not [o for o in options if o.startswith(("repo1-s3-", "repo1-path", "stanza"))]
     assert "archive_command = 'pgbackrest archive-push %p'" in render.files["backup/postgres-archive.conf"]
     restic = render.files["quadlets/bero_shape-restic-files-backup.container"]
-    assert "Secret=restic_write_repository,type=env,target=RESTIC_REPOSITORY" in restic
+    assert "Secret=restic_write_repository,type=mount,target=/run/secrets/restic_repository,mode=0400" in restic
     # restic runs in the range of the services that write the media.
     assert "UIDMap=0:10000:5000" in restic
+
+
+@needs_compose
+def test_restic_secrets_are_files_not_environment() -> None:
+    """#149 Q4: no restic credential reaches the unit's environment, only the files' paths and
+    the (non-secret) region; the manifest lists every secret, the S3 keys as one composed one."""
+    _config, render = _render("bero")
+    unit = render.files["quadlets/bero_shape-restic-files-backup.container"]
+    lines = unit.splitlines()
+    assert "Secret=restic_write_password,type=mount,target=/run/secrets/restic_password,mode=0400" in lines
+    assert "Environment=RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in lines
+    assert "Secret=restic_write_repository,type=mount,target=/run/secrets/restic_repository,mode=0400" in lines
+    assert "Environment=RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository" in lines
+    assert "Secret=restic_write_aws_credentials,type=mount,target=/run/secrets/aws_credentials,mode=0400" in lines
+    assert "Environment=AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws_credentials" in lines
+    env_secrets = [ln for ln in lines if ln.startswith("Secret=") and "type=env" in ln]
+    assert env_secrets == ["Secret=restic_write_s3_default_region,type=env,target=AWS_DEFAULT_REGION"]
+    assert not any("target=RESTIC_" in ln or "AWS_ACCESS_KEY_ID" in ln or "AWS_SECRET_ACCESS_KEY" in ln for ln in lines)
+    manifest = json.loads(render.files["manifest.json"])
+    assert {"restic_write_password", "restic_write_repository", "restic_write_s3_default_region"} <= set(manifest["secrets"])
+    assert "restic_write_s3_access_key_id" not in manifest["secrets"]
+    assert manifest["composed_secrets"] == {
+        "restic_write_aws_credentials": {
+            "format": "aws-credentials",
+            "from": {
+                "aws_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID",
+                "aws_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY",
+            },
+        }
+    }
+    status = render.files["backup/backup-status.sh"]
+    assert "--secret restic_write_aws_credentials,type=mount" in status
+    assert "restic_write_password,type=env" not in status
+
+
+@needs_compose
+def test_restic_without_s3_keys_has_no_composed_secret() -> None:
+    """swlt's restic has a repository and a password and no S3 keys: two files, no credentials file."""
+    _config, render = _render("swlt")
+    unit = render.files["quadlets/swlt-restic-files-backup.container"]
+    assert "type=env" not in unit
+    assert "AWS_SHARED_CREDENTIALS_FILE" not in unit
+    assert "composed_secrets" not in json.loads(render.files["manifest.json"])
+
+
+@needs_compose
+def test_restic_one_s3_key_without_the_other_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    creds = root / "docker" / "envs" / "staging" / "credentials.yaml"
+    creds.write_text("\n".join(ln for ln in creds.read_text().splitlines() if not ln.startswith("restic_write_s3_secret")) + "\n")
+    with pytest.raises(RenderError, match="the S3 keys are one credentials file and need both"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+@needs_compose
+@pytest.mark.parametrize("backups", ["[db, files]", "[files]"])
+def test_restic_monitoring_does_not_depend_on_the_region_credential(tmp_path: Path, backups: str) -> None:
+    """With monitoring on and no `restic_write_s3_default_region` (nothing left in `plan.restic`
+    that is a type=env secret), restic is still monitored: UserParameter and alias, the monitor
+    directory mount and its tmpfiles entry, next to the status script that writes there."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    env_dir = root / "docker" / "envs" / "staging"
+    creds = env_dir / "credentials.yaml"
+    lines = [ln for ln in creds.read_text().splitlines() if not ln.startswith("restic_write_s3_default_region")]
+    if backups == "[files]":
+        lines = [ln for ln in lines if not ln.startswith("pgbr_s3_write")]
+    creds.write_text("\n".join(lines) + "\n")
+    info = env_dir / "info.yaml"
+    info.write_text(info.read_text().replace("backups: [db, files]", f"backups: {backups}"))
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    files = render.files
+    params = files["monitoring/zabbix-userparams.conf"]
+    assert "restic.snapshots" in params
+    assert "Alias=backup.status.restic.mtime:vfs.file.time[/var/lib/bero_shape-monitor/restic-snapshots.json,modify]" in params
+    assert ("pgbackrest.info" in params) == (backups == "[db, files]")
+    assert "Volume=/var/lib/bero_shape-monitor:/var/lib/bero_shape-monitor:ro" in files["quadlets/zabbix-agent2.container"]
+    assert "/var/lib/bero_shape-monitor" in files["monitoring/tmpfiles.conf"]
+    assert "backup/backup-status.sh" in files
+    assert "type=env" not in files["quadlets/bero_shape-restic-files-backup.container"]
 
 
 @needs_compose

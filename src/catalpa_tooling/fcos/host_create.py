@@ -371,7 +371,8 @@ def _restore_plan(c, *, fresh_data: bool, empty: bool) -> str:
     """What happens to the data after provisioning, in a sentence ("Then restore …" when it
     restores)."""
     restore = c.manifest.get("restore") or {}
-    own = any(k.upper().startswith(("PGBR_S3_WRITE_", "RESTIC_WRITE_")) for k in (c.manifest.get("secrets") or {}).values())
+    own_keys = [*(c.manifest.get("secrets") or {}).values(), *(k for spec in (c.manifest.get("composed_secrets") or {}).values() for k in spec["from"].values())]
+    own = any(k.upper().startswith(("PGBR_S3_WRITE_", "RESTIC_WRITE_")) for k in own_keys)
     if not (restore or own):
         return "Nothing to restore from (no backups: or restore_from:): the stack starts empty."
     if not fresh_data:
