@@ -1187,3 +1187,82 @@ def test_a_failed_repository_lookup_is_not_an_empty_repository() -> None:
                 b.restorable()
         else:
             assert b.restorable() == {"db": False, "files": False}
+
+
+_ERR_INFO = b'[{"backup": [], "cipher": "none", "db": [], "name": "main", "status": {"code": 99, "lock": {"backup": {"held": false}, "restore": {"held": false}}, "message": "other"}}]'
+
+
+def _plain_bero_backend(runner):
+    import tempfile
+
+    from catalpa_tooling.fcos import backend
+    from catalpa_tooling.fcos.host import Host
+
+    root = Path(tempfile.mkdtemp()) / "bero"
+    shutil.copytree(FIXTURES / "bero", root)
+    shutil.copytree(root / "expected", root / "docker" / "envs" / "staging" / "generated" / "fcos")
+    info = {"docker_host": "ssh://deploy@h.example/run/user/1001/podman/podman.sock"}
+    b = backend.open_backend(load_project_config(root), "staging", info, runner=runner, register_key=False)
+    b.host = Host(address="h.example", runner=runner)
+    return b
+
+
+def _answers(db: tuple[int, bytes, bytes], files: tuple[int, bytes, bytes] = (0, b"[]", b"")):
+    import subprocess
+
+    def run(argv, *, input=None, tty=False):
+        rc, out, err = db if "pgbackrest" in argv[-1] else files
+        return subprocess.CompletedProcess(argv, rc, out, err)
+
+    return run
+
+
+@needs_compose
+def test_pgbackrest_info_exit_0_with_an_error_status_is_a_failure_not_empty() -> None:
+    """Found by a hand-test: a bad S3 key makes `info` exit 0 with status code 99 and no backups."""
+    from catalpa_tooling.fcos.backend import Usage
+
+    b = _plain_bero_backend(_answers((0, _ERR_INFO, b"")))
+    with pytest.raises(Usage, match=r"status 99 \(other\).*db info.*Not starting an empty volume"):
+        b.restorable()
+
+
+@needs_compose
+@pytest.mark.parametrize(
+    "out",
+    [b"[]", b'[{"backup": [], "name": "main", "status": {"code": 2, "message": "no valid backups"}}]',
+     b'[{"backup": [], "name": "main", "status": {"code": 1, "message": "missing stanza path"}}]'],
+)
+def test_pgbackrest_info_with_nothing_to_restore_is_still_empty(out: bytes) -> None:
+    b = _plain_bero_backend(_answers((0, out, b"")))
+    assert b.restorable()["db"] is False
+
+
+@needs_compose
+def test_pgbackrest_info_with_a_backup_is_restorable() -> None:
+    out = b'[{"backup": [{"label": "x"}], "name": "main", "status": {"code": 0, "message": "ok"}}]'
+    assert _plain_bero_backend(_answers((0, out, b""))).restorable()["db"] is True
+
+
+@needs_compose
+@pytest.mark.parametrize(
+    "rc,err,empty",
+    [
+        (1, b"Fatal: unable to open config file: Stat: Access Denied.\nIs there a repository at the following location?", False),
+        (1, b"Fatal: unable to open config file: 403 Forbidden\nIs there a repository at the following location?", False),
+        (10, b"Fatal: repository does not exist", True),
+        (1, b"Fatal: repository does not exist: unable to open config file", True),
+    ],
+)
+def test_restic_access_denied_is_a_failure_and_a_missing_repository_is_empty(rc: int, err: bytes, empty: bool) -> None:
+    from catalpa_tooling.fcos.backend import Usage
+
+    ok_db = b'[{"backup": [{"label": "x"}], "name": "main", "status": {"code": 0, "message": "ok"}}]'
+    b = _plain_bero_backend(_answers((0, ok_db, b""), (rc, b"", err)))
+    if empty:
+        assert b.restorable() == {"db": True, "files": False}
+    else:
+        from catalpa_tooling.fcos.backend import Usage
+
+        with pytest.raises(Usage, match="restic repository"):
+            b.restorable()
