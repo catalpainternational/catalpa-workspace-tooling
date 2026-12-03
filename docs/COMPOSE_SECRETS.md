@@ -487,6 +487,8 @@ missing credentials, which is the expected state.
 
 (#149 slice 4. The quadlet side is Q4 above; this is the same design on `render: true` Ubuntu hosts.)
 
+**Status: merged (#294) and hand-tested** (2026-12-03, together with slice 3, on an Ubuntu 24.04 droplet and real Spaces; results on #293 and #294). Old build first, then the migration: `apply` refused to restart the agent before `secrets push`; after push and apply `diff` was empty and the old restic env file was gone; `files init`, two backups, `snapshots` and `restore` passed; no `dk-restic-*` container or secrets volume was left after the one-offs; the systemd backup unit and the status script's restic part passed. Not covered: S3 key rotation, the stale-volume sweep and SIGTERM cleanup (unit tests only). The heading below says "not hand-tested"; it is kept so existing links work.
+
 **What changed.** restic's repository, password and S3 keys no longer travel in `restic-files-backup.secret.env`
 and no longer become container environment. `secrets push` writes a root-only directory
 `<config_dir>/restic-secrets/` (mode 0700, owner root), each file 0600:
