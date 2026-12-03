@@ -99,6 +99,8 @@ class FcosSettings:
     subuid_start: int = SUBUID_START
     local_port: int | None = None
     shared_host: str | None = None
+    #: host.yaml's plain-HTTP test registries: the server pulls from them without a login.
+    insecure_registries: tuple[str, ...] = ()
 
     @property
     def home(self) -> str:

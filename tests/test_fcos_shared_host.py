@@ -175,7 +175,9 @@ from tests.test_fcos_render import FIXTURES, _fake_adapter, needs_compose
 HOST_OWNED = ("hostname", "admin_keys", "ssh_authorized_keys")
 
 
-def _site_on_shared_host(tmp_path: Path, *, keep: tuple[str, ...] = (), accounts=None) -> Path:
+def _site_on_shared_host(
+    tmp_path: Path, *, keep: tuple[str, ...] = (), accounts=None, host: dict | None = None, info_overrides: dict | None = None
+) -> Path:
     """The ``site`` fixture's staging env, moved onto a shared server as account ``web``."""
     root = tmp_path / "site"
     shutil.copytree(FIXTURES / "site", root, ignore=shutil.ignore_patterns("expected"))
@@ -183,7 +185,7 @@ def _site_on_shared_host(tmp_path: Path, *, keep: tuple[str, ...] = (), accounts
         {"name": "other", "slot": 1, "project": "nextgen", "env": "staging"},
         {"name": "web", "slot": 6, "project": "site", "env": "staging", "names": ["staging.site.example"]},
     ]
-    _host(tmp_path / "hosts", accounts=accounts) if (tmp_path / "hosts").mkdir() is None else None
+    _host(tmp_path / "hosts", accounts=accounts, **(host or {})) if (tmp_path / "hosts").mkdir() is None else None
     info_path = root / "docker" / "envs" / "staging" / "info.yaml"
     info = yaml.safe_load(info_path.read_text())
     for key in HOST_OWNED:
@@ -191,6 +193,7 @@ def _site_on_shared_host(tmp_path: Path, *, keep: tuple[str, ...] = (), accounts
             info["fcos"].pop(key, None)
     info["host"] = "../hosts/shared-1"
     info["docker_host"] = "ssh://web@shared-1.example/run/user/1006/podman/podman.sock"
+    info.update(info_overrides or {})
     info_path.write_text(yaml.safe_dump(info))
     return root
 
@@ -309,3 +312,28 @@ def test_monitoring_is_refused_on_a_shared_host_until_it_is_built(tmp_path):
 
 def test_image_references_may_have_uppercase_tags(tmp_path):
     assert load_host(_host(tmp_path, edge={"image": "docker.io/library/caddy:2.8-Alpine"})).edge_image.endswith("Alpine")
+
+
+@needs_compose
+def test_a_registry_host_yaml_lists_as_insecure_needs_no_login(tmp_path):
+    """The server's plain test registry has no logins, so a pull from it asks for no token."""
+    from catalpa_tooling.fcos import host as h
+
+    root = _site_on_shared_host(
+        tmp_path,
+        host={"insecure_registries": ["192.168.122.1:5003"]},
+        info_overrides={"image_registry": "192.168.122.1:5003/example"},
+    )
+    manifest = json.loads(render_env(load_project_config(root), "staging", adapter=_fake_adapter()).files["manifest.json"])
+    assert manifest["insecure_registries"] == ["192.168.122.1:5003"]
+    assert any(i.startswith("192.168.122.1:5003/") for i in manifest["images"].values())
+    assert h.private_registries(h.Committed(manifest, {})) == []
+
+
+@needs_compose
+def test_a_registry_host_yaml_does_not_list_still_needs_a_login(tmp_path):
+    from catalpa_tooling.fcos import host as h
+
+    root = _site_on_shared_host(tmp_path, host={"insecure_registries": ["192.168.122.1:5003"]})
+    manifest = json.loads(render_env(load_project_config(root), "staging", adapter=_fake_adapter()).files["manifest.json"])
+    assert h.private_registries(h.Committed(manifest, {})) == ["ghcr.io"]

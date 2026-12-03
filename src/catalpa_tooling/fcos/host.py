@@ -803,12 +803,14 @@ def compile_ignition(gen_dir: Path, *, runner: Runner = run) -> bytes:
 
 
 def private_registries(c: Committed) -> list[str]:
-    """Registries the account's images come from that aren't Docker Hub (which needs no login
-    for public images)."""
+    """Registries the account's images come from that need a login: not Docker Hub (public
+    images need none), and not a plain-HTTP test registry the shared server's host.yaml lists
+    under ``insecure_registries`` (it has no logins)."""
+    open_registries = set(c.manifest.get("insecure_registries") or ())
     regs = set()
     for image in (c.manifest.get("images") or {}).values():
         first = image.split("/", 1)[0]
-        if "." in first and first != "docker.io":
+        if "." in first and first != "docker.io" and first not in open_registries:
             regs.add(first)
     return sorted(regs)
 

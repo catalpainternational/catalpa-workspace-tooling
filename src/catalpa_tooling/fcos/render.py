@@ -409,6 +409,8 @@ def render_env(
     )
     if shared:
         manifest["host"] = settings.shared_host
+        if settings.insecure_registries:
+            manifest["insecure_registries"] = list(settings.insecure_registries)
         manifest["links"] = links
     if plan.composed:
         manifest["composed_secrets"] = dict(sorted(plan.composed.items()))
@@ -478,6 +480,7 @@ def on_shared_host(config: ProjectConfig, env_name: str, info: dict, settings: F
         subuid_start=a.subuid_start,
         local_port=a.port(),
         shared_host=host.name,
+        insecure_registries=host.insecure_registries,
         hostname=host.hostname,
         timezone=host.timezone,
         update_window=host.update_window,
