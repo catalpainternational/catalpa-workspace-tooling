@@ -140,6 +140,9 @@
   "system_secrets": {},
   "timers": [],
   "host": "shared-1",
+  "insecure_registries": [
+    "10.0.2.2:15000"
+  ],
   "links": {
     "/var/home/deploy/.config/systemd/user/sockets.target.wants/caddy.socket": "../caddy.socket"
   }

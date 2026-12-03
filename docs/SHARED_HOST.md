@@ -29,7 +29,7 @@ accounts:
   `blue` and `green`. `project` is the project's tooling.yaml name; `env` its env's name.
 - `names` are what the edge serves: a plain env's account, or a site's `site` account.
 - A key line may start `cert-authority` (an SSH CA for that login).
-- `insecure_registries: [host:port]` only for a test registry (the VM's).
+- `insecure_registries: [host:port]` only for a test registry (the VM's); dk asks no login to pull from it.
 
 Then:
 

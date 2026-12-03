@@ -140,6 +140,9 @@
   "system_secrets": {},
   "timers": [],
   "host": "cwt-shared",
+  "insecure_registries": [
+    "192.168.122.1:5003"
+  ],
   "links": {
     "/var/home/notes/.config/systemd/user/sockets.target.wants/caddy.socket": "../caddy.socket"
   }
