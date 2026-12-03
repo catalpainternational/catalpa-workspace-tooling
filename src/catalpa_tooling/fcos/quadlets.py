@@ -705,6 +705,21 @@ def _compose_secret_mounts(
                         problems.append(f"{where}: secret `{key}`: {opt} {val!r} is not a number")
                     line += f",{opt}={val}"
             mode = spec.get("mode")
+            from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
+
+            if cred.upper() in SECRET_SOURCES:
+                # pgBackRest's S3 key and secret (#149 Q5): root-only unless the project says
+                # otherwise (uid/gid/mode, for an entrypoint that runs unprivileged), never
+                # world-readable. Podman's default would be 0444.
+                if mode in (None, ""):
+                    mode = "0400"
+                else:
+                    bits = f"{mode:04o}" if isinstance(mode, int) else str(mode)
+                    if re.fullmatch(r"[0-7]{3,4}", bits) and int(bits, 8) & 0o007:
+                        problems.append(
+                            f"{where}: secret `{key}`: mode {bits} is readable by everyone; "
+                            "pgBackRest's S3 credentials must not be (use 0400, or 0440 with a gid)"
+                        )
             if mode not in (None, ""):
                 text = f"{mode:04o}" if isinstance(mode, int) else str(mode)
                 if not re.fullmatch(r"[0-7]{3,4}", text):

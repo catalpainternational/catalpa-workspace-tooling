@@ -26,7 +26,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | # | Slice | State |
 |---|---|---|
 | 1 | pgBackRest as `PGBACKREST_*` env, additive (dk) | merged (#275; follow-up #278 stopped empty `PGBR_S3_WRITE_*` defaults counting as credentials) |
-| 2 | Delete the pgBackRest conf volumes and their code (dk) | **not started.** The risky one for existing hosts: recreate downtime, stale volumes |
+| 2 | Remove the pgBackRest conf volumes and their code (dk) | **split into three, planned 2026-12-03.** `pgbackrest_volume_config.py` (1,800 lines) mixes the conf-volume code (A, to delete), generic stack-volume helpers other modules import (B, to keep) and pgBackRest operations that read the volume (C, which need another source for credentials). **2-pre:** move B into its own module, no behaviour change (in progress, branch `chore/149-split-stack-volumes`). **2a (required):** for an opted-in project the group-C one-offs (`stanza-create --no-online`, the repository probe, `verify`, and `restore` via `compose run --entrypoint`) get credentials through the `pgbackrest-secret-conf` helper that the image provides: contract in [PGBACKREST_ENV.md](PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1), which also lets Q5's refused quadlet one-offs work; depends on Bero slice 6. **2b (deferred to 2.x, decided 2026-12-03; not part of 2.0.0):** delete group A and port about 51 test references once every compose project has migrated. Not needed for the security goal: the S3 key in the conf volume is a file, not an environment variable. Risks for 2b: `db restore`, a recreate of a real `db`, two sources of `archive_command`, a changed stanza name breaking the backup chain, stale volumes left on hosts |
 | 3 | Zabbix PSK as a file on compose hosts (dk) | not started (the quadlet one is Q3, below) |
 | 4 | restic secrets as files on compose hosts (dk) | not started (the quadlet one is Q4, below) |
 | 5 | `check` probe for declared secrets | merged (#276 for rendered compose hosts, #277 preflight on `dk <env> up` for plain compose) |
@@ -42,7 +42,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | Q2 | `check` and `secrets push` for compose secrets | merged (#283), hand-tested |
 | Q3 | Zabbix agent PSK as a mounted file | merged (#284), hand-tested together with Q4 |
 | Q4 | restic as files; `secrets push` composes the AWS credentials file | merged (#286), hand-tested |
-| Q5 | pgBackRest S3 key and secret as files | in progress when this was written: look for a PR from branch `feat/149-quadlet-secrets-q5`. dk side only; end-to-end proof needs Bero slice 6 |
+| Q5 | pgBackRest S3 key and secret as files | merged ([#289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289)); the `restorable()` change hand-tested on a droplet, the opt-in itself not (no image reads the files yet). dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; `db restore`, `restore` and `host create`'s restore check are refused for an opted-in env until the image gives the one-offs (which skip its entrypoint) a way to read the files. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-partly-hand-tested) |
 
 ## Decisions already made
 
@@ -62,6 +62,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 - The Zabbix server accepting the PSK and showing the host available (needs server-side host rules); a real Postgres or Django reading a mounted file under the quadlet ID-range map (Bero doesn't read files yet).
 - Read-mode restic restore (`restic_read_*`, `restore_from`) with the new units; migrating an existing host from the old unit (push the new secret before `apply`); a non-S3 restic repository.
 - Compose slices 2 to 4 (above), and the compose-hosted Zabbix PSK and restic secrets, which still travel in `*.secret.env` files that become container environment.
+- **Decisions on slice 2.** **Decided (2026-12-03):** 2b, deleting the conf-volume code, is not required for 2.0.0: 2-pre and 2a ship in 2.0, and the deletion waits for 2.x, once Bero and the other compose projects have migrated. **Decided (2026-12-03):** the one-offs get their credentials from the `pgbackrest-secret-conf` helper in the `db` image (contract and tested reference script in [PGBACKREST_ENV.md](PGBACKREST_ENV.md)), not from a dk wrapper that exports the files into the one-off's environment. **Not decided yet:** who writes the helper into the Bero image: it is part of Bero slice 6, which gates 2a hand-tests and the quadlet one-offs that Q5 refuses.
 - #287 (restic region and repository needn't be credentials) is in the backlog, not for 2.0. #279 (stale text) is not scoped.
 - Tooling 2.0 scope is #144, #149, #241 and the #271 regression (its fix, #273, is merged; the issue is still open because PRs into `dev-2.0` don't auto-close issues); #210 is the draft PR of `dev-2.0` into `main` and conflicts with `main`: do it last.
 
@@ -96,4 +97,6 @@ A compose (Ubuntu) host is the same idea with a `render: true` env, the `digital
 - `restic_read_*` / `pgbr_s3_read_*` credentials without `restore_from` are refused by `check`.
 - `direnv` may run `uv sync` and put the pinned release back over an editable install: pin `pyproject.toml` on the throwaway branch instead.
 - A heredoc pasted into a terminal can break (zsh parse errors): have the agent write the file, or use a single-line `printf`.
-- In zsh, `path` is tied to `PATH`: never use it as a loop variable.
+- In zsh, `path` is tied to `PATH`: never use it as a loop variable. In zsh `$B:src` is a modifier, not `$B` followed by `:src`: write `${B}:src`.
+- `pgbackrest info` exits 0 when it cannot reach the repository (bad key, 403) and reports the failure only inside its output (`--output=json`: a stanza with `status.code` 99 and no backups; text: `status: error (other)`). Never judge success by the exit code. `dk <env> db info` has the same exit-0 behaviour. Also, `podman exec db pgbackrest …` must run `--user postgres`: pgBackRest refuses to run as root.
+- Unit tests that mock a command's output can't see this class of bug: a hand-test on a host found it (Q5, #289). When a change depends on what an external command prints or returns, capture the real output once and put it in a test.

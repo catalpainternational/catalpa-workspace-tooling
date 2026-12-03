@@ -26,7 +26,10 @@ in the unit's env files.
 
 A rendered quadlet host doesn't use volumes for this. It passes every `pgbr_s3_write_*`
 credential to `db` as the matching `PGBACKREST_*` variable (a Podman secret) and keeps only tuning
-in two files (`fcos/backups.py`). That path has run backups, a restore and a cutover rehearsal.
+in two files (`fcos/backups.py`). That path has run backups, a restore and a cutover rehearsal. A project that
+declares the S3 key and secret as compose `secrets:` (the slice 1 opt-in below) gets those two as mounted files
+instead (#149 Q5; [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-partly-hand-tested)); every other
+`pgbr_s3_write_*` stays a `type=env` secret.
 
 ## Why files were needed on compose (and why they may not be now)
 
@@ -83,7 +86,8 @@ environment). So one compose file serves an env with backups and one without, wi
 1. writes `wal_level = replica`, `archive_mode = on`, `archive_command = 'pgbackrest archive-push %p'`
    into `/etc/postgresql/conf.d` inside the container;
 2. writes `/etc/pgbackrest/conf.d/10-secret.conf` (mode 0600, owner postgres) with
-   `repo1-s3-key` and `repo1-s3-key-secret`, read from `/run/secrets/`;
+   `repo1-s3-key` and `repo1-s3-key-secret`, read from `/run/secrets/`, by calling the helper
+   `pgbackrest-secret-conf --optional` (see "One-off containers" below: dk's one-offs need the same step);
 3. ~~exports `PGBACKREST_PG1_PATH` from `PGDATA`~~ (**changed after the spike**: a variable an entrypoint
    exports is invisible to `docker exec`, so `pgbackrest stanza-create`, `backup` and `info` run by
    exec failed with `requires option: pg1-path`. Put `PGBACKREST_PG1_PATH` in the `db` service's
@@ -92,9 +96,11 @@ environment). So one compose file serves an env with backups and one without, wi
 The secrets are written to a **config file**, not exported as variables, on purpose: the backup units
 and the Zabbix item run `docker exec db pgbackrest …`, and `docker exec` starts from the container's
 configured environment, not from variables an entrypoint exported afterwards. A file under
-`conf.d` is read by every `pgbackrest` process however it is started (`archive_command`,
-`exec`, a one-off). The file lives in the container's writable layer, not in a volume, and is
-rewritten on each start. The two named volumes go away. The image's own
+`conf.d` is read by every `pgbackrest` process **of that container**, however it is started
+(`archive_command`, `exec`). A one-off container is a *new* container: its writable layer has no
+such file, so it must write it first (the helper below). The file lives in the container's writable
+layer, not in a volume, and is rewritten on each start. (An earlier version of this paragraph said a
+one-off reads it too; that holds only if the one-off runs the entrypoint or the helper.) The two named volumes go away. The image's own
 `/etc/pgbackrest/pgbackrest.conf` keeps the paths it already sets (lock, log, spool, CA bundle).
 
 **dk (all-tooling path).** dk maps `info.yaml` tuning and the non-secret credentials to the same
@@ -112,6 +118,77 @@ to match it.
 **Read mode (`restore_from`).** Unchanged in spirit: `db` never gets the read keys. The restore's
 one-off container gets them as `PGBACKREST_*`, as the quadlet render's `restore_spec` already
 does, instead of a conf volume.
+
+### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
+
+Status: **adopted by the maintainer (2026-12-03)** as the way dk's one-offs get the S3 credentials, over the
+alternative of a dk wrapper (below). The reference script is tested (below) but is **not in any image yet**:
+putting it in the Bero `db` image is part of Bero slice 6, which is not built, and who writes it there is
+still to be settled. It is the contract that slice 2a of #149 (dk's one-offs on compose hosts) and the
+quadlet one-offs refused by Q5 (`db restore`, the restore check) wait for.
+
+**Why.** Everything dk starts with `docker run` / `podman run` / `compose run --entrypoint …` is a new
+container with no conf file, and `--entrypoint` skips the image's entrypoint, so the S3 key and secret that
+are mounted as files under `/run/secrets` are never turned into pgBackRest config. Today those one-offs
+get their settings from the conf volume (`stanza-create --no-online`, the repository probe, the `verify`
+preflight, `restore`); with the volume gone they need another source. The helper is that source, and
+the entrypoint's step 2 is the same code, so there is one place that knows the file format.
+
+**Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. Reference implementation (POSIX
+`sh`, 57 lines, no dependency but `gosu`, which the official `postgres` image ships):
+[`pgbackrest-secret-conf/pgbackrest-secret-conf`](pgbackrest-secret-conf/pgbackrest-secret-conf).
+
+```
+pgbackrest-secret-conf [--key-file PATH] [--secret-file PATH] [--user NAME] [--optional] [--] [CMD [ARG…]]
+pgbackrest-secret-conf --version          # prints the contract version: 1
+```
+
+| Part | Contract |
+|---|---|
+| Inputs | the two secret files, default `/run/secrets/pgbackrest_s3_key` and `/run/secrets/pgbackrest_s3_key_secret` (the names in the compose example above); `--key-file` / `--secret-file` override them, so dk can pass the targets from the project's resolved compose when it uses other names |
+| Output | `/etc/pgbackrest/conf.d/10-secret.conf` (`$PGBR_CONF_DIR` overrides the directory, for tests): `[global]`, `repo1-s3-key=…`, `repo1-s3-key-secret=…`; mode 0600, owned by `--user` when given; written to a temporary file and renamed, so a reader never sees a half-written file; rewritten on every call (a rotated secret takes effect on the next call) |
+| Privilege | **run as root** (the default for a one-off with no `--user`): the secret files may be root-only `0400` (the quadlet default of Q5), which `postgres` cannot read. With `--user NAME` the file is chowned to that user and `CMD` is run as that user through `gosu`, which is what pgBackRest needs (it refuses to run as root) |
+| `CMD` | exec'd after the file is written; its exit status is the helper's. No secret is in its arguments or environment: the values are only in the file. With no `CMD` the helper just writes the file |
+| `--optional` | when **neither** secret file exists, write nothing and carry on (an env without backups, which is what the entrypoint needs); when only one exists it is still an error |
+| Exit codes | `0` ok; `64` usage; `65` a secret file missing, empty, unreadable by the caller, or a value containing a line break; `66` the conf file cannot be written. A message names the file, never a value |
+
+**Who calls it.**
+
+1. The image entrypoint, where its step 2 is, when `PGBACKREST_STANZA` is set:
+   `pgbackrest-secret-conf --optional --user postgres`.
+2. dk's compose one-offs, with the same secrets and `PGBACKREST_*` environment as the `db` service:
+   `docker run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf … IMAGE --user postgres -- pgbackrest --stanza=… stanza-create`,
+   and `docker compose run --rm --no-deps --entrypoint /usr/local/bin/pgbackrest-secret-conf db --user postgres -- pgbackrest restore …`.
+3. The quadlet one-offs refused today (`db restore`, `restore`, `host create`'s restore check) with
+   `podman run --entrypoint …` the same way, with the `Secret=…,type=mount` lines of the `db` unit.
+
+dk detects the helper with `--version` and, if the image has none, stops with a message that names this
+page. dk uses it only for a project that opted in (its compose declares the two secrets); other projects
+keep the conf-volume path until slice 2b removes it.
+
+**Tested** (2026-12-03, `postgres:18`, `dash`, `gosu`; pgBackRest 2.60.1 from the PGDG packages):
+[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 27 cases in the real image:
+the file's mode, owner and exact contents for keys containing `+ / = #` and a secret with no trailing
+newline; the exec'd command runs as the requested user and inherits no secret in its environment or
+arguments; a second call replaces the value; a missing, empty, unreadable or multi-line secret fails with the
+right exit code, writes nothing and prints no value; `--optional` with none and with only one file;
+custom paths; the command's exit status passes through.
+[`pgbackrest-secret-conf/test-with-pgbackrest.sh`](pgbackrest-secret-conf/test-with-pgbackrest.sh) shows
+pgBackRest itself accepts the file: without it `pgbackrest info` stops with `requires option:
+repo1-s3-key`; with the helper's file it gets past that to a connection error, and `pgbackrest help`
+shows the option as `<redacted>`. Run them with
+`docker run --rm -v "$PWD/docs/pgbackrest-secret-conf":/t:ro postgres:18 sh /t/test.sh`.
+
+**Not tested:** the helper inside the real Bero `db` image or under its entrypoint (slice 6); a real
+backup, `stanza-create` or restore using the file; Podman (`--entrypoint` and `Secret=` lines work the
+same way, but it was not run); a value with leading or trailing spaces (`$(cat …)` keeps leading
+spaces and drops trailing line breaks, and pgBackRest's ini parser may trim: S3 keys are alphanumeric
+or base64, which is what was tested); an image without `gosu`.
+
+**Alternative, not chosen.** dk could wrap each one-off in `sh -c 'export PGBACKREST_REPO1_S3_KEY=$(cat …) …'`.
+That needs nothing from the image, but the key is then in that container's process environment for as
+long as the one-off runs, the thing #149 removes. For a short, operator-run restore the exposure is small,
+but it is a second mechanism to keep in step with the first.
 
 **Partner, none of our tooling.** Set the variables you want in `.env`; leave them out for no
 backups. **Partner, backups only.** The same, plus the rendered units and scripts (which

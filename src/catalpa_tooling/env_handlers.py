@@ -22,12 +22,14 @@ from catalpa_tooling.managed_deploy_env import (
     remote_env_site_origin_error,
     resolve_compose_file_from_info,
 )
-from catalpa_tooling.pgbackrest_volume_config import (
+from catalpa_tooling.stack_volumes import (
     ensure_external_stack_volumes,
-    materialize_configs,
-    postgres_image_from_env,
     remove_wipe_data_volumes,
     wipe_data_volume_names,
+)
+from catalpa_tooling.pgbackrest_volume_config import (
+    materialize_configs,
+    postgres_image_from_env,
     set_db_image_from_compose,
     should_materialize_for_compose,
 )

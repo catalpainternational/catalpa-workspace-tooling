@@ -12,7 +12,7 @@ import pytest
 
 from catalpa_tooling import remote_deploy
 from catalpa_tooling.config import load_project_config
-from catalpa_tooling.pgbackrest_volume_config import (
+from catalpa_tooling.stack_volumes import (
     _stack_volumes_with_compose_keys,
     ensure_external_stack_volumes,
     external_stack_volume_names,
@@ -43,7 +43,7 @@ def _run_cmds(monkeypatch, *, exists: bool = False) -> list[list[str]]:
         rc = 0 if exists or cmd[:3] != ["docker", "volume", "inspect"] else 1
         return MagicMock(returncode=rc, stdout="", stderr="")
 
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake)
     return cmds
 
 

@@ -127,9 +127,7 @@ def _ensure_stack_volumes(
             env_add=env_r,
         )
     else:
-        from catalpa_tooling.pgbackrest_volume_config import (
-            ensure_external_stack_volumes,
-        )
+        from catalpa_tooling.stack_volumes import ensure_external_stack_volumes
 
         rc = ensure_external_stack_volumes(env_r, config=config)
     if rc != 0:
@@ -139,7 +137,7 @@ def _ensure_stack_volumes(
 
 def _missing_stack_volumes(env_r: dict[str, str], config: ProjectConfig) -> list[str]:
     """The stack's external volumes ``_ensure_stack_volumes`` would create (a dry run)."""
-    from catalpa_tooling.pgbackrest_volume_config import _stack_volumes_with_compose_keys
+    from catalpa_tooling.stack_volumes import _stack_volumes_with_compose_keys
 
     names = [name for name, _key in _stack_volumes_with_compose_keys(env_r, config=config)]
     return [n for n in names if not _docker_volume_exists(n, env_r)]

@@ -18,21 +18,23 @@ from typing import Literal
 
 from catalpa_tooling.config import ProjectConfig, default_pgbackrest_restore_temp_prefix
 from catalpa_tooling.dc_backup.hosts import compose_dash_f_args
-from catalpa_tooling.pgbackrest_volume_config import (
+from catalpa_tooling.stack_volumes import (
     _docker_env_for_remote,
+    ensure_db_compose_volumes,
+    ensure_external_stack_volumes,
+    ensure_postgres_data_volume,
+    postgres_data_volume_name,
+)
+from catalpa_tooling.pgbackrest_volume_config import (
     _pgdata_has_control_file,
     conflict_error_message,
     describe_pgbackrest_conf_status,
-    ensure_db_compose_volumes,
-    ensure_external_stack_volumes,
     ensure_pgbackrest_conf_before_restore,
-    ensure_postgres_data_volume,
     expected_pgbackrest_repo_settings,
     materialize_configs,
     PgbackrestProbeUnavailable,
     pgbackrest_managed_conf_materialized,
     pgbackrest_stanza_exists_in_repo,
-    postgres_data_volume_name,
     postgres_pg1_path,
     resolve_mode,
     run_pgbackrest_stanza_create,
