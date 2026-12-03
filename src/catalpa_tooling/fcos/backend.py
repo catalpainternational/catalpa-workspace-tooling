@@ -411,15 +411,14 @@ class Backend:
         r = self.host.ssh(
             self.login, shlex.join(oneoff.version_argv(["podman", "run", "--rm"], image)), check=False
         )
-        if oneoff.version_is_supported(r.returncode, r.stdout):
+        where = f"the image {image!r}"
+        verdict = oneoff.classify_version_check(r.returncode, r.stdout, r.stderr)
+        if verdict == "ok":
             return
-        stderr = (r.stderr or b"").decode(errors="replace").strip()[-300:]
-        if r.returncode in (125, 255):  # podman or ssh itself failed: no answer about the image
-            raise Usage(
-                f"dk {self.env_name} {what}: could not check the db image for pgbackrest-secret-conf "
-                f"(exit {r.returncode}): {stderr or 'no error output'}"
-            )
-        raise Usage(f"dk {self.env_name} {what}: {oneoff.missing_helper_message(image)}")
+        if verdict == "missing":
+            raise Usage(f"dk {self.env_name} {what}: {oneoff.missing_helper_message(where)}")
+        # podman or ssh itself failed (exit 1, 125, 255, …): no answer about the image.
+        raise Usage(f"dk {self.env_name} {what}: {oneoff.check_failed_message(where, r.returncode, r.stderr)}")
 
     def _db_read_args(self) -> list[str]:
         """``podman run`` options for a one-off like db, with the read credentials instead of

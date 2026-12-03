@@ -37,6 +37,10 @@ class PgbackrestProbeUnavailable(RuntimeError):
     """A pgBackRest volume probe could not run, so its result says nothing about the volume."""
 
 
+#: What the helper check can raise: the image has none, or the check could not run.
+HELPER_CHECK_ERRORS = (PgbackrestHelperMissing, PgbackrestProbeUnavailable)
+
+
 def _raise_if_probe_unavailable(
     proc: subprocess.CompletedProcess, *, image: str, what: str
 ) -> None:
@@ -231,34 +235,77 @@ OPTED_IN_NO_VOLUME_NOTE = (
     "one-off containers get them through pgbackrest-secret-conf (#149)"
 )
 
-#: (image, DOCKER_HOST) pairs whose helper already answered ``--version`` in this process.
-_HELPER_CHECKED: set[tuple[str, str]] = set()
+#: (compose file, db service, DOCKER_HOST) whose helper already answered ``--version`` in this process.
+_HELPER_CHECKED: set[tuple[str, str, str]] = set()
 
 
-def require_pgbackrest_helper(env: dict[str, str], *, image: str) -> None:
-    """Raise ``PgbackrestHelperMissing`` unless ``image`` has the ``pgbackrest-secret-conf`` helper.
+def _db_service(config: ProjectConfig | None) -> str:
+    return config.stack_service("db") if config is not None and config.has_stack else "db"
 
-    Runs ``docker run --rm --entrypoint pgbackrest-secret-conf IMAGE --version`` and expects the
-    contract version. A ``docker run`` failure (exit 125) says nothing about the image and raises
-    ``PgbackrestProbeUnavailable`` instead of claiming the helper is missing.
+
+def _compose_f_args(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None,
+    dk_env_name: str | None,
+    write_overrides: bool = True,
+) -> list[str]:
+    """``-f`` arguments for a one-off of the db service. ``write_overrides=False`` (a dry run)
+    gives the plain compose file and writes nothing: the dc-backup TLS override is a file dk writes."""
+    from catalpa_tooling.dc_backup.hosts import compose_dash_f_args
+
+    if not compose_file:
+        raise PgbackrestProbeUnavailable(
+            "pgBackRest: this one-off needs the compose file to run through pgbackrest-secret-conf"
+        )
+    if not write_overrides:
+        return ["-f", compose_file]
+    return compose_dash_f_args(
+        compose_file, env, config=config, env_name=dk_env_name, compose_verb="run"
+    )
+
+
+def require_pgbackrest_helper(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None = None,
+    dk_env_name: str | None = None,
+) -> None:
+    """Stop unless the db service's image has the ``pgbackrest-secret-conf`` helper.
+
+    Runs ``docker compose run --rm --no-deps -T --user root --entrypoint pgbackrest-secret-conf
+    <db service> --version`` (the container the one-off will use, same ``-f`` files) and expects the
+    contract version. ``PgbackrestHelperMissing``: the image has none (exit 126/127, or other
+    output). ``PgbackrestProbeUnavailable``: the check could not run (unreachable daemon or ssh host,
+    an image that is not there or cannot be pulled, anything else): never reported as missing.
     """
-    docker_env = _docker_env_for_remote(env)
-    key = (image, (docker_env.get("DOCKER_HOST") or "").strip())
+    service = _db_service(config)
+    f_args = _compose_f_args(
+        env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+    )
+    host = (env.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
+    key = (str(compose_file), service, host)
     if key in _HELPER_CHECKED:
         return
     r = run_cmd(
-        oneoff.version_argv(
-            ["docker", "run", "--rm", *_compose_db_platform_args(image, docker_env)], image
-        ),
-        env=docker_env,
+        oneoff.compose_version_argv(f_args, service),
+        env={**os.environ, **env},
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
         print_cmd=False,
     )
-    _raise_if_probe_unavailable(r, image=image, what="look for pgbackrest-secret-conf")
-    if not oneoff.version_is_supported(r.returncode, r.stdout):
-        raise PgbackrestHelperMissing(oneoff.missing_helper_message(image))
+    where = f"the image of the `{service}` service"
+    verdict = oneoff.classify_version_check(r.returncode, r.stdout, r.stderr)
+    if verdict == "missing":
+        raise PgbackrestHelperMissing(oneoff.missing_helper_message(where))
+    if verdict == "error":
+        raise PgbackrestProbeUnavailable(
+            oneoff.check_failed_message(where, r.returncode, r.stderr)
+        )
     _HELPER_CHECKED.add(key)
 
 
@@ -277,16 +324,9 @@ def compose_helper_run(
     the container has the service's own secrets, ``PGBACKREST_*`` environment, PGDATA volume and
     network, and no conf volume. ``run_kwargs`` go to ``subprocess.run``.
     """
-    from catalpa_tooling.dc_backup.hosts import compose_dash_f_args
-
-    if not compose_file:
-        raise PgbackrestHelperMissing(
-            "pgBackRest: this one-off needs the compose file to run through pgbackrest-secret-conf"
-        )
-    service = config.stack_service("db") if config is not None and config.has_stack else "db"
     argv = oneoff.compose_run_argv(
-        compose_dash_f_args(compose_file, env, config=config, env_name=dk_env_name, compose_verb="run"),
-        service,
+        _compose_f_args(env, compose_file=compose_file, config=config, dk_env_name=dk_env_name),
+        _db_service(config),
         oneoff.env_file_flags(env),
         command,
     )
@@ -297,7 +337,7 @@ def describe_pgbackrest_conf_status(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> str:
     """Human-readable volume config vs credentials (for ``db restore --dry-run``)."""
-    if oneoff.opted_in(env):
+    if oneoff.uses_helper(env):
         return OPTED_IN_NO_VOLUME_NOTE
     expected = expected_pgbackrest_repo_settings(env, config=config)
     if expected is None:
@@ -789,9 +829,11 @@ def run_pgbackrest_verify(
     vol_pgb = volume_names(env)[1]
     mode = resolve_mode(env)
 
-    if oneoff.opted_in(env):
+    if oneoff.uses_helper(env):
         try:
-            require_pgbackrest_helper(env, image=image)
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
             ver = compose_helper_run(
                 env,
                 compose_file=compose_file,
@@ -800,7 +842,7 @@ def run_pgbackrest_verify(
                 command=["pgbackrest", "version"],
                 check=False,
             )
-        except PgbackrestHelperMissing as e:
+        except HELPER_CHECK_ERRORS as e:
             log(str(e))
             return 1
     else:
@@ -820,6 +862,9 @@ def run_pgbackrest_verify(
             check=False,
         )
     if ver.returncode != 0:
+        cause = oneoff.describe_helper_exit(ver.returncode) if oneoff.uses_helper(env) else None
+        if cause:
+            log(cause)
         log("pgBackRest: pgbackrest version failed.")
         return ver.returncode
 
@@ -891,8 +936,10 @@ def pgbackrest_stanza_exists_in_repo(
     stanza = stanza_from_env_for_pgbackrest(env)
     if not stanza:
         return False
-    if oneoff.opted_in(env):
-        require_pgbackrest_helper(env, image=image)
+    if oneoff.uses_helper(env):
+        require_pgbackrest_helper(
+            env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+        )
 
         def helper_info(*options: str) -> subprocess.CompletedProcess:
             return compose_helper_run(
@@ -908,6 +955,10 @@ def pgbackrest_stanza_exists_in_repo(
             )
 
         r = helper_info("--output=json")
+        cause = oneoff.describe_helper_exit(r.returncode)
+        if cause:  # the helper itself failed: its stderr names the file, never a value
+            print(f"pgBackRest: {cause}\n  {(r.stderr or '').strip()[-300:]}", file=sys.stderr)
+            return False
         if r.returncode != 0 and not (r.stdout or r.stderr):
             return False
         if parse_pgbackrest_info_stanza_healthy(r.stdout or "", r.stderr or "", stanza=stanza):
@@ -1029,9 +1080,11 @@ def run_pgbackrest_stanza_create(
         )
         return 1
 
-    if oneoff.opted_in(env):
+    if oneoff.uses_helper(env):
         try:
-            require_pgbackrest_helper(env, image=image)
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
             r = compose_helper_run(
                 env,
                 compose_file=compose_file,
@@ -1040,10 +1093,13 @@ def run_pgbackrest_stanza_create(
                 command=["pgbackrest", f"--stanza={stanza}", "--no-online", "stanza-create"],
                 check=False,
             )
-        except PgbackrestHelperMissing as e:
+        except HELPER_CHECK_ERRORS as e:
             log(str(e))
             return 1
         if r.returncode != 0:
+            cause = oneoff.describe_helper_exit(r.returncode)
+            if cause:
+                log(cause)
             log("pgBackRest: stanza-create failed.")
         return r.returncode
 
@@ -1132,7 +1188,7 @@ def ensure_pgbackrest_conf_before_restore(
     if conflict:
         print(conflict, file=sys.stderr)
         return 1
-    if oneoff.opted_in(env):
+    if oneoff.uses_helper(env):
         print(f"pgBackRest restore: volume config: {OPTED_IN_NO_VOLUME_NOTE}", file=sys.stderr)
         return 0
 
@@ -1233,7 +1289,7 @@ def materialize_configs(
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
 
-    if oneoff.opted_in(env):
+    if oneoff.uses_helper(env):
         # #149 slice 2a: the S3 credentials are mounted files and the db image writes its own
         # conf, so there is no volume to fill (and none for a one-off to mount).
         conflict = conflict_error_message(env)

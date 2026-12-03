@@ -223,8 +223,17 @@ one place that knows the helper's name and flags).
 Why `docker compose run` and not `docker run`: the one-off must be the `db` service's own container (its
 secrets, its `PGBACKREST_*` variables, its PGDATA volume, the dc-backup TLS override), which `compose run`
 gives without dk re-deriving any of it. `--user root` because the service may set a user that cannot read a
-root-only secret file; the helper drops to `postgres`. Not changed: read mode (`restore_from`) keeps the read keys
-as variables; the conf-volume code (group A) stays for projects that did not opt in (slice 2b, deferred to 2.x);
+root-only secret file; the helper drops to `postgres`. **Write mode only** (`oneoff.uses_helper`: opted in AND
+`PGBR_S3_WRITE_*`): in read mode (`restore_from`, `PGBR_S3_READ_*`), in mode `none` and on a WRITE/READ conflict
+nothing is mounted for the one-offs, so a compose project keeps the conf-volume path in those modes even when
+it opted in (its `db restore` from another env's backups works as before), and quadlet read mode keeps the read keys
+as variables. The helper check runs `compose run … --entrypoint …/pgbackrest-secret-conf <db service> --version`
+in the very container the one-off uses (`docker compose run` exits 1, not 127, for a missing entrypoint; dk
+reads the runtime's `exec: "<helper>": … no such file` message for that, and treats any other failure as "could not
+check", never as "no helper"). For an opted-in project `materialize_configs` no longer rewrites
+`postgres_conf/30-…archive.conf`, so `archive_command` depends on the image's entrypoint (Bero slice 6). The dc-backup
+TLS override (`extra_hosts`, the CA mount) is part of every helper one-off including `db restore`, which the
+conf-volume restore never had; `--dry-run` writes nothing and says so; the conf-volume code (group A) stays for projects that did not opt in (slice 2b, deferred to 2.x);
 the empty conf volumes that `ensure_external_stack_volumes` still creates for compose are left (a project that
 opted in may keep or drop them in its compose file). Untested: everything that needs an image with the helper and a
 real S3 repository (`docs/M8_SECRETS_AS_FILES.md`, "Slice 2a hand-test plan").

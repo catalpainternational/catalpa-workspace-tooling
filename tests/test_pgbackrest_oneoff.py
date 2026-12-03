@@ -7,6 +7,7 @@ a relative ``target:`` and a ``mode``: a short-form entry comes back with its ta
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 from pathlib import Path
@@ -166,7 +167,9 @@ def test_stanza_create_runs_through_the_helper_without_a_conf_volume() -> None:
         )
     assert rc == 0
     version, stanza = rec.argvs
-    assert version[-4:] == ["--entrypoint", oneoff.HELPER_PATH, IMAGE, "--version"]
+    # The check runs in the db service's own container, not in a guess at its image.
+    assert version[:2] == ["docker", "compose"] and "run" in version
+    assert version[-3:] == [oneoff.HELPER_PATH, "db", "--version"]
     assert stanza[:2] == ["docker", "compose"] and "run" in stanza
     assert stanza[stanza.index("--entrypoint") + 1] == oneoff.HELPER_PATH
     assert stanza[stanza.index("--") + 1 :] == ["pgbackrest", "--stanza=prod", "--no-online", "stanza-create"]
@@ -196,24 +199,64 @@ def test_stanza_create_stops_with_the_message_when_the_image_has_no_helper(capsy
     err = capsys.readouterr().err
     assert rc == 1 and len(rec.argvs) == 1  # only the --version probe ran
     assert "docs/PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1" in err
-    assert "slice 6" in err and IMAGE in err
+    assert "slice 6" in err and "`db` service" in err
     assert KEY not in err and SECRET not in err
 
 
-def test_a_docker_failure_is_not_reported_as_a_missing_helper() -> None:
-    rec = Recorder(lambda argv: (125, "", "Unable to find image"))
+def require(env=None, **kw):
+    return vc.require_pgbackrest_helper(env or opted_in_env(), compose_file="compose.yaml", config=CONFIG, **kw)
+
+
+@pytest.mark.parametrize("rc", [1, 125, 255])
+def test_a_check_that_could_not_run_is_not_a_missing_helper(rc: int) -> None:
+    # 1: unreachable daemon or ssh host; 125: image missing or not pullable; 255: ssh.
+    rec = Recorder(lambda argv: (rc, "", "Cannot connect to the Docker daemon"))
     p1, p2 = _everything_patched(rec)
-    with p1, p2, pytest.raises(vc.PgbackrestProbeUnavailable):
-        vc.require_pgbackrest_helper(opted_in_env(), image=IMAGE)
+    with p1, p2, pytest.raises(vc.PgbackrestProbeUnavailable, match="Cannot connect") as exc:
+        require()
+    assert "remove the two secrets" not in str(exc.value)
 
 
-def test_helper_is_checked_once_per_image() -> None:
+REAL_NO_ENTRYPOINT = (FIXTURES / "compose_run_missing_entrypoint.stderr").read_text()
+
+
+@pytest.mark.parametrize("rc,out,err", [
+    (127, "", ""), (126, "", ""), (0, "2\n", ""), (0, "", ""),
+    # `docker compose run` (Compose 5.6.0, captured): exit 1 and the runtime's exec error.
+    (1, "", REAL_NO_ENTRYPOINT),
+])
+def test_only_127_126_other_output_or_the_exec_error_is_a_missing_helper(rc: int, out: str, err: str) -> None:
+    rec = Recorder(lambda argv: (rc, out, err))
+    p1, p2 = _everything_patched(rec)
+    with p1, p2, pytest.raises(vc.PgbackrestHelperMissing):
+        require()
+
+
+def test_helper_is_checked_once_per_service() -> None:
     rec = Recorder(helper_ok)
     p1, p2 = _everything_patched(rec)
     with p1, p2:
-        vc.require_pgbackrest_helper(opted_in_env(), image=IMAGE)
-        vc.require_pgbackrest_helper(opted_in_env(), image=IMAGE)
+        require()
+        require()
     assert len(rec.argvs) == 1
+
+
+@pytest.mark.parametrize("fn", ["verify", "stanza_create", "probe"])
+def test_an_unpullable_image_gives_a_message_not_a_traceback(fn: str, capsys) -> None:
+    rec = Recorder(lambda argv: (125, "", "pull access denied"))
+    p1, p2 = _everything_patched(rec)
+    env = opted_in_env()
+    with p1, p2, patch.object(vc, "_pgdata_has_control_file", return_value=True):
+        if fn == "verify":
+            rc = vc.run_pgbackrest_verify(env, image=IMAGE, compose_file="compose.yaml", config=CONFIG)
+        elif fn == "stanza_create":
+            rc = vc.run_pgbackrest_stanza_create(env, image=IMAGE, config=CONFIG, compose_file="compose.yaml")
+        else:
+            rc = None
+            with pytest.raises(vc.HELPER_CHECK_ERRORS):  # the flow catches this (tested below)
+                vc.pgbackrest_stanza_exists_in_repo(env, image=IMAGE, config=CONFIG, compose_file="compose.yaml")
+    if rc is not None:
+        assert rc == 1 and "pull access denied" in capsys.readouterr().err
 
 
 def test_probe_uses_the_helper_and_parses_real_info_json() -> None:
@@ -231,8 +274,9 @@ def test_probe_uses_the_helper_and_parses_real_info_json() -> None:
 
 
 def test_probe_reads_an_error_status_as_not_healthy() -> None:
-    # Captured from pgBackRest 2.60.1 by docs/pgbackrest-secret-conf/test-dk-one-offs.sh through the
-    # helper (stdout, exit 0): a repository it cannot reach is a stanza with status.code 99 (#289).
+    # Real pgBackRest 2.60.1 output through the helper (stdout, exit 0), as printed by
+    # docs/pgbackrest-secret-conf/test-dk-one-offs.sh and copied here by hand: a repository it
+    # cannot reach is a stanza with status.code 99 (#289).
     real = (FIXTURES / "pgbackrest_info_unreachable_repo.json").read_text()
     rec = Recorder(lambda argv: (0, "1\n", "") if argv[-1] == "--version" else (0, real, ""))
     p1, p2 = _everything_patched(rec)
@@ -358,3 +402,248 @@ def test_stanza_create_flow_for_a_missing_helper_stops_with_1(capsys) -> None:
     ):
         rc = run_bkp_db_stanza_create_flow("compose.yaml", opted_in_env(), image=IMAGE, config=CONFIG)
     assert rc == 1 and "pgbackrest-secret-conf" in capsys.readouterr().err
+
+
+# --- modes: the helper is for write mode only ---------------------------------------------------
+
+READ = {
+    "COMPOSE_PROJECT_NAME": "proj",
+    "PGBR_S3_READ_BUCKET": "bkt", "PGBR_S3_READ_REGION": "sgp1", "PGBR_S3_READ_KEY": KEY,
+    "PGBR_S3_READ_SECRET": SECRET, "PGBR_S3_READ_REPO_PATH": "/proj/prod", "PGBR_S3_READ_STANZA": "prod",
+}
+
+
+def opted_in_read_env() -> dict[str, str]:
+    env = dict(READ)
+    assert apply_pgbackrest_env(RESOLVED, env)  # marker set, whatever the credentials
+    return env
+
+
+def opted_in_none_env() -> dict[str, str]:
+    env = {"COMPOSE_PROJECT_NAME": "proj", "PGBR_STANZA": "prod"}
+    assert apply_pgbackrest_env(RESOLVED, env)
+    return env
+
+
+@pytest.mark.parametrize("env,expected", [
+    (lambda: opted_in_env(), True),
+    (lambda: opted_in_read_env(), False),
+    (lambda: opted_in_none_env(), False),
+    (lambda: {**opted_in_env(), **READ}, False),  # WRITE and READ both: a conflict, not write mode
+    (lambda: dict(WRITE), False),  # write mode, not opted in
+])
+def test_uses_helper_is_opted_in_and_write_mode(env, expected: bool) -> None:
+    assert oneoff.uses_helper(env()) is expected
+
+
+def test_read_mode_keeps_the_conf_volume_path_everywhere() -> None:
+    env = opted_in_read_env()
+    rec = Recorder()
+    with patch.object(vc, "run_cmd", rec):
+        assert oneoff.OPT_IN_ENV in env
+        assert vc.describe_pgbackrest_conf_status(env, config=CONFIG) != vc.OPTED_IN_NO_VOLUME_NOTE
+    argv = build_restore_offline_argv(env, compose_file="compose.yaml")
+    assert "/bin/sh" in argv and oneoff.HELPER_PATH not in argv
+    # materialize / ensure go on to the volume work (they probe the volume with docker run)
+    rec2 = Recorder(lambda a: (1, "", ""))
+    with patch.object(vc, "run_cmd", rec2), patch.object(vc, "_image_platform", return_value="linux/amd64"):
+        assert vc.materialize_configs(env, config=CONFIG, postgres_image=IMAGE) == 1
+    assert rec2.calls, "read mode must still do the conf-volume work"
+
+
+def _restore_patches(pg, *, responds=False, restore_rc=0):
+    """Everything around ``run_restore_offline`` that would touch docker."""
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    m = {}
+    m["stop"] = stack.enter_context(patch.object(pg, "_compose_stop_db", return_value=0))
+    m["up"] = stack.enter_context(patch.object(pg, "_compose_up_db", return_value=0))
+    m["wait"] = stack.enter_context(patch.object(pg, "wait_db_logs_for_recovery_ready", return_value=(True, "")))
+    m["responds"] = stack.enter_context(patch.object(pg, "db_service_responds", side_effect=itertools.chain([responds], itertools.repeat(False))))
+    m["vol"] = stack.enter_context(patch.object(pg, "ensure_postgres_data_volume", return_value=0))
+    m["conf"] = stack.enter_context(patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0))
+    m["helper"] = stack.enter_context(patch.object(pg, "require_pgbackrest_helper"))
+    m["argv"] = []
+
+    def fake_run(argv, **kw):
+        m["argv"].append(list(argv))
+        return subprocess.CompletedProcess(argv, restore_rc)
+
+    stack.enter_context(patch.object(pg, "run_interruptible", fake_run))
+    stack.enter_context(patch.object(pg, "compose_dash_f_args", return_value=["-f", "compose.yaml"]))
+    return stack, m
+
+
+def test_restore_opted_in_read_mode_uses_the_conf_volume_path_and_no_helper() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg)
+    with stack:
+        rc = run_restore_offline(
+            opted_in_read_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=None
+        )
+    assert rc == 0
+    m["conf"].assert_called_once()  # the conf-volume sync the restore always did
+    m["helper"].assert_not_called()
+    argv = m["argv"][0]
+    assert "/bin/sh" in argv and oneoff.HELPER_PATH not in argv
+
+
+def test_restore_opted_in_mode_none_stops_before_touching_db(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg, responds=True)
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", wraps=vc.ensure_pgbackrest_conf_before_restore):
+        rc = run_restore_offline(
+            opted_in_none_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG
+        )
+    assert rc == 1
+    assert "pgBackRest config is not on the deploy host" in capsys.readouterr().err
+    m["stop"].assert_not_called()
+    m["helper"].assert_not_called()
+    assert m["argv"] == []
+
+
+def test_restore_opted_in_write_mode_uses_the_helper_and_the_configured_service() -> None:
+    from types import SimpleNamespace
+
+    from catalpa_tooling import pgbackrest_db as pg
+
+    config = SimpleNamespace(
+        has_stack=True, stack_service=lambda role: "postgres", has_metabase_fetch=lambda: False
+    )
+    stack, m = _restore_patches(pg, responds=True)
+    with stack, patch.object(pg, "run_post_db_restore_manage_commands", return_value=0), patch(
+        "catalpa_tooling.storage_config.volume_bind_kwargs", return_value={}
+    ):
+        rc = run_restore_offline(
+            opted_in_env(), compose_file="compose.yaml", env_name="staging", skip_confirm=True, config=config
+        )
+    assert rc == 0
+    m["helper"].assert_called_once()
+    argv = m["argv"][0]
+    assert oneoff.HELPER_PATH in argv and "/bin/sh" not in argv
+    assert argv[argv.index(oneoff.HELPER_PATH) + 1] == "postgres"  # the real service, not "db"
+    # stop, running-check, up and the recovery wait all use the configured service
+    assert m["stop"].call_args.args[2] == "postgres"
+    assert all(c.args[2] == "postgres" for c in m["responds"].call_args_list)
+    assert len(m["responds"].call_args_list) == 2
+    assert m["up"].call_args.kwargs["service"] == "postgres"
+    assert m["wait"].call_args.kwargs["service"] == "postgres"
+
+
+def test_a_helper_failure_after_db_was_stopped_says_so(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg, responds=True, restore_rc=65)
+    with stack:
+        rc = run_restore_offline(
+            opted_in_env(), compose_file="compose.yaml", env_name="staging", skip_confirm=True, config=CONFIG
+        )
+    err = capsys.readouterr().err
+    assert rc == 65 and "pgBackRest: restore failed." in err
+    assert "exited 65" in err and "secret file is missing, empty or unreadable" in err
+    assert "still stopped" in err and "docker compose up -d db" in err
+
+
+def test_restore_checks_for_a_helper_check_that_could_not_run(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg, responds=True)
+    m["helper"].side_effect = vc.PgbackrestProbeUnavailable("could not check: exit 1")
+    with stack:
+        rc = run_restore_offline(
+            opted_in_env(), compose_file="compose.yaml", env_name="staging", skip_confirm=True, config=CONFIG
+        )
+    assert rc == 1 and "could not check" in capsys.readouterr().err
+    m["stop"].assert_not_called()
+
+
+def test_one_off_cleanup_follows_the_configured_service() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    assert "label=com.docker.compose.service=postgres" in pg._oneoff_db_container_filters({}, "postgres")
+    rec = Recorder(lambda argv: (0, "", ""))
+    with patch.object(pg, "run_cmd", rec):
+        pg._list_oneoff_db_container_ids({"COMPOSE_PROJECT_NAME": "proj"}, "postgres")
+    assert any("name=proj-postgres-run-" in a for a in rec.argvs[-1])
+
+
+def test_probe_shows_the_helper_stderr_when_it_exits_65(capsys) -> None:
+    rec = Recorder(lambda argv: (0, "1\n", "") if argv[-1] == "--version" else (65, "", "secret file /x is missing"))
+    p1, p2 = _everything_patched(rec)
+    with p1, p2:
+        assert not vc.pgbackrest_stanza_exists_in_repo(
+            opted_in_env(), image=IMAGE, config=CONFIG, compose_file="compose.yaml")
+    err = capsys.readouterr().err
+    assert "exited 65" in err and "secret file /x is missing" in err
+
+
+# --- the compose config could not be read; stale markers --------------------------------------
+
+
+def test_an_unreadable_compose_config_warns_and_is_not_silent(tmp_path, capsys) -> None:
+    from types import SimpleNamespace
+
+    from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
+
+    env = dict(WRITE)
+    with patch("catalpa_tooling.run_cmd.run", return_value=subprocess.CompletedProcess([], 1, "", "boom")):
+        assert apply_pgbackrest_env_from_compose(SimpleNamespace(repo_root=tmp_path), "c.yaml", env) is False
+    assert "NOT opted in" in capsys.readouterr().err
+
+
+def test_a_stale_marker_from_the_environment_cannot_force_the_helper_path() -> None:
+    env = {**WRITE, oneoff.OPT_IN_ENV: "1", oneoff.KEY_FILE_ENV: "/x", oneoff.SECRET_FILE_ENV: "/y"}
+    assert apply_pgbackrest_env({"secrets": {}}, env) is False
+    assert not any(k.startswith("DK_PGBACKREST_") for k in env)
+    assert not oneoff.uses_helper(env)
+
+
+# --- the dry run writes nothing; the real run adds the TLS override ------------------------------
+
+
+def test_dry_run_writes_no_tls_override_and_the_real_argv_includes_it(minimal_project, tmp_path, monkeypatch) -> None:
+    from catalpa_tooling.dc_backup import hosts as dht
+
+    monkeypatch.setattr(dht, "local_proxy_data_dir", lambda: tmp_path)
+    env = opted_in_env(DOCKER_ADD_HOST="s3.backup.internal:203.0.113.28")
+    overrides = tmp_path / "overrides"
+
+    dry = build_restore_offline_argv(
+        env, compose_file="compose.yaml", config=minimal_project, env_name="prod", dry_run=True)
+    assert not overrides.exists()
+    assert dry[2:4] == ["-f", "compose.yaml"] and dry[4] == "run"
+
+    real = build_restore_offline_argv(
+        env, compose_file="compose.yaml", config=minimal_project, env_name="prod")
+    written = list(overrides.glob("*dc-backup-tls.yaml"))
+    assert len(written) == 1
+    assert ["-f", str(written[0].resolve())] == real[4:6] and real[6] == "run"
+    assert "s3.backup.internal:203.0.113.28" in written[0].read_text()
+
+
+def test_plan_restore_offline_dry_run_writes_nothing(minimal_project, tmp_path, monkeypatch, capsys) -> None:
+    from catalpa_tooling.dc_backup import hosts as dht
+    from catalpa_tooling.pgbackrest_db import plan_restore_offline
+
+    monkeypatch.setattr(dht, "local_proxy_data_dir", lambda: tmp_path)
+    env = opted_in_env(DOCKER_ADD_HOST="s3.backup.internal:203.0.113.28")
+    assert plan_restore_offline(env, compose_file="compose.yaml", env_name="prod", config=minimal_project) == 0
+    err = capsys.readouterr().err
+    assert not (tmp_path / "overrides").exists()
+    assert "pgbackrest-secret-conf" in err and "sync pgBackRest config" not in err
+    assert KEY not in err and SECRET not in err
+
+
+def test_probe_error_is_caught_by_the_stanza_flow(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rec = Recorder(lambda argv: (1, "", "Cannot connect to the Docker daemon"))
+    with (
+        patch.object(vc, "run_cmd", rec),
+        patch.object(pg, "materialize_configs"),
+    ):
+        rc = run_bkp_db_stanza_create_flow("compose.yaml", opted_in_env(), image=IMAGE, config=CONFIG)
+    assert rc == 1 and "Cannot connect" in capsys.readouterr().err

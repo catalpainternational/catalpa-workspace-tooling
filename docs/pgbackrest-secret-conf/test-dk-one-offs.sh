@@ -53,6 +53,11 @@ volumes:
   pgdata:
 YAML
 
+# The same project with an image that has no helper (the official postgres image).
+sed_image=postgres:18
+awk -v img="$sed_image" -v real="$image" '{ if ($1 == "image:") print "    image: " img; else print }' \
+    "$work/compose.yaml" >"$work/compose-nohelper.yaml"
+
 cd "$root"
 PROJECT=$project WORK=$work IMAGE=$image uv run --no-sync python -I - <<'PY'
 import os, subprocess, sys
@@ -77,8 +82,8 @@ assert env[oneoff.SECRET_FILE_ENV] == "/run/secrets/s3_secret_elsewhere", env.ge
 assert oneoff.KEY_FILE_ENV not in env
 print("opt-in marker:", {k: v for k, v in env.items() if k.startswith("DK_")})
 
-vc.require_pgbackrest_helper(env, image=image)
-print("helper --version: ok")
+vc.require_pgbackrest_helper(env, compose_file=compose)
+print("helper --version (through the db service's own container): ok")
 
 
 def one_off(*command):
@@ -103,14 +108,24 @@ for label, command in (
     assert "requires option: repo1-s3-key" not in text, "the one-off did not get the credentials"
     assert KEY not in text and SECRET not in text
 
-# A project without the helper in its image is stopped with the message.
+# A db image without the helper: stopped with the message (exit 127 inside the container).
+nohelper = str(work / "compose-nohelper.yaml")
 try:
-    vc._HELPER_CHECKED.clear()
-    vc.require_pgbackrest_helper(env, image="postgres:18")
+    vc.require_pgbackrest_helper(env, compose_file=nohelper)
 except vc.PgbackrestHelperMissing as exc:
     assert "PGBACKREST_ENV.md#one-off-containers" in str(exc)
     print("image without the helper: stopped with the message")
 else:
     sys.exit("postgres:18 has no helper but was accepted")
+
+# An unreachable Docker daemon is "could not check", never "no helper" (it exits 1, not 127).
+vc._HELPER_CHECKED.clear()
+try:
+    vc.require_pgbackrest_helper({**env, "DOCKER_HOST": "tcp://127.0.0.1:1"}, compose_file=compose)
+except vc.PgbackrestProbeUnavailable as exc:
+    assert "remove the two secrets" not in str(exc) and "could not check" in str(exc)
+    print("unreachable daemon: reported as could-not-check")
+else:
+    sys.exit("an unreachable daemon was not reported")
 print("OK")
 PY

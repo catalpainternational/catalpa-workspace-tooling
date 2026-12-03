@@ -40,9 +40,23 @@ def opted_in(env: dict[str, str]) -> bool:
     return str(env.get(OPT_IN_ENV) or "") == "1"
 
 
-def missing_helper_message(image: str) -> str:
+def uses_helper(env: dict[str, str]) -> bool:
+    """Whether dk's pgBackRest one-offs go through the helper: the project opted in AND the env is in
+    write mode. Only then are the S3 key and secret mounted files. In read mode (``restore_from``,
+    ``PGBR_S3_READ_*``) no secret is mounted and the read keys travel in the conf volume, and in mode
+    ``none`` or on a credential conflict there is nothing to mount: those keep the conf-volume path,
+    opted in or not. Use this, not ``opted_in``, for every behaviour decision."""
+    if not opted_in(env):
+        return False
+    from catalpa_tooling.pgbackrest_volume_config import resolve_mode
+
+    return resolve_mode(env) == "write"
+
+
+def missing_helper_message(where: str) -> str:
+    """``where``: what was checked, e.g. ``the image 'x'`` or ``the image of the `db` service``."""
     return (
-        f"pgBackRest: the image {image!r} has no {HELPER_PATH} (contract v{HELPER_VERSION}). This "
+        f"pgBackRest: {where} has no {HELPER_PATH} (contract v{HELPER_VERSION}). This "
         "project declares the pgBackRest S3 key and secret as compose secrets, so dk's one-off "
         "containers (which skip the image's entrypoint) get them through that helper, and the `db` "
         "image has to provide it (slice 6 of #149, the Bero base). The contract and a tested reference "
@@ -64,6 +78,60 @@ def version_argv(prefix: list[str], image: str) -> list[str]:
 def version_is_supported(returncode: int, stdout: str | bytes | None) -> bool:
     text = stdout.decode(errors="replace") if isinstance(stdout, bytes) else (stdout or "")
     return returncode == 0 and text.strip() == HELPER_VERSION
+
+
+def _exec_of_helper_failed(stderr: str | bytes | None) -> bool:
+    """The container runtime's own message when it cannot start the helper as the entrypoint:
+    ``exec: "/usr/local/bin/pgbackrest-secret-conf": stat …: no such file or directory`` (also
+    ``permission denied`` / ``not found``). ``docker compose run`` reports that as exit 1 where
+    ``docker run`` gives 127, so the message is what tells it from an unreachable daemon."""
+    text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else (stderr or "")
+    low = text.lower()
+    return f'exec: "{HELPER_PATH}"'.lower() in low and any(
+        w in low for w in ("no such file", "not found", "permission denied", "not a directory")
+    )
+
+
+def classify_version_check(
+    returncode: int, stdout: str | bytes | None, stderr: str | bytes | None = None
+) -> str:
+    """What a ``--version`` run says: ``"ok"``, ``"missing"`` (the image has no usable helper) or
+    ``"error"`` (the check could not run, which says nothing about the image).
+
+    Verified exit codes: 127 no such entrypoint, 126 not executable, 125 image missing or not
+    pullable (``docker``/``podman`` itself failed), 1 unreachable daemon or ssh host (255 for ssh).
+    Only 126/127, or exit 0 with something other than the supported version, mean unsupported.
+    ``docker compose run`` exits 1 (not 127) when the entrypoint does not exist, so the runtime's
+    ``exec: "<helper>": … no such file`` message also counts, and only that message.
+    """
+    if version_is_supported(returncode, stdout):
+        return "ok"
+    if returncode in (126, 127) or returncode == 0 or _exec_of_helper_failed(stderr):
+        return "missing"
+    return "error"
+
+
+def check_failed_message(where: str, returncode: int, stderr: str | bytes | None) -> str:
+    detail = stderr.decode(errors="replace") if isinstance(stderr, bytes) else (stderr or "")
+    detail = detail.strip()[-300:]
+    return (
+        f"pgBackRest: could not check {where} for {HELPER_PATH} (exit {returncode}): "
+        f"{detail or 'no error output'}. This says nothing about whether the helper is there: "
+        "check the image, the container runtime and the connection to the Docker/Podman host."
+    )
+
+
+#: What the helper's own exit codes mean (contract v1).
+HELPER_EXIT_MESSAGES = {
+    64: "wrong arguments (usage)",
+    65: "a secret file is missing, empty or unreadable, or a secret value contains a line break",
+    66: "the conf file could not be written",
+}
+
+
+def describe_helper_exit(returncode: int) -> str | None:
+    cause = HELPER_EXIT_MESSAGES.get(returncode)
+    return f"{HELPER_PATH} exited {returncode}: {cause}" if cause else None
 
 
 def file_flags(key_file: str | None, secret_file: str | None) -> list[str]:
@@ -131,6 +199,15 @@ def quadlet_secret_targets(quadlet: str) -> tuple[str, str]:
         if settings.get("type") == "mount":
             out[name] = settings.get("target") or f"/run/secrets/{name}"
     return out["pgbr_s3_write_key"], out["pgbr_s3_write_secret"]
+
+
+def compose_version_argv(compose_f_args: list[str], service: str) -> list[str]:
+    """``docker compose run … --entrypoint HELPER SERVICE --version``: the same container the
+    one-off uses (service, image and ``-f`` files), so it checks the image that will run."""
+    return [
+        "docker", "compose", *compose_f_args, "run", "--rm", "--no-deps", "-T",
+        "--user", "root", "--entrypoint", HELPER_PATH, service, "--version",
+    ]  # fmt: skip
 
 
 def compose_run_argv(

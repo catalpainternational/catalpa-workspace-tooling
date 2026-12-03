@@ -137,9 +137,14 @@ def apply_pgbackrest_env(
 
     Returns whether the project opted in; when it didn't, ``env_add`` is untouched.
     """
-    if not declares_pgbackrest_secrets(compose_config):
-        return False
     from catalpa_tooling import pgbackrest_oneoff as oneoff
+
+    if not declares_pgbackrest_secrets(compose_config):
+        # The marker is dk's to set: a value that came in from `info.yaml` `env:` or the shell
+        # must not force the helper path on a project that did not opt in.
+        for stale in (oneoff.OPT_IN_ENV, oneoff.KEY_FILE_ENV, oneoff.SECRET_FILE_ENV):
+            env_add.pop(stale, None)
+        return False
 
     env_add[oneoff.OPT_IN_ENV] = "1"
     key_file, secret_file = oneoff.compose_secret_targets(compose_config, db_service)
@@ -174,12 +179,19 @@ def _declared_compose_config(config, compose_file: str, env: dict[str, str]) -> 
         check=False,
         print_cmd=False,
     )
-    if proc.returncode != 0:
-        return {}
-    try:
-        return json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        return {}
+    if proc.returncode == 0:
+        try:
+            return json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            pass
+    print(
+        f"pgBackRest: could not read {compose_file} (`docker compose config --no-interpolate` failed), "
+        "so dk cannot tell whether this project keeps the S3 key and secret as compose secrets. It is "
+        "treated as NOT opted in (the conf-volume path, which writes the S3 key into a volume). "
+        "Fix the compose file and run again if the project is opted in.",
+        file=sys.stderr,
+    )
+    return {}
 
 
 def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[str, str]) -> bool:

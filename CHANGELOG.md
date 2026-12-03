@@ -14,8 +14,13 @@
   passed when the secrets are mounted at non-default targets. Before using it dk runs `… --version` (expects `1`); an
   image without the helper stops the command with a message that names the contract and Bero slice 6. For an opted-in
   project `up`, `db configure`, `db restore` and the smoke paths no longer materialize the conf volumes and say so.
-  A project that has not opted in is unchanged, conf volumes included (slice 2b, deleting that code, is deferred to
-  2.x). **Needs an image with the helper (Bero slice 6); untested against one**: unit tests, and
+  The helper is used in **write mode only**: an opted-in compose project in read mode (`restore_from`) or with no
+  credentials keeps the conf-volume path. A project that has not opted in is unchanged, conf volumes included (slice
+  2b, deleting that code, is deferred to 2.x). For an opted-in project dk no longer rewrites
+  `postgres_conf/30-…archive.conf`, so `archive_command` comes from the image's entrypoint (Bero slice 6). A one-off
+  also gets the dc-backup TLS override (CA, `extra_hosts`) like `db` does, which the old restore never did. The `db`
+  service name (`stack.services.db`) is now used throughout `db restore` (stop, run, start, log wait, cleanup).
+  A compose config dk cannot read now prints a warning instead of silently meaning "not opted in". **Needs an image with the helper (Bero slice 6); untested against one**: unit tests, and
   `docs/pgbackrest-secret-conf/test-dk-one-offs.sh` against a local stub image, only. Hand-test plan in
   `docs/M8_SECRETS_AS_FILES.md`.
 - **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
@@ -27,7 +32,8 @@
   declare them renders byte-identical. Rotation still finds and (with `--restart`) restarts `db`, as before.
   The mounts are `mode=0400` (a mode readable by everyone is refused). Needs an image whose entrypoint reads the
   files (Bero base, slice 6): the one-offs of `db restore` and `host create`'s restore check skip the entrypoint,
-  so for an opted-in env they are refused (use `host create --empty`). Also for every quadlet env: a failing
+  so Q5 refused them for an opted-in env; slice 2a (next entry) lifts that refusal and runs them through the image
+  helper. Also for every quadlet env: a failing
   repository lookup in `host create`'s restore check now stops instead of reading as "no backup yet".
   Untested on a real host.
 - **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is

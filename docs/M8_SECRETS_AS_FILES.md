@@ -74,6 +74,8 @@ bucket; the project's compose declares `pgbackrest_s3_key`/`_key_secret` from `P
 them on `db`. One command at a time, from the project folder, never printing a value. Local, no image needed:
 `sh docs/pgbackrest-secret-conf/test-dk-one-offs.sh`.
 
+**Never on a real project: throwaway hosts and a new bucket only; `db restore` and `host destroy` below destroy data.**
+
 Compose (a `render: true` env or plain compose on a throwaway droplet):
 
 1. Before the image has the helper, on purpose: `dk <env> db configure stanza-create` stops with the message that names
@@ -86,6 +88,9 @@ Compose (a `render: true` env or plain compose on a throwaway droplet):
    then `dk <env> db restore`: the cluster recovers.
 5. `docker inspect` of the db container and of a one-off (`docker compose run -d …` by hand) shows no S3 key or secret in
    `Config.Env`.
+6. Read mode on an opted-in project (`restore_from`, `PGBR_S3_READ_*`, compose still declaring the two secrets): `db restore`
+   still works through the conf volume (the helper is not used); `dk <env> db restore --dry-run` shows the volume config status, not "not used". Untested outside unit tests.
+7. A `stack.services.db` that is not `db`: `db restore` stops, runs, restarts and waits on that service.
 
 Quadlet (a throwaway Fedora CoreOS host, as in "How the hand-tests were run"):
 

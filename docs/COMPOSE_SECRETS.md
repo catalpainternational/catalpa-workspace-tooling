@@ -388,10 +388,13 @@ options> --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE [-
 (contract v1; the flags come from the unit's `Secret=pgbr_s3_write_key|secret,type=mount,target=…` lines and only
 when the target isn't the helper's default). Before using it dk asks the host for `--version` (`1`); an image
 without the helper stops `db restore` / `restore` / `host create` with a message that names that section and
-Bero slice 6, before the app or db is stopped (`podman`/ssh failures are reported as themselves, not as a missing
-helper). So until the Bero image has the helper, an opted-in env still can't restore, but it is told why;
-`host create --empty` is the way to start one. Read mode is unchanged (the read keys are variables). **Built and
-unit-tested only: not run against a real helper image, a real S3 repository or Podman** (the checklist is in
+Bero slice 6, before the app or db is stopped (a `podman`/ssh failure, exit 1, 125 or 255, is reported as
+"could not check", not as a missing helper; only 126/127 or other output means no helper). So until the Bero image has the helper, an opted-in env still can't restore, but it is told why;
+`host create --empty` is the way to start one. Read mode is unchanged on quadlet (the read keys are variables, `restore.pgbackrest` is set, so the helper is
+not used) and, **on compose, the helper is used in write mode only**: a compose project that opted in but restores
+from another env's backups (`PGBR_S3_READ_*`) keeps the conf-volume path. **Built and
+unit-tested only: not run against a real helper image, a real S3 repository or Podman, and compose read mode
+(`restore_from`) on an opted-in project is covered by unit tests only** (the checklist is in
 [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md#slice-2a-hand-test-plan)). Separately, `restorable()` no longer treats a failing lookup as an empty repository for any env: a non-zero
 exit or unparseable output stops `host create` ("not starting an empty volume over backups that may exist"); an
 exit 0 with no backup (restic: no repository) is still "nothing to restore". **Found by a hand-test, and the first fix was incomplete:** with a bad S3 key `pgbackrest --output=json info` exits 0 and reports the failure inside the JSON (`[{"backup": [], "name": "main", "status": {"code": 99, "message": "other"}}]`), which read as "no backup yet". Now every stanza's `status.code` is checked: 0, 1 and 2 (ok, missing stanza path, no valid backups) and an empty list count as empty, every other code (99, and 3 to 6 as pgBackRest documents them) stops with `dk <env> db info` as the place to see the detail. For restic, "Is there a repository at the following location?" is printed for a missing repository and for access denied alike, so it no longer counts: an access-denied/403/credentials message is a failure, and only exit 10 or "repository does not exist" is empty. **Still unproven:** the exact JSON of a genuinely empty repository (code 1 or 2 is assumed, plus `[]`), the codes 3 to 6 from memory of pgBackRest's docs, and restic's exit code for a missing repository on S3. **Testable

@@ -1178,12 +1178,36 @@ def test_restorable_stops_with_the_message_when_the_image_has_no_helper(tmp_path
 
 
 @needs_compose
-def test_a_helper_probe_that_could_not_run_is_not_a_missing_helper(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rc,out,missing", [
+    (127, b"", True), (126, b"", True), (0, b"2\n", True), (0, b"", True),
+    (1, b"", False), (125, b"", False), (255, b"", False),
+])
+def test_helper_detection_only_127_126_or_other_output_means_missing(
+    tmp_path: Path, rc: int, out: bytes, missing: bool
+) -> None:
+    """Exit 1 (an unreachable ssh host or daemon), 125 (image missing) and 255 are 'could not check',
+    never 'the image has no helper' (which would tell the user to drop their secrets)."""
     from catalpa_tooling.fcos.backend import Usage
 
-    b = _opted_in_backend(tmp_path, _helper_runner([], version=(255, b"")))
-    with pytest.raises(Usage, match=r"could not check the db image"):
+    b = _opted_in_backend(tmp_path, _helper_runner([], version=(rc, out)))
+    with pytest.raises(Usage) as exc:
         b.restorable()
+    text = str(exc.value)
+    assert ("has no /usr/local/bin/pgbackrest-secret-conf" in text) is missing
+    assert ("could not check" in text) is (not missing)
+    if not missing:
+        assert "remove the two secrets" not in text
+
+
+@needs_compose
+def test_read_mode_restorable_does_not_use_the_helper(tmp_path: Path) -> None:
+    calls: list = []
+    b = _opted_in_backend(tmp_path, _helper_runner(calls))
+    b.committed.manifest["restore"] = {
+        "from": "prod", "pgbackrest": ["Secret=x,type=env,target=PGBACKREST_REPO1_S3_KEY"]}
+    calls.clear()
+    b.restorable()
+    assert all("--version" not in _flat(c) and _HELPER not in _flat(c) for c in calls)
 
 
 @needs_compose
