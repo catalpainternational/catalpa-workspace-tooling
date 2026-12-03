@@ -366,6 +366,14 @@ container gets them as `type=env` (`restore_spec`, unchanged by Q5; slice 2a's r
 Moving them to files needs the same entrypoint support the write side waits for; not done here. The READ key and
 secret are therefore in that transient container's environment (read-only credential, removed at exit).
 
+**Compose read-mode recovery** (found by the maintainer's hand-test, after the one-off worked): PostgreSQL's `restore_command`
+(`archive-get`) runs inside `db`, which has no read settings, so recovery failed (`[103] unable to find a valid
+repository`). dk now recreates `db` once with the READ settings (the key and secret as the two declared secrets'
+mounted files, by pointing `PGBR_S3_WRITE_KEY` / `_SECRET` at the read values for that one `up`; the rest as variables),
+then again without them once recovery is complete; details and the security decision in
+[PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-changes-in-dk). **Quadlet** is not affected: the restore one-off replays the
+source's WAL itself (`_replay_wal_here`), so the `db` unit starts out of recovery. Not run against real S3.
+
 **Hand-tested** (2026-12-03, a Fedora CoreOS droplet; a throwaway quadlet env copied from a project's
 staging, `backups: [db, files]`, no `restore_from`, its own Spaces bucket; `host create` on a new volume
 without `--empty`; results on #289). This tested `restorable()` and its refusals for an env that is **not**

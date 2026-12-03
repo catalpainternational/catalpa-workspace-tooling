@@ -762,3 +762,117 @@ def test_probe_error_is_caught_by_the_stanza_flow(capsys) -> None:
     ):
         rc = run_bkp_db_stanza_create_flow("compose.yaml", opted_in_env(), image=IMAGE, config=CONFIG)
     assert rc == 1 and "Cannot connect" in capsys.readouterr().err
+
+
+# --- read mode: recovery needs archive-get inside `db` (second gap found by the hand-test) -------------
+
+
+def _run_restore_read(pg, *, wait=None, up_rcs=None, capsys=None):
+    stack, m = _restore_patches(pg)
+    if up_rcs is not None:
+        m["up"].side_effect = up_rcs
+    if wait is not None:
+        m["wait"].side_effect = wait
+    run = []
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0):
+        orig = pg.run_interruptible
+
+        def spy(argv, **kw):
+            run.append(list(argv))
+            return orig(argv, **kw)
+
+        with patch.object(pg, "run_interruptible", spy):
+            rc = run_restore_offline(
+                opted_in_read_env(), compose_file="compose.yaml", env_name="reader", skip_confirm=True, config=CONFIG
+            )
+    return rc, m, run
+
+
+def test_recovery_env_is_the_read_settings_with_key_and_secret_as_secret_sources() -> None:
+    from catalpa_tooling.pgbackrest_env import pgbackrest_recovery_env
+
+    out = pgbackrest_recovery_env(opted_in_read_env())
+    assert out["PGBR_S3_WRITE_KEY"] == KEY and out["PGBR_S3_WRITE_SECRET"] == SECRET
+    assert out["PGBACKREST_REPO1_TYPE"] == "s3" and out["PGBACKREST_STANZA"]
+    # the read key and secret are NOT plain variables of db
+    assert "PGBACKREST_REPO1_S3_KEY" not in out and "PGBACKREST_REPO1_S3_KEY_SECRET" not in out
+    assert KEY not in [v for k, v in out.items() if k.startswith("PGBACKREST_")]
+    assert pgbackrest_recovery_env(opted_in_env()) == {}
+
+
+def test_read_restore_recovers_with_read_settings_then_recreates_without(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, _ = _run_restore_read(pg)
+    assert rc == 0
+    first, final = m["up"].call_args_list
+    assert first.kwargs["force_recreate"] and final.kwargs["force_recreate"]
+    assert first.kwargs["extra_env"]["PGBR_S3_WRITE_KEY"] == KEY
+    assert not final.kwargs.get("extra_env")  # the final state has no read settings
+    assert m["wait"].call_count == 2  # recovery, then the restart without credentials
+    err = capsys.readouterr().err
+    assert KEY not in err and SECRET not in err
+
+
+def test_read_restore_recovery_values_are_in_env_never_in_argv() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    seen = []
+    with patch.object(pg, "run_interruptible", lambda argv, **kw: seen.append((list(argv), kw.get("env"))) or subprocess.CompletedProcess(argv, 0)), \
+         patch.object(pg, "compose_dash_f_args", return_value=["-f", "compose.yaml"]):
+        pg._compose_up_db("compose.yaml", opted_in_read_env(), force_recreate=True, extra_env={"PGBR_S3_WRITE_KEY": KEY})
+    argv, env = seen[0]
+    assert KEY not in " ".join(argv) and env["PGBR_S3_WRITE_KEY"] == KEY
+
+
+def test_read_restore_final_recreate_failure_says_what_state_db_is_in(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, _ = _run_restore_read(pg, up_rcs=[0, 7])
+    err = capsys.readouterr().err
+    assert rc == 7 and "holds the READ key and secret as secret files" in err
+    assert KEY not in err and SECRET not in err
+
+
+def test_read_restore_recovery_that_exits_removes_the_container(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, run = _run_restore_read(pg, wait=[(False, "`docker compose logs -f db` exited before PostgreSQL reported recovery complete.")])
+    assert rc == 1 and m["up"].call_count == 1
+    assert any(a[-3:] == ["rm", "-sf", "db"] for a in run)  # no read key left in a stopped container
+    assert "was removed so the READ key does not stay" in capsys.readouterr().err
+
+
+def test_read_restore_timeout_leaves_db_running_and_says_so(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, run = _run_restore_read(pg, wait=[(False, "timed out after 5s waiting for `x` in `db` logs.")])
+    err = capsys.readouterr().err
+    assert rc == 1 and not any("rm" in a for a in run)
+    assert "may still be recovering" in err and "holds the READ key and secret as secret files" in err
+
+
+def test_up_failure_in_read_recovery_removes_the_container(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, run = _run_restore_read(pg, up_rcs=[5])
+    assert rc == 5 and any(a[-3:] == ["rm", "-sf", "db"] for a in run)
+
+
+def test_write_mode_restore_recreates_db_once_without_extras() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg)
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0):
+        rc = run_restore_offline(
+            opted_in_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG
+        )
+    assert rc == 0 and m["up"].call_count == 1 and not m["up"].call_args.kwargs.get("extra_env")
+
+
+def test_read_dry_run_describes_the_two_recreates(minimal_project, capsys) -> None:
+    from catalpa_tooling.pgbackrest_db import plan_restore_offline
+
+    plan_restore_offline(opted_in_read_env(), compose_file="compose.yaml", env_name="reader", config=minimal_project)
+    err = capsys.readouterr().err
+    assert "recreate `db` without them" in err and KEY not in err and SECRET not in err

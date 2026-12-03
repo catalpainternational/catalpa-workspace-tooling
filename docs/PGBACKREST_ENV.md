@@ -132,6 +132,25 @@ container is transient, and this is the same accepted exposure as the quadlet `r
 opted-in project in read mode (status lines say so). Before slice 2a's read-mode fix such a restore ran
 pgBackRest with no configuration at all (found by the maintainer's hand-test; it predates #291).
 
+**Recovery (a second gap found by the hand-test).** After the one-off, PostgreSQL recovers inside `db`, and its
+`restore_command` (`pgbackrest archive-get`) needs the repository, which `db` has no settings for in read mode.
+So dk (`pgbackrest_recovery_env`) recreates `db` **once** with the READ settings: the non-secret ones as the
+`PGBACKREST_*` variables `db`'s compose passes through, and the READ key and secret as the values of the two WRITE
+secrets' source variables (`PGBR_S3_WRITE_KEY` / `_SECRET`) **for that one `docker compose up` only**, so the image's
+entrypoint helper writes its 0600 conf from **mounted files**: the read key is never an environment variable of `db`
+(checked with real Docker: conf `600 postgres`, no key or secret in `env` or `docker inspect`). When PostgreSQL reports
+recovery complete, `db` is recreated **again without them**. If recovery fails after the first recreate, `db` is
+removed (the restored data stays) so the read key does not stay in a stopped container; on a timeout or Ctrl-C `db`
+is left running and dk says it holds the READ settings and how to recreate it without them. Afterwards the project's
+compose still enables archiving: with no credentials `archive_command` fails and logs, as it does for any env without
+backups. **This is a security decision for the maintainer:** the read credentials of another env's backups are in
+`db` as files for the duration of recovery. The alternative, not chosen, is self-contained backups (`archive-copy`,
+so the backup carries the WAL it needs); the quadlet render takes a third route (below).
+**Quadlet** has no such gap: `_replay_wal_here` replays the source's WAL inside the restore one-off with the read key
+(temporary Postgres, no connections, no archiving), promotes and stops it, so the `db` unit starts on a cluster that
+is already out of recovery and never needs the repository (pinned by `tests/test_restore_from.py`). That design keeps
+the read key out of `db` entirely; adopting it for compose is the better option if the maintainer prefers.
+
 ### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
 
 Status: **adopted by the maintainer (2026-12-03)** as the way dk's one-offs get the S3 credentials, over the

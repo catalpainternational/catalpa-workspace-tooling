@@ -113,6 +113,22 @@ def pgbackrest_read_env(env: dict[str, str]) -> dict[str, str]:
     return _container_options(env, PREFIX_READ, secrets=True)
 
 
+def pgbackrest_recovery_env(env: dict[str, str]) -> dict[str, str]:
+    """The process-environment overrides for the ONE ``docker compose up`` that recreates ``db`` so it
+    can recover a read-mode restore (``archive-get`` needs the repository): the non-secret READ settings
+    as the ``PGBACKREST_*`` names ``db``'s compose passes through, and the READ key and secret as the
+    values of the two WRITE secrets' source variables, so the image's helper writes its conf from
+    **mounted files**; the read key is never a plain environment variable of ``db``. Empty unless the
+    env is in read mode. Values only ever go in the environment of that one command, never in argv.
+    """
+    if resolve_mode(env) != "read":
+        return {}
+    out = _container_options(env, PREFIX_READ, secrets=False)
+    for suffix in SECRET_SUFFIXES:
+        out[f"{PREFIX_WRITE}{suffix}"] = _text(env, f"{PREFIX_READ}{suffix}")
+    return out
+
+
 def _container_options(env: dict[str, str], prefix: str, *, secrets: bool) -> dict[str, str]:
     options: dict[str, str] = {"repo1-type": "s3"}
     for suffix, option in PGBR_OPTION.items():

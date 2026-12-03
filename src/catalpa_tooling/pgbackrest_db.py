@@ -26,7 +26,7 @@ from catalpa_tooling.stack_volumes import (
     postgres_data_volume_name,
 )
 from catalpa_tooling import pgbackrest_oneoff as oneoff
-from catalpa_tooling.pgbackrest_env import pgbackrest_read_env
+from catalpa_tooling.pgbackrest_env import pgbackrest_read_env, pgbackrest_recovery_env
 from catalpa_tooling.pgbackrest_volume_config import (
     _pgdata_has_control_file,
     HELPER_CHECK_ERRORS,
@@ -1116,8 +1116,11 @@ def _compose_up_db(
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
     service: str = DEFAULT_DB_SERVICE,
+    extra_env: dict[str, str] | None = None,
 ) -> int:
-    """``docker compose up -d <db service>`` (optionally ``--force-recreate`` after offline restore)."""
+    """``docker compose up -d <db service>`` (optionally ``--force-recreate`` after offline restore).
+
+    ``extra_env`` is added to the process environment of this one command only (values, never argv)."""
     f_args = compose_dash_f_args(
         compose_file, env, config=config, env_name=dk_env_name, compose_verb="up"
     )
@@ -1131,9 +1134,12 @@ def _compose_up_db(
     if force_recreate:
         argv.append("--force-recreate")
     argv.append(service)
+    process_env = _merged_process_env(env)
+    if extra_env:
+        process_env.update(extra_env)
     r = run_interruptible(
         argv,
-        env=_merged_process_env(env),
+        env=process_env,
         stdin=subprocess.DEVNULL,
         check=False,
     )
@@ -1223,6 +1229,9 @@ def _remove_interrupted_compose_run_db(
         check=False,
         print_cmd=False,
     )
+
+
+_TIMED_OUT_PREFIX = "timed out after "
 
 
 def _restore_recovery_timeout_sec(env: dict[str, str]) -> int:
@@ -1345,7 +1354,7 @@ def wait_db_logs_for_recovery_ready(
             )
         return (
             False,
-            f"timed out after {timeout_sec}s waiting for `{_PG_RECOVERY_READY_LOG}` in `db` logs.",
+            f"{_TIMED_OUT_PREFIX}{timeout_sec}s waiting for `{_PG_RECOVERY_READY_LOG}` in `db` logs.",
         )
     except KeyboardInterrupt:
         _terminate_log_follower(proc)
@@ -1501,7 +1510,12 @@ def plan_restore_offline(
     print(
         f"  Steps: ensure volumes → {sync_step} → "
         "stop `db` if running → pgBackRest restore → "
-        "`docker compose up -d --force-recreate db` → wait for recovery → post-restore hooks",
+        + (
+            "`docker compose up -d --force-recreate db` with the READ settings (key and secret as secret files) → "
+            "wait for recovery → recreate `db` without them → post-restore hooks"
+            if oneoff.uses_read_variables(env)
+            else "`docker compose up -d --force-recreate db` → wait for recovery → post-restore hooks"
+        ),
         file=sys.stderr,
     )
     if oneoff.uses_read_variables(env):
@@ -1527,6 +1541,38 @@ def plan_restore_offline(
             dry_run=True,
         )
     return 0
+
+
+_RECOVERY_CREDENTIALS_STATE = (
+    " State: `{service}` holds the READ key and secret as secret files and the READ settings as variables"
+    " until it is recreated without them (`dk <env> compose up -d --force-recreate {service}`, or"
+    " `docker compose rm -sf {service}` to remove it)."
+)
+
+
+def _drop_recovery_credentials(compose_file: str, env: dict[str, str], service: str) -> None:
+    """Remove the ``db`` container that was started with the READ settings (its secret files live in the
+    container), so a failed recovery does not leave the read key behind; the restored data stays."""
+    rc = run_interruptible(
+        ["docker", "compose", "-f", compose_file, "rm", "-sf", service],
+        env=_merged_process_env(env),
+        stdin=subprocess.DEVNULL,
+        check=False,
+    ).returncode
+    if rc == 0:
+        print(
+            f"pgBackRest restore: recovery failed; `{service}` was removed so the READ key does not stay in a "
+            f"container. The data directory is restored but not recovered; fix the cause (see the logs above), "
+            f"then start it with `dk <env> compose up -d {service}` (without the READ settings it cannot "
+            "fetch WAL: re-run `db restore`).",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"pgBackRest restore: recovery failed and removing `{service}` failed (exit {rc}). "
+            + _RECOVERY_CREDENTIALS_STATE.format(service=service),
+            file=sys.stderr,
+        )
 
 
 def run_restore_offline(
@@ -1672,14 +1718,32 @@ def run_restore_offline(
         "recovery (log line: database system is ready to accept connections)…",
         file=sys.stderr,
     )
+    # Read mode of an opted-in project: `db` itself holds no read settings, but recovery runs the
+    # restore_command (archive-get) inside it, so this ONE recreate gets them (key and secret as the two
+    # secrets' mounted files, never as plain variables); the next recreate takes them away again.
+    recovery_env = pgbackrest_recovery_env(env) if oneoff.uses_read_variables(env) else {}
+    if recovery_env:
+        print(
+            f"pgBackRest restore: `{service}` is started with the READ settings for recovery (the read key and "
+            "secret as mounted secret files, the settings as variables); it is recreated without them "
+            "once recovery is complete.",
+            file=sys.stderr,
+        )
     logs_since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rc_up = _compose_up_db(
-        compose_file, env, force_recreate=True, config=config, dk_env_name=env_name, service=service
+        compose_file,
+        env,
+        force_recreate=True,
+        config=config,
+        dk_env_name=env_name,
+        service=service,
+        extra_env=recovery_env,
     )
     if rc_up == 130:
         print("pgBackRest restore: cancelled during `db` startup.", file=sys.stderr)
         print(
-            "The data directory was restored; start `db` with `docker compose up -d db` when ready.",
+            "The data directory was restored; start `db` with `docker compose up -d db` when ready."
+            + (_RECOVERY_CREDENTIALS_STATE.format(service=service) if recovery_env else ""),
             file=sys.stderr,
         )
         return rc_up
@@ -1689,6 +1753,8 @@ def run_restore_offline(
             "The data directory was restored; start `db` manually when ready.",
             file=sys.stderr,
         )
+        if recovery_env:
+            _drop_recovery_credentials(compose_file, env, service)
         return rc_up
 
     timeout_sec = _restore_recovery_timeout_sec(env)
@@ -1699,17 +1765,55 @@ def run_restore_offline(
     except KeyboardInterrupt:
         print("pgBackRest restore: cancelled while waiting for PostgreSQL recovery.", file=sys.stderr)
         print(
-            "The `db` service may still be recovering; check `docker compose logs -f db`.",
+            "The `db` service may still be recovering; check `docker compose logs -f db`."
+            + (_RECOVERY_CREDENTIALS_STATE.format(service=service) if recovery_env else ""),
             file=sys.stderr,
         )
         return 130
     if not ok:
         print(f"pgBackRest restore: {reason}", file=sys.stderr)
+        if recovery_env and not reason.startswith(_TIMED_OUT_PREFIX):
+            # Recovery ended (the container exited): remove it, so the read key does not stay in a stopped container.
+            _drop_recovery_credentials(compose_file, env, service)
+        else:
+            print(
+                "The `db` service may still be recovering; check `docker compose logs -f db`."
+                + (_RECOVERY_CREDENTIALS_STATE.format(service=service) if recovery_env else ""),
+                file=sys.stderr,
+            )
+        return 1
+
+    if recovery_env:
         print(
-            "The `db` service may still be recovering; check `docker compose logs -f db`.",
+            f"pgBackRest restore: recovery is complete; recreating `{service}` without the READ settings…",
             file=sys.stderr,
         )
-        return 1
+        logs_since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc_final = _compose_up_db(
+            compose_file, env, force_recreate=True, config=config, dk_env_name=env_name, service=service
+        )
+        if rc_final != 0:
+            print(
+                f"pgBackRest restore: the final `docker compose up -d --force-recreate {service}` failed "
+                f"(exit {rc_final}). {_RECOVERY_CREDENTIALS_STATE.format(service=service)}",
+                file=sys.stderr,
+            )
+            return rc_final if rc_final else 1
+        try:
+            ok, reason = wait_db_logs_for_recovery_ready(
+                compose_file, env, timeout_sec=timeout_sec, since=logs_since, service=service
+            )
+        except KeyboardInterrupt:
+            print("pgBackRest restore: cancelled while `db` restarted.", file=sys.stderr)
+            return 130
+        if not ok:
+            print(f"pgBackRest restore: {reason}", file=sys.stderr)
+            print(
+                f"`{service}` was recreated without the READ settings and did not report ready; "
+                "check `docker compose logs -f db`.",
+                file=sys.stderr,
+            )
+            return 1
 
     print(
         "pgBackRest restore: PostgreSQL finished recovery and is ready to accept connections.",

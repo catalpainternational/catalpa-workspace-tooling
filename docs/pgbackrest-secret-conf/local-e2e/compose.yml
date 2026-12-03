@@ -25,6 +25,10 @@ services:
       PGBACKREST_REPO1_RETENTION_FULL_TYPE:
       PGBACKREST_REPO1_RETENTION_FULL:
       PGBACKREST_START_FAST:
+      # A full backup of a fresh cluster is ~1000 small files: one worker took 4 minutes to sgp1,
+      # bundling and workers make it seconds.
+      PGBACKREST_REPO1_BUNDLE: "y"
+      PGBACKREST_PROCESS_MAX: "4"
     volumes:
       - pgdata:/var/lib/postgresql
     secrets:
