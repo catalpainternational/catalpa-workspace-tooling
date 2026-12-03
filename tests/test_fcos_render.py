@@ -1126,32 +1126,123 @@ def _runner(calls: list):
     return run
 
 
+def _helper_runner(calls: list, *, version: tuple[int, bytes] = (0, b"1\n"), info: bytes = b"[]"):
+    """Answers the helper's ``--version`` probe and the one-off itself (what ``pgbackrest info``
+    printed: see ``_ERR_INFO`` for the real shape of an error)."""
+    import subprocess
+
+    def run(argv, *, input=None, tty=False):
+        calls.append(argv)
+        if " --version" in _flat(argv):
+            return subprocess.CompletedProcess(argv, version[0], version[1], b"")
+        return subprocess.CompletedProcess(argv, 0, info, b"")
+
+    return run
+
+
+def _flat(argv) -> str:
+    return argv if isinstance(argv, str) else " ".join(argv)
+
+
+_HELPER = "/usr/local/bin/pgbackrest-secret-conf"
+_FILES = "--key-file /run/secrets/pgbr_s3_write_key --secret-file /run/secrets/pgbr_s3_write_secret --user postgres --"
+
+
 @needs_compose
-def test_restorable_is_refused_for_an_opted_in_env_and_runs_nothing(tmp_path: Path) -> None:
+def test_restorable_runs_the_db_probe_through_the_helper_for_an_opted_in_env(tmp_path: Path) -> None:
+    calls: list = []
+    b = _opted_in_backend(tmp_path, _helper_runner(calls))
+    calls.clear()
+    assert b.restorable()["db"] is False
+    probe, one_off = (_flat(c) for c in calls[:2])
+    assert f"--entrypoint {_HELPER} ghcr.io/example/bero_shape-db:v7.4.1 --version" in probe
+    assert f"--user root --entrypoint {_HELPER} ghcr.io/example/bero_shape-db:v7.4.1 {_FILES} pgbackrest --output=json info" in one_off
+    # No conf volume mounted by dk, no secret as a value: only the unit's file mounts.
+    assert "--entrypoint pgbackrest" not in one_off
+    assert "type=mount,target=/run/secrets/pgbr_s3_write_key" in one_off
+    assert "S3_KEY" not in one_off and "S3_KEY_SECRET" not in one_off
+
+
+@needs_compose
+def test_restorable_stops_with_the_message_when_the_image_has_no_helper(tmp_path: Path) -> None:
     from catalpa_tooling.fcos.backend import Usage
 
     calls: list = []
-    b = _opted_in_backend(tmp_path, _runner(calls))
+    b = _opted_in_backend(tmp_path, _helper_runner(calls, version=(127, b"")))
     calls.clear()
-    with pytest.raises(Usage, match=r"slice 6 of #149"):
+    with pytest.raises(Usage, match=r"has no /usr/local/bin/pgbackrest-secret-conf") as exc:
         b.restorable()
-    assert calls == []
+    assert "docs/PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1" in str(exc.value)
+    assert "slice 6" in str(exc.value)
+    assert len(calls) == 1  # no one-off started
 
 
 @needs_compose
-def test_db_restore_line_is_refused_for_an_opted_in_env(tmp_path: Path) -> None:
+def test_a_helper_probe_that_could_not_run_is_not_a_missing_helper(tmp_path: Path) -> None:
     from catalpa_tooling.fcos.backend import Usage
 
-    b = _opted_in_backend(tmp_path, _runner([]))
-    with pytest.raises(Usage, match=r"M8_SECRETS_AS_FILES"):
-        b._db_restore_line([])
+    b = _opted_in_backend(tmp_path, _helper_runner([], version=(255, b"")))
+    with pytest.raises(Usage, match=r"could not check the db image"):
+        b.restorable()
 
 
 @needs_compose
-def test_the_refusal_does_not_apply_in_read_mode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("code", [99, 3])
+def test_restorable_keeps_failing_loudly_through_the_helper(tmp_path: Path, code: int) -> None:
+    """An error status in `pgbackrest info`'s JSON (exit 0) is a failure, not an empty repository."""
+    from catalpa_tooling.fcos.backend import Usage
+
+    info = _ERR_INFO.replace(b'"code": 99', f'"code": {code}'.encode())
+    b = _opted_in_backend(tmp_path, _helper_runner([], info=info))
+    with pytest.raises(Usage, match="Not starting an empty volume over backups that may exist"):
+        b.restorable()
+
+
+@needs_compose
+def test_db_restore_line_goes_through_the_helper_for_an_opted_in_env(tmp_path: Path) -> None:
+    b = _opted_in_backend(tmp_path, _runner([]))
+    line = b._db_restore_line(["--type=immediate"])
+    assert f"--user root --entrypoint {_HELPER} ghcr.io/example/bero_shape-db:v7.4.1 {_FILES} sh -c " in line
+    assert "restore --delta --type=immediate" in line
+    assert "--entrypoint sh" not in line
+    assert "S3_KEY=" not in line and "S3_KEY_SECRET=" not in line
+    # The image comes after the unit's own options, so a unit `User=` cannot override root.
+    assert line.index("--user root") > line.index("--secret pgbr_s3_write_key")
+
+
+@needs_compose
+def test_db_restore_requires_the_helper_before_it_stops_anything(tmp_path: Path) -> None:
+    from catalpa_tooling.fcos.backend import Usage
+
+    calls: list = []
+    b = _opted_in_backend(tmp_path, _helper_runner(calls, version=(127, b"")))
+    b._hooks_problem = lambda **kw: None  # type: ignore[method-assign]
+    calls.clear()
+    with pytest.raises(Usage, match="pgbackrest-secret-conf"):
+        b.db_restore([], yes=True, dry_run=False)
+    assert all("systemctl" not in _flat(c) for c in calls)
+
+
+@needs_compose
+def test_read_mode_does_not_use_the_helper(tmp_path: Path) -> None:
     b = _opted_in_backend(tmp_path, _runner([]))
     b.committed.manifest["restore"] = {"from": "prod", "pgbackrest": ["Secret=x,type=env,target=PGBACKREST_REPO1_S3_KEY"]}
-    assert b._s3_files_refusal("db restore") is None
+    assert b._s3_files() is False
+    assert _HELPER not in b._db_restore_line([])
+
+
+@needs_compose
+def test_non_default_mount_targets_become_flags_and_default_ones_do_not() -> None:
+    from catalpa_tooling.pgbackrest_oneoff import quadlet_secret_targets
+
+    default = (
+        "Secret=pgbr_s3_write_key,type=mount,target=/run/secrets/pgbackrest_s3_key,mode=0400\n"
+        "Secret=pgbr_s3_write_secret,type=mount,target=/run/secrets/pgbackrest_s3_key_secret\n"
+    )
+    assert quadlet_secret_targets(default) == (
+        "/run/secrets/pgbackrest_s3_key", "/run/secrets/pgbackrest_s3_key_secret")
+    other = "Secret=pgbr_s3_write_key,type=mount,target=/x/k\nSecret=pgbr_s3_write_secret,type=mount\n"
+    assert quadlet_secret_targets(other) == ("/x/k", "/run/secrets/pgbr_s3_write_secret")
 
 
 @needs_compose

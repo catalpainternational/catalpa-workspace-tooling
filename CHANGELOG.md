@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **pgBackRest one-offs get their S3 credentials through the image helper `pgbackrest-secret-conf`, for projects
+  that declare the S3 key and secret as compose secrets (#149, slice 2a).** For such a project (the slice 1 opt-in)
+  the one-offs that skip the image's entrypoint run `--entrypoint /usr/local/bin/pgbackrest-secret-conf … --user
+  postgres -- pgbackrest …` as root, so the helper reads the mounted secret files and writes the 0600 conf (contract
+  v1, `docs/PGBACKREST_ENV.md`): on compose `db configure stanza-create` (the repository probe and `stanza-create
+  --no-online`), the `db configure verify` preflight and `db restore`, as `docker compose run` of the `db` service
+  (its secrets, `PGBACKREST_*`, PGDATA, network; no conf volume); on quadlet hosts `db restore`, `restore` and
+  `host create`'s restore check, which Q5 used to refuse, as `podman run` with the `db` unit's secret mounts
+  (`restorable()` still fails loudly on an error status in `pgbackrest info`). `--key-file`/`--secret-file` are
+  passed when the secrets are mounted at non-default targets. Before using it dk runs `… --version` (expects `1`); an
+  image without the helper stops the command with a message that names the contract and Bero slice 6. For an opted-in
+  project `up`, `db configure`, `db restore` and the smoke paths no longer materialize the conf volumes and say so.
+  A project that has not opted in is unchanged, conf volumes included (slice 2b, deleting that code, is deferred to
+  2.x). **Needs an image with the helper (Bero slice 6); untested against one**: unit tests, and
+  `docs/pgbackrest-secret-conf/test-dk-one-offs.sh` against a local stub image, only. Hand-test plan in
+  `docs/M8_SECRETS_AS_FILES.md`.
 - **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
   secrets (#149, slice Q5).** If the compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
   `PGBR_S3_WRITE_SECRET` (the slice 1 opt-in) and lists them on `db`, the `db` unit mounts them (`type=mount`,

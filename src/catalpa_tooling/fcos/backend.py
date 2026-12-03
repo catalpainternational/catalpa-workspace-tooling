@@ -30,6 +30,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.fcos.host import Committed, Host, HostError, load_committed, run, stack_units
 from catalpa_tooling.fcos.render import generated_dir
@@ -391,19 +392,34 @@ class Backend:
             "and has no repository of its own to write to"
         )
 
-    def _s3_files_refusal(self, what: str) -> Usage | None:
-        """For an env whose pgBackRest S3 key and secret are mounted files (#149 Q5): ``what``
-        starts a one-off with ``--entrypoint``, which skips the image's entrypoint, the only thing
-        that would turn the files into pgBackRest's configuration. Refused until the image
-        provides a way (Bero slice 6)."""
-        if not self.committed.manifest.get("pgbackrest_s3_files") or self.restore.get("pgbackrest"):
-            return None
-        return Usage(
-            f"dk {self.env_name} {what}: this env's pgBackRest S3 key and secret are mounted files "
-            "(#149 Q5), and this one-off container skips the image's entrypoint, so nothing would "
-            "read them. Refused until the image gives one-offs a way to read the files (slice 6 of "
-            "#149, docs/M8_SECRETS_AS_FILES.md). `host create --empty` starts with no restore"
+    def _s3_files(self) -> bool:
+        """Whether this env's own pgBackRest S3 key and secret are mounted files (#149 Q5). Its
+        one-offs skip the image's entrypoint, so they run through the image's
+        ``pgbackrest-secret-conf`` helper (slice 2a). Read mode (``restore_from``) gets its read
+        keys as variables and doesn't."""
+        return bool(self.committed.manifest.get("pgbackrest_s3_files")) and not self.restore.get("pgbackrest")
+
+    def _helper_flags(self) -> list[str]:
+        """``--key-file`` / ``--secret-file`` for the targets the db unit mounts the secrets at, when
+        they aren't the helper's defaults."""
+        return oneoff.file_flags(*oneoff.quadlet_secret_targets(self._db_quadlet()))
+
+    def _require_helper(self, what: str) -> None:
+        """Stop with the message when the db image has no ``pgbackrest-secret-conf`` (asks the
+        host: ``podman run --entrypoint … --version``). Call before anything is stopped."""
+        image = podman_run_args(self._db_quadlet(), volumes=volume_names(self.committed))[-1]
+        r = self.host.ssh(
+            self.login, shlex.join(oneoff.version_argv(["podman", "run", "--rm"], image)), check=False
         )
+        if oneoff.version_is_supported(r.returncode, r.stdout):
+            return
+        stderr = (r.stderr or b"").decode(errors="replace").strip()[-300:]
+        if r.returncode in (125, 255):  # podman or ssh itself failed: no answer about the image
+            raise Usage(
+                f"dk {self.env_name} {what}: could not check the db image for pgbackrest-secret-conf "
+                f"(exit {r.returncode}): {stderr or 'no error output'}"
+            )
+        raise Usage(f"dk {self.env_name} {what}: {oneoff.missing_helper_message(image)}")
 
     def _db_read_args(self) -> list[str]:
         """``podman run`` options for a one-off like db, with the read credentials instead of
@@ -531,9 +547,6 @@ class Backend:
             if any(a.startswith("--type=") for a in extra) and not any(a.startswith("--target-action") for a in extra):
                 extra.append("--target-action=promote")  # pgBackRest's default pauses: we wait for the end
         else:
-            refusal = self._s3_files_refusal("db restore")
-            if refusal:
-                raise refusal
             text = self._db_quadlet()
             if "PGBACKREST_" not in text:
                 raise Usage(f"{self.env_name}'s db has no pgBackRest repository (backups: [db] in info.yaml)")
@@ -545,6 +558,10 @@ class Backend:
         )
         if self.restore.get("pgbackrest"):
             inner += " && " + _replay_wal_here(source or "the source")
+        if self._s3_files():
+            # Through the image's helper (as root: it reads the root-only secret files, writes the
+            # 0600 conf, and runs the shell as postgres), not `--entrypoint sh` with no credentials.
+            return shlex.join(oneoff.podman_run_argv(run_args, self._helper_flags(), ["sh", "-c", inner]))
         return shlex.join(
             ["podman", "run", "--rm", "--user", "postgres", "--entrypoint", "sh", *run_args, "-c", inner]
         )
@@ -591,6 +608,8 @@ class Backend:
         if dry_run:
             print(f"dry-run: on {self.host.address} as {self.login}:\n{script}", file=sys.stderr)
             return self._dry_run_end(problem)
+        if self._s3_files():
+            self._require_helper("db restore")
         what = f"{source}'s backup" if source else "the backup"
         if not self._confirm(
             f"pgBackRest restore --delta of {what} into {self.env_name}'s database. {web} and "
@@ -631,6 +650,8 @@ class Backend:
         if dry_run:
             print(f"dry-run: on {self.host.address} as {self.login}:\n{script}", file=sys.stderr)
             return self._dry_run_end(problem)
+        if "db" in kinds and self._s3_files():
+            self._require_helper("restore")
         source = self.restore.get("from")
         what = " and ".join(
             x for x in (
@@ -674,14 +695,15 @@ class Backend:
         out: dict[str, bool] = {}
         for kind in self.restore_kinds():
             if kind == "db":
-                refusal = self._s3_files_refusal("restore check")
-                if refusal:
-                    raise refusal
                 args = self._db_read_args() if self.restore.get("pgbackrest") else podman_run_args(
                     self._db_quadlet(), volumes=volume_names(self.committed)
                 )
-                cmd = ["podman", "run", "--rm", "--user", "postgres", "--entrypoint", "pgbackrest", *args,
-                       "--output=json", "info"]  # fmt: skip
+                if self._s3_files():
+                    self._require_helper("restore check")
+                    cmd = oneoff.podman_run_argv(args, self._helper_flags(), ["pgbackrest", "--output=json", "info"])
+                else:
+                    cmd = ["podman", "run", "--rm", "--user", "postgres", "--entrypoint", "pgbackrest", *args,
+                           "--output=json", "info"]  # fmt: skip
             else:
                 _stem, text = self._restic_quadlet()
                 args = podman_run_args(text, volumes=volume_names(self.committed))

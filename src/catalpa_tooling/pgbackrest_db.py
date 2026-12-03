@@ -25,8 +25,11 @@ from catalpa_tooling.stack_volumes import (
     ensure_postgres_data_volume,
     postgres_data_volume_name,
 )
+from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.pgbackrest_volume_config import (
     _pgdata_has_control_file,
+    PgbackrestHelperMissing,
+    require_pgbackrest_helper,
     conflict_error_message,
     describe_pgbackrest_conf_status,
     ensure_pgbackrest_conf_before_restore,
@@ -35,6 +38,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     PgbackrestProbeUnavailable,
     pgbackrest_managed_conf_materialized,
     pgbackrest_stanza_exists_in_repo,
+    postgres_image_from_env,
     postgres_pg1_path,
     resolve_mode,
     run_pgbackrest_stanza_create,
@@ -246,9 +250,14 @@ def run_bkp_db_stanza_create_flow(
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
 ) -> int:
-    """Materialize conf if needed, ensure PGDATA, skip when stanza exists, then ``stanza-create``."""
+    """Materialize conf if needed, ensure PGDATA, skip when stanza exists, then ``stanza-create``.
+
+    A project that opted in to secrets-as-files has no conf volume: nothing is materialized, and the
+    repository probe and ``stanza-create`` run through ``pgbackrest-secret-conf`` (#149).
+    """
+    opted_in = oneoff.opted_in(env)
     try:
-        conf_present = pgbackrest_managed_conf_materialized(env, config=config)
+        conf_present = True if opted_in else pgbackrest_managed_conf_materialized(env, config=config)
     except PgbackrestProbeUnavailable as e:
         # Rewriting config we could not read is worse than stopping.
         print(f"pgBackRest stanza-create: {e}", file=sys.stderr)
@@ -264,7 +273,14 @@ def run_bkp_db_stanza_create_flow(
         if rc != 0:
             return rc
 
-    if pgbackrest_stanza_exists_in_repo(env, image=image, config=config):
+    try:
+        stanza_exists = pgbackrest_stanza_exists_in_repo(
+            env, image=image, config=config, compose_file=compose_file, dk_env_name=dk_env_name
+        )
+    except (PgbackrestHelperMissing, PgbackrestProbeUnavailable) as e:
+        print(f"pgBackRest stanza-create: {e}", file=sys.stderr)
+        return 1
+    if stanza_exists:
         print(
             "pgBackRest: stanza is healthy in repository (info status ok); skipping stanza-create.",
             file=sys.stderr,
@@ -291,7 +307,9 @@ def run_bkp_db_stanza_create_flow(
             )
             return 1
 
-    return run_pgbackrest_stanza_create(env, image=image, config=config)
+    return run_pgbackrest_stanza_create(
+        env, image=image, config=config, compose_file=compose_file, dk_env_name=dk_env_name
+    )
 
 
 def run_bkp_db_init(
@@ -1328,8 +1346,15 @@ def build_restore_offline_argv(
     *,
     compose_file: str,
     extra_pgbackrest_args: Sequence[str] | None = None,
+    config: ProjectConfig | None = None,
+    env_name: str | None = None,
 ) -> list[str] | None:
-    """Return ``docker compose run … pgbackrest restore`` argv, or ``None`` if env is invalid."""
+    """Return ``docker compose run … pgbackrest restore`` argv, or ``None`` if env is invalid.
+
+    For a project that opted in to secrets-as-files the one-off runs through
+    ``pgbackrest-secret-conf`` (``docker compose run … --entrypoint pgbackrest-secret-conf db
+    --user postgres -- pgbackrest … restore --delta``, no shell) instead of ``sh -c`` over a conf volume.
+    """
     err = validate_pgbackrest_env(env)
     if err:
         return None
@@ -1337,6 +1362,14 @@ def build_restore_offline_argv(
     if not stanza:
         return None
     extras = tuple(extra_pgbackrest_args or ())
+    if oneoff.opted_in(env):
+        service = config.stack_service("db") if config is not None and config.has_stack else DEFAULT_DB_SERVICE
+        return oneoff.compose_run_argv(
+            compose_dash_f_args(compose_file, env, config=config, env_name=env_name, compose_verb="run"),
+            service,
+            oneoff.env_file_flags(env),
+            ["pgbackrest", *_log_level_argv(env, for_restore=True), f"--stanza={stanza}", "restore", "--delta", *extras],
+        )
     extra_shell = " ".join(shlex.quote(a) for a in extras)
     inner = (
         f"pgbackrest {_log_level_argv_shell(env, for_restore=True)}"
@@ -1390,6 +1423,8 @@ def plan_restore_offline(
         env,
         compose_file=compose_file,
         extra_pgbackrest_args=extra_pgbackrest_args,
+        config=config,
+        env_name=env_name,
     )
     if restore_argv is None:
         print("pgBackRest restore: could not build restore command.", file=sys.stderr)
@@ -1474,6 +1509,14 @@ def run_restore_offline(
     ):
         return 1
 
+    if oneoff.opted_in(env):
+        # Before anything is stopped or confirmed: an image without the helper can't restore.
+        try:
+            require_pgbackrest_helper(env, image=postgres_image_from_env(env, config=config))
+        except (PgbackrestHelperMissing, PgbackrestProbeUnavailable) as e:
+            print(f"pgBackRest restore: {e}", file=sys.stderr)
+            return 1
+
     if not skip_confirm:
         print(
             "WARNING: This runs pgBackRest restore into the stack's postgres_data volume. "
@@ -1515,6 +1558,8 @@ def run_restore_offline(
         env,
         compose_file=compose_file,
         extra_pgbackrest_args=extra_pgbackrest_args,
+        config=config,
+        env_name=env_name,
     )
     if restore_argv is None:
         print("pgBackRest restore: could not build restore command.", file=sys.stderr)

@@ -127,13 +127,28 @@ def problems(env: dict[str, str]) -> list[str]:
     return [f"pgBackRest: missing required env for write mode: {', '.join(missing)}"] if missing else []
 
 
-def apply_pgbackrest_env(compose_config: dict, env_add: dict[str, str]) -> bool:
+def apply_pgbackrest_env(
+    compose_config: dict, env_add: dict[str, str], *, db_service: str = "db"
+) -> bool:
     """Add the opted-in project's ``PGBACKREST_*`` variables and secret sources to ``env_add``.
+
+    Also marks the opt-in for dk's own one-offs (``pgbackrest_oneoff``): a flag, plus the file
+    targets when the db service mounts the two secrets somewhere other than the helper's default.
 
     Returns whether the project opted in; when it didn't, ``env_add`` is untouched.
     """
     if not declares_pgbackrest_secrets(compose_config):
         return False
+    from catalpa_tooling import pgbackrest_oneoff as oneoff
+
+    env_add[oneoff.OPT_IN_ENV] = "1"
+    key_file, secret_file = oneoff.compose_secret_targets(compose_config, db_service)
+    for var, target, default in (
+        (oneoff.KEY_FILE_ENV, key_file, oneoff.DEFAULT_KEY_FILE),
+        (oneoff.SECRET_FILE_ENV, secret_file, oneoff.DEFAULT_SECRET_FILE),
+    ):
+        if target != default:
+            env_add[var] = target
     for message in problems(env_add):
         print(message, file=sys.stderr)
     env_add.update(pgbackrest_container_env(env_add))
@@ -176,4 +191,10 @@ def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[s
     """
     if not compose_file:
         return False
-    return apply_pgbackrest_env(_declared_compose_config(config, compose_file, env_add), env_add)
+    try:
+        db_service = config.stack_service("db") if config.has_stack else "db"
+    except Exception:  # a project with no stack.services.db: the compose default
+        db_service = "db"
+    return apply_pgbackrest_env(
+        _declared_compose_config(config, compose_file, env_add), env_add, db_service=db_service
+    )

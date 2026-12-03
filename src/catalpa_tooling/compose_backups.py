@@ -129,7 +129,9 @@ def pgbackrest(b: ComposeBackend, sub: str, ns: argparse.Namespace, *, dry_run: 
         if rc != 0 or mode is None:
             return rc
         if mode == "verify":
-            rc = run_pgbackrest_verify(env, image=img)
+            rc = run_pgbackrest_verify(
+                env, image=img, compose_file=compose_file, config=config, dk_env_name=b.env_name
+            )
             return rc if rc != 0 else pg.run_configure_verify_online_check(compose_file, env)
         if mode == "stanza-create":
             return pg.run_bkp_db_stanza_create_flow(
