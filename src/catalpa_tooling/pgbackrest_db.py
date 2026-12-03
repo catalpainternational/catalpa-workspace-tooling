@@ -102,6 +102,10 @@ def validate_pgbackrest_env(env: dict[str, str]) -> str | None:
     c = conflict_error_message(env)
     if c:
         return c
+    from catalpa_tooling.pgbackrest_env import incomplete_write_config, incomplete_write_config_message
+
+    if incomplete_write_config(env):  # an opted-in project, mid-setup (#149)
+        return incomplete_write_config_message(env)
     if not resolve_stanza(env):
         return (
             "pgBackRest: set PGBR_STANZA or PGBR_S3_WRITE_STANZA / PGBR_S3_READ_STANZA "
