@@ -118,9 +118,19 @@ is unchanged, and `up` still materializes the conf volumes until slice 2 removes
 `up` no longer materializes anything. `backups: [db]` still decides what an env does; the credentials still have
 to match it.
 
-**Read mode (`restore_from`).** Unchanged in spirit: `db` never gets the read keys. The restore's
-one-off container gets them as `PGBACKREST_*`, as the quadlet render's `restore_spec` already
-does, instead of a conf volume.
+**Read mode (`restore_from`).** `db` never gets the read keys. For an opted-in project (compose declares the
+two WRITE secrets) the restore's one-off gets the READ settings as `PGBACKREST_*` variables, as the quadlet
+render's `restore_spec` already does, **instead of a conf volume** and without the helper: dk runs
+`docker compose run -T --rm --no-deps -u postgres -e <NAME> … --entrypoint pgbackrest db --stanza=… restore --delta …`
+(`oneoff.uses_read_variables`; names from `PGBR_OPTION` / `pgbackrest_env_var`, plus `PGBACKREST_PG1_PATH` from
+`ops.pgbackrest.pg1_path`). The values are in the process environment dk gives compose and are passed only as
+bare `-e NAME`, never `NAME=value`, so no secret is in argv, a log or the dry run (which prints names only).
+**Honest exposure:** the READ key and secret sit in that one-off container's environment while it runs, so
+`docker inspect` shows them until the container is removed at exit. They are a read-only credential, the
+container is transient, and this is the same accepted exposure as the quadlet `restore_spec`; the long-lived
+`db` container still has no read keys. The conf volume is neither materialized, synced nor described for an
+opted-in project in read mode (status lines say so). Before slice 2a's read-mode fix such a restore ran
+pgBackRest with no configuration at all (found by the maintainer's hand-test; it predates #291).
 
 ### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
 
@@ -216,6 +226,7 @@ one place that knows the helper's name and flags).
 | compose: the repository probe before it | the same, `pgbackrest --stanza=… --output=json info` (plus the plain-text retry) |
 | compose: `db configure verify` preflight | the same, `pgbackrest version`: the helper exits 65 when a secret file is missing, empty or unreadable, so this also proves the mounts |
 | compose: `db restore` | the same, `pgbackrest … restore --delta …` as separate arguments (no `sh -c`) |
+| compose, **read mode** (`restore_from`, opted in): `db restore` | `docker compose run -T --rm --no-deps -u postgres -e PGBACKREST_REPO1_S3_KEY … --entrypoint pgbackrest db --stanza=… restore --delta …`: the READ settings and `PGBACKREST_PG1_PATH` as variables (bare `-e NAME`, values only in dk's process env), no helper, no conf volume. Mode `none` and a conflict keep their refusals |
 | compose: `materialize_configs`, `ensure_pgbackrest_conf_before_restore`, `describe_pgbackrest_conf_status` (`up`, `db configure`, `db restore`, smoke, worktrees) | do nothing and print that the volume config is not used |
 | quadlet: `db restore`, `restore`'s database part, `restorable()`'s db probe (`host create`'s restore check) | `podman run --rm <the db unit's options> --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE [flags] --user postgres -- pgbackrest …`; the flags come from the unit's `Secret=pgbr_s3_write_key|secret,type=mount,target=…` lines. `restorable()` still fails loudly on an error status in the JSON |
 | detection, both runtimes | `<runtime> run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE --version` must print `1`; otherwise dk stops, before it stops the app or db, with a message that names this section and Bero slice 6 (a `docker run`/`podman run`/ssh failure is reported as that, not as a missing helper) |
@@ -223,11 +234,10 @@ one place that knows the helper's name and flags).
 Why `docker compose run` and not `docker run`: the one-off must be the `db` service's own container (its
 secrets, its `PGBACKREST_*` variables, its PGDATA volume, the dc-backup TLS override), which `compose run`
 gives without dk re-deriving any of it. `--user root` because the service may set a user that cannot read a
-root-only secret file; the helper drops to `postgres`. **Write mode only** (`oneoff.uses_helper`: opted in AND
-`PGBR_S3_WRITE_*`): in read mode (`restore_from`, `PGBR_S3_READ_*`), in mode `none` and on a WRITE/READ conflict
-nothing is mounted for the one-offs, so a compose project keeps the conf-volume path in those modes even when
-it opted in (its `db restore` from another env's backups works as before), and quadlet read mode keeps the read keys
-as variables. The helper check runs `compose run … --entrypoint …/pgbackrest-secret-conf <db service> --version`
+root-only secret file; the helper drops to `postgres`. **The helper is used in write mode only** (`oneoff.uses_helper`: opted in AND `PGBR_S3_WRITE_*`). In read mode
+(`restore_from`, `PGBR_S3_READ_*`) an opted-in compose project passes the READ settings as variables instead
+(see "Read mode" above); mode `none` and a WRITE/READ conflict keep their refusals; a project that has not
+opted in keeps the conf-volume path unchanged. Quadlet read mode already used the read keys as variables. The helper check runs `compose run … --entrypoint …/pgbackrest-secret-conf <db service> --version`
 in the very container the one-off uses (`docker compose run` exits 1, not 127, for a missing entrypoint; dk
 reads the runtime's `exec: "<helper>": … no such file` message for that, and treats any other failure as "could not
 check", never as "no helper"). For an opted-in project `materialize_configs` no longer rewrites
@@ -307,7 +317,8 @@ pulled here. The mechanism is the same for the two S3 options; **S3 itself was n
 
 Not tested: S3 and MinIO; the `archive-async` spool process across a key rotation (the container is
 recreated by a changed secret, which restarts it, so the stale-key case shouldn't arise, but it is
-untested); `restore_from` read mode; a real Bero `db` image and its `01-init.sh`.
+untested); a real read-mode restore against real S3 (the maintainer re-runs Part C of
+`docs/pgbackrest-secret-conf/local-e2e/README.md`) and Podman; a real Bero `db` image and its `01-init.sh`.
 
 ## Open questions
 

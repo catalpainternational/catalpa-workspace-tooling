@@ -127,5 +127,32 @@ except vc.PgbackrestProbeUnavailable as exc:
     print("unreachable daemon: reported as could-not-check")
 else:
     sys.exit("an unreachable daemon was not reported")
+# Read mode (restore_from) of the same opted-in project: dk's own restore argv passes the READ settings
+# as bare -e NAME with the values in the process environment; pgBackRest must see them (here: it gets
+# as far as resolving the bucket host), and no value may be in argv.
+import subprocess
+
+from catalpa_tooling import pgbackrest_db as pg
+from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose as apply_env
+
+renv = {
+    "COMPOSE_PROJECT_NAME": os.environ["PROJECT"],
+    "PGBR_S3_READ_BUCKET": "b", "PGBR_S3_READ_REGION": "r", "PGBR_S3_READ_KEY": KEY,
+    "PGBR_S3_READ_SECRET": SECRET, "PGBR_S3_READ_REPO_PATH": "/p", "PGBR_S3_READ_STANZA": "x",
+    "PGBR_S3_READ_ENDPOINT": "127.0.0.1:9", "PGBR_S3_READ_VERIFY_TLS": "n",
+    "PGBR_LOG_LEVEL_CONSOLE": "detail",
+}
+assert apply_env(SimpleNamespace(repo_root=work), compose, renv)
+assert oneoff.uses_read_variables(renv) and not oneoff.uses_helper(renv)
+argv = pg.build_restore_offline_argv(renv, compose_file=compose, extra_pgbackrest_args=["--type=immediate"])
+assert KEY not in " ".join(argv) and SECRET not in " ".join(argv), "a value is in argv"
+run_env = {**os.environ, **renv, **pg.read_one_off_env(renv)}
+r = subprocess.run(argv, env=run_env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+text = r.stdout + r.stderr
+print(f"--- read-mode restore one-off: exit {r.returncode}")
+print("    " + "\n    ".join(l for l in text.splitlines() if "ERROR" in l or "repo1" in l)[:600])
+assert "unable to get address for 'b.127.0.0.1'" in text, "pgBackRest did not get the read settings"
+assert "/var/lib/pgbackrest" not in text.split("repo1-path")[-1][:40] and KEY not in text and SECRET not in text
+print("read mode: the one-off got the READ settings as variables, no value in argv")
 print("OK")
 PY

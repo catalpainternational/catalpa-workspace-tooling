@@ -436,19 +436,87 @@ def test_uses_helper_is_opted_in_and_write_mode(env, expected: bool) -> None:
     assert oneoff.uses_helper(env()) is expected
 
 
-def test_read_mode_keeps_the_conf_volume_path_everywhere() -> None:
+def test_read_mode_opted_in_has_no_conf_volume_work() -> None:
     env = opted_in_read_env()
     rec = Recorder()
     with patch.object(vc, "run_cmd", rec):
-        assert oneoff.OPT_IN_ENV in env
-        assert vc.describe_pgbackrest_conf_status(env, config=CONFIG) != vc.OPTED_IN_NO_VOLUME_NOTE
-    argv = build_restore_offline_argv(env, compose_file="compose.yaml")
-    assert "/bin/sh" in argv and oneoff.HELPER_PATH not in argv
-    # materialize / ensure go on to the volume work (they probe the volume with docker run)
-    rec2 = Recorder(lambda a: (1, "", ""))
-    with patch.object(vc, "run_cmd", rec2), patch.object(vc, "_image_platform", return_value="linux/amd64"):
+        assert vc.materialize_configs(env, config=CONFIG, postgres_image=IMAGE) == 0
+        assert vc.ensure_pgbackrest_conf_before_restore(env, config=CONFIG) == 0
+        status = vc.describe_pgbackrest_conf_status(env, config=CONFIG)
+    assert rec.calls == []
+    assert "PGBACKREST_* variables" in status and "not through a conf volume" in status
+
+
+def test_read_mode_not_opted_in_keeps_the_conf_volume_path() -> None:
+    env = dict(READ)
+    assert not oneoff.uses_read_variables(env)
+    rec = Recorder(lambda a: (1, "", ""))
+    with patch.object(vc, "run_cmd", rec), patch.object(vc, "_image_platform", return_value="linux/amd64"):
         assert vc.materialize_configs(env, config=CONFIG, postgres_image=IMAGE) == 1
-    assert rec2.calls, "read mode must still do the conf-volume work"
+    assert rec.calls, "a project that did not opt in still writes the conf volume"
+    assert "/bin/sh" in build_restore_offline_argv(env, compose_file="compose.yaml")
+
+
+def test_read_mode_missing_a_setting_stops_before_db_is_stopped(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    env = opted_in_read_env()
+    del env["PGBR_S3_READ_BUCKET"]
+    stack, m = _restore_patches(pg, responds=True)
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", wraps=vc.ensure_pgbackrest_conf_before_restore):
+        rc = run_restore_offline(env, compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG)
+    assert rc == 1 and "BUCKET" in capsys.readouterr().err
+    m["stop"].assert_not_called()
+    assert m["argv"] == []
+
+
+READ_NAMES = [
+    "PGBACKREST_ARCHIVE_ASYNC", "PGBACKREST_COMPRESS_LEVEL", "PGBACKREST_PG1_PATH", "PGBACKREST_PROCESS_MAX",
+    "PGBACKREST_REPO1_BLOCK", "PGBACKREST_REPO1_BUNDLE", "PGBACKREST_REPO1_PATH",
+    "PGBACKREST_REPO1_RETENTION_FULL", "PGBACKREST_REPO1_RETENTION_FULL_TYPE", "PGBACKREST_REPO1_S3_BUCKET",
+    "PGBACKREST_REPO1_S3_KEY", "PGBACKREST_REPO1_S3_KEY_SECRET", "PGBACKREST_REPO1_S3_REGION",
+    "PGBACKREST_REPO1_TYPE", "PGBACKREST_STANZA",
+]
+
+
+def test_read_mode_argv_names_every_variable_bare_and_holds_no_value() -> None:
+    from catalpa_tooling.pgbackrest_db import read_one_off_env
+
+    env = opted_in_read_env()
+    env["PGBR_LOG_LEVEL_CONSOLE"] = "detail"
+    argv = build_restore_offline_argv(
+        env, compose_file="compose.yaml", extra_pgbackrest_args=["--type=immediate", "--target-action=promote"],
+        config=CONFIG,
+    )
+    assert argv[:9] == ["docker", "compose", "-f", "compose.yaml", "run", "-T", "--rm", "--no-deps", "-u"]
+    assert argv[9] == "postgres"
+    es = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert es == READ_NAMES and all("=" not in e for e in es)  # bare NAME only, secrets included
+    assert argv[argv.index("--entrypoint") + 1] == "pgbackrest"
+    tail = argv[argv.index("pgbackrest") + 1 :]
+    assert tail == ["db", "--log-level-console=detail", "--stanza=prod", "restore", "--delta",
+                    "--type=immediate", "--target-action=promote"]
+    flat = " ".join(argv)
+    assert KEY not in flat and SECRET not in flat and "-v " not in flat and "pgbackrest_conf" not in flat
+    assert "/bin/sh" not in argv and oneoff.HELPER_PATH not in argv
+    # The values are in the environment dict dk gives compose, and the secrets are READ's.
+    values = read_one_off_env(env, CONFIG)
+    assert sorted(values) == READ_NAMES
+    assert values["PGBACKREST_REPO1_S3_KEY"] == KEY and values["PGBACKREST_REPO1_S3_KEY_SECRET"] == SECRET
+    assert values["PGBACKREST_STANZA"] == "prod" and values["PGBACKREST_REPO1_TYPE"] == "s3"
+    assert values["PGBACKREST_PG1_PATH"] == CONFIG.ops.pgbackrest.pg1_path
+
+
+def test_read_mode_optional_settings_appear_only_when_set() -> None:
+    from catalpa_tooling.pgbackrest_db import read_one_off_env
+
+    env = opted_in_read_env()
+    env.update({"PGBR_S3_READ_ENDPOINT": "s3.example:443", "PGBR_S3_READ_URI_STYLE": "path",
+                "PGBR_S3_READ_VERIFY_TLS": "n"})
+    names = set(read_one_off_env(env))
+    assert {"PGBACKREST_REPO1_S3_ENDPOINT", "PGBACKREST_REPO1_S3_URI_STYLE",
+            "PGBACKREST_REPO1_STORAGE_VERIFY_TLS"} <= names
+    assert "PGBACKREST_REPO1_S3_ENDPOINT" not in read_one_off_env(opted_in_read_env())
 
 
 def _restore_patches(pg, *, responds=False, restore_rc=0):
@@ -475,19 +543,66 @@ def _restore_patches(pg, *, responds=False, restore_rc=0):
     return stack, m
 
 
-def test_restore_opted_in_read_mode_uses_the_conf_volume_path_and_no_helper() -> None:
+def test_restore_opted_in_read_mode_passes_variables_not_a_conf_volume(capsys) -> None:
     from catalpa_tooling import pgbackrest_db as pg
 
-    stack, m = _restore_patches(pg)
-    with stack:
-        rc = run_restore_offline(
-            opted_in_read_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=None
-        )
+    stack, m = _restore_patches(pg, responds=True)
+    seen_env: list = []
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", wraps=vc.ensure_pgbackrest_conf_before_restore):
+        orig = pg.run_interruptible
+
+        def spy(argv, **kw):
+            seen_env.append(kw.get("env"))
+            return orig(argv, **kw)
+
+        with patch.object(pg, "run_interruptible", spy):
+            rc = run_restore_offline(
+                opted_in_read_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG
+            )
     assert rc == 0
-    m["conf"].assert_called_once()  # the conf-volume sync the restore always did
     m["helper"].assert_not_called()
     argv = m["argv"][0]
-    assert "/bin/sh" in argv and oneoff.HELPER_PATH not in argv
+    assert "--entrypoint" in argv and argv[argv.index("--entrypoint") + 1] == "pgbackrest"
+    env = seen_env[0]
+    assert env["PGBACKREST_REPO1_S3_KEY"] == KEY and env["PGBACKREST_REPO1_S3_KEY_SECRET"] == SECRET
+    err = capsys.readouterr().err
+    assert "PGBACKREST_* variables" in err and KEY not in err and SECRET not in err
+    assert m["stop"].call_count == 1  # db was running: stopped once, after the argv was valid
+
+
+def test_read_mode_dry_run_prints_names_only(minimal_project, capsys) -> None:
+    from catalpa_tooling.pgbackrest_db import plan_restore_offline
+
+    rc = plan_restore_offline(
+        opted_in_read_env(), compose_file="compose.yaml", env_name="reader", config=minimal_project,
+        extra_pgbackrest_args=["--type=immediate"],
+    )
+    err = capsys.readouterr().err
+    assert rc == 0 and "pgBackRest mode: read" in err
+    assert "-e PGBACKREST_REPO1_S3_KEY_SECRET " in err  # the name, bare
+    assert "by name only" in err and "not through a conf volume" in err
+    assert KEY not in err and SECRET not in err and "sync pgBackRest config" not in err
+
+
+def test_read_mode_conflict_and_mode_none_keep_their_refusals(capsys) -> None:
+    both = {**opted_in_env(), **READ}
+    assert vc.ensure_pgbackrest_conf_before_restore(both, config=CONFIG) == 1
+    assert vc.materialize_configs(both, config=CONFIG, postgres_image=IMAGE) == 1
+    assert not oneoff.uses_read_variables(both) and not oneoff.uses_read_variables(opted_in_none_env())
+
+
+def test_read_mode_verify_runs_version_without_a_volume() -> None:
+    rec = Recorder(lambda a: (0, "", ""))
+    with patch.object(vc, "run_cmd", rec):
+        assert vc.run_pgbackrest_verify(opted_in_read_env(), image=IMAGE, config=CONFIG) == 0
+    argv = rec.argvs[0]
+    assert argv[:2] == ["docker", "run"] and "-v" not in argv and argv[-1] == "version"
+
+
+def test_write_mode_and_not_opted_in_are_unchanged_by_the_read_path() -> None:
+    assert build_restore_offline_argv(opted_in_env(), compose_file="c.yaml")[-3:-2] != ["pgbackrest"]
+    assert oneoff.HELPER_PATH in build_restore_offline_argv(opted_in_env(), compose_file="c.yaml")
+    assert "/bin/sh" in build_restore_offline_argv(dict(WRITE), compose_file="c.yaml")
 
 
 def test_restore_opted_in_mode_none_stops_before_touching_db(capsys) -> None:

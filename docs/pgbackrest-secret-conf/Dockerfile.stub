@@ -3,7 +3,7 @@
 # (Bero slice 6 owns that); it only gives dk's one-offs something with the helper to run against.
 FROM postgres:18
 RUN apt-get update \
- && apt-get install -y --no-install-recommends pgbackrest \
+ && apt-get install -y --no-install-recommends pgbackrest ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /etc/pgbackrest/conf.d && chown postgres /etc/pgbackrest/conf.d
 COPY pgbackrest-secret-conf /usr/local/bin/pgbackrest-secret-conf

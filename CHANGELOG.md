@@ -14,8 +14,13 @@
   passed when the secrets are mounted at non-default targets. Before using it dk runs `… --version` (expects `1`); an
   image without the helper stops the command with a message that names the contract and Bero slice 6. For an opted-in
   project `up`, `db configure`, `db restore` and the smoke paths no longer materialize the conf volumes and say so.
-  The helper is used in **write mode only**: an opted-in compose project in read mode (`restore_from`) or with no
-  credentials keeps the conf-volume path. A project that has not opted in is unchanged, conf volumes included (slice
+  The helper is used in **write mode only**. An opted-in compose project in read mode (`restore_from`) gets the
+  READ settings as `PGBACKREST_*` variables of the `db restore` one-off (`docker compose run -T --rm --no-deps -u
+  postgres -e NAME … --entrypoint pgbackrest db … restore`; bare `-e NAME`, values only in dk's process env, none in
+  argv, logs or the dry run; no conf volume, no helper). Found by the maintainer's hand-test: before this, that restore
+  ran pgBackRest with no configuration at all (a gap since slice 1, not from this change). The READ key and secret sit in
+  that transient container's environment and show in `docker inspect` until it exits (the quadlet `restore_spec` has
+  the same exposure). Mode `none` and a conflict keep their refusals. Not run against real S3 yet, nor on Podman. A project that has not opted in is unchanged, conf volumes included (slice
   2b, deleting that code, is deferred to 2.x). For an opted-in project dk no longer rewrites
   `postgres_conf/30-…archive.conf`, so `archive_command` comes from the image's entrypoint (Bero slice 6). A one-off
   also gets the dc-backup TLS override (CA, `extra_hosts`) like `db` does, which the old restore never did. The `db`

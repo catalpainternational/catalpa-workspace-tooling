@@ -1381,3 +1381,24 @@ def test_restic_access_denied_is_a_failure_and_a_missing_repository_is_empty(rc:
 
         with pytest.raises(Usage, match="restic repository"):
             b.restorable()
+
+
+@needs_compose
+def test_quadlet_read_mode_already_passes_the_read_settings_as_variables_not_the_helper(tmp_path: Path) -> None:
+    """Pins what compose now does too (#149 slice 2a): on a quadlet host `restore_from`'s restore one-off
+    gets the READ key and secret as `type=env` secrets named PGBACKREST_REPO1_S3_KEY / _KEY_SECRET (a
+    transient container, `restore_spec`), and the opted-in env's helper is not involved."""
+    from catalpa_tooling.fcos.backups import BackupPlan, pgbackrest_env_var, restore_spec
+
+    config = load_project_config(_bero_with_pgbackrest_secrets(tmp_path))
+    plan = BackupPlan(pgbackrest_read={
+        "pgbr_s3_read_key": pgbackrest_env_var("repo1-s3-key"),
+        "pgbr_s3_read_secret": pgbackrest_env_var("repo1-s3-key-secret"),
+        "pgbr_s3_read_stanza": pgbackrest_env_var("stanza"),
+    })
+    spec = restore_spec(plan, config, None, source="prod", bind_volumes=(), service_ranges={}, writers={})
+    lines = spec["pgbackrest"]
+    assert "Secret=pgbr_s3_read_key,type=env,target=PGBACKREST_REPO1_S3_KEY" in lines
+    assert "Secret=pgbr_s3_read_secret,type=env,target=PGBACKREST_REPO1_S3_KEY_SECRET" in lines
+    assert "Environment=PGBACKREST_REPO1_TYPE=s3" in lines
+    assert not any("pgbackrest-secret-conf" in ln for ln in lines)

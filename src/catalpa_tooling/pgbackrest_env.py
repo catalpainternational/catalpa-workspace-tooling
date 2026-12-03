@@ -28,6 +28,7 @@ import sys
 
 from catalpa_tooling.fcos.backups import PGBR_OPTION, pgbackrest_env_var
 from catalpa_tooling.pgbackrest_volume_config import (
+    PREFIX_READ,
     PREFIX_WRITE,
     conflict_error_message,
     resolve_mode,
@@ -94,11 +95,30 @@ def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:
     """
     if resolve_mode(env) != "write":
         return {}
+    return _container_options(env, PREFIX_WRITE, secrets=False)
+
+
+def pgbackrest_read_env(env: dict[str, str]) -> dict[str, str]:
+    """The ``PGBACKREST_*`` variables of a read-mode restore one-off (``restore_from``), from the
+    ``PGBR_S3_READ_*`` credentials and the same tuning, **including the key and secret**.
+
+    ``db`` never gets these. dk puts the values in the environment it runs ``docker compose`` with and
+    names the variables with a bare ``-e NAME``, so no value is ever in argv. Empty unless the env is
+    in read mode. The READ key and secret then sit in that transient container's environment (a
+    read-only credential; the container is removed at exit), as the quadlet render's ``restore_spec``
+    does for ``restore_from``.
+    """
+    if resolve_mode(env) != "read":
+        return {}
+    return _container_options(env, PREFIX_READ, secrets=True)
+
+
+def _container_options(env: dict[str, str], prefix: str, *, secrets: bool) -> dict[str, str]:
     options: dict[str, str] = {"repo1-type": "s3"}
     for suffix, option in PGBR_OPTION.items():
-        if suffix in SECRET_SUFFIXES:
+        if suffix in SECRET_SUFFIXES and not secrets:
             continue
-        options[option] = _text(env, f"{PREFIX_WRITE}{suffix}")
+        options[option] = _text(env, f"{prefix}{suffix}")
     for name, option, default, boolean in _TUNING:
         raw = _text(env, name)
         options[option] = _yn(raw, default) if boolean and raw else (raw or default)
@@ -107,7 +127,7 @@ def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:
         options["start-fast"] = "y"
     name, option, default = _RETENTION
     options["repo1-retention-full"] = (
-        _text(env, f"{PREFIX_WRITE}RETENTION_FULL") or _text(env, name) or default
+        _text(env, f"{prefix}RETENTION_FULL") or _text(env, name) or default
     )
     from catalpa_tooling.dc_backup.hosts import DC_BACKUP_CA_CONTAINER_PATH, dc_backup_ca_host_path
 

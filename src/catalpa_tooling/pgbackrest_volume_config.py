@@ -235,6 +235,17 @@ OPTED_IN_NO_VOLUME_NOTE = (
     "one-off containers get them through pgbackrest-secret-conf (#149)"
 )
 
+OPTED_IN_READ_NOTE = (
+    "not used: this project's compose mounts no conf volume (its pgBackRest S3 key and secret are "
+    "compose secrets, #149), so the read settings (PGBR_S3_READ_*) are passed to the restore "
+    "one-off as PGBACKREST_* variables, not through a conf volume"
+)
+
+
+def conf_volume_note(env: dict[str, str]) -> str:
+    return OPTED_IN_READ_NOTE if oneoff.uses_read_variables(env) else OPTED_IN_NO_VOLUME_NOTE
+
+
 #: (compose file, db service, DOCKER_HOST) whose helper already answered ``--version`` in this process.
 _HELPER_CHECKED: set[tuple[str, str, str]] = set()
 
@@ -337,8 +348,8 @@ def describe_pgbackrest_conf_status(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> str:
     """Human-readable volume config vs credentials (for ``db restore --dry-run``)."""
-    if oneoff.uses_helper(env):
-        return OPTED_IN_NO_VOLUME_NOTE
+    if oneoff.conf_volume_unused(env):
+        return conf_volume_note(env)
     expected = expected_pgbackrest_repo_settings(env, config=config)
     if expected is None:
         mode = resolve_mode(env)
@@ -846,6 +857,8 @@ def run_pgbackrest_verify(
             log(str(e))
             return 1
     else:
+        # An opted-in read env has no conf volume, and `version` needs no settings.
+        volume_args = [] if oneoff.uses_read_variables(env) else ["-v", f"{vol_pgb}:/etc/pgbackrest/conf.d"]
         ver = run_cmd(
             [
                 "docker",
@@ -853,8 +866,7 @@ def run_pgbackrest_verify(
                 "--rm",
                 "--entrypoint",
                 "pgbackrest",
-                "-v",
-                f"{vol_pgb}:/etc/pgbackrest/conf.d",
+                *volume_args,
                 image,
                 "version",
             ],
@@ -1188,8 +1200,15 @@ def ensure_pgbackrest_conf_before_restore(
     if conflict:
         print(conflict, file=sys.stderr)
         return 1
-    if oneoff.uses_helper(env):
-        print(f"pgBackRest restore: volume config: {OPTED_IN_NO_VOLUME_NOTE}", file=sys.stderr)
+    if oneoff.conf_volume_unused(env):
+        if oneoff.uses_read_variables(env):
+            # Nothing is synced, but a read env missing a setting must stop here, before `db` is
+            # stopped, not inside the one-off.
+            missing = _validate_repo_vars(_extract_stanza_vars(env, PREFIX_READ), mode="read")
+            if missing:
+                print(missing, file=sys.stderr)
+                return 1
+        print(f"pgBackRest restore: volume config: {conf_volume_note(env)}", file=sys.stderr)
         return 0
 
     mode = resolve_mode(env)
@@ -1289,14 +1308,14 @@ def materialize_configs(
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
 
-    if oneoff.uses_helper(env):
-        # #149 slice 2a: the S3 credentials are mounted files and the db image writes its own
-        # conf, so there is no volume to fill (and none for a one-off to mount).
+    if oneoff.conf_volume_unused(env):
+        # #149 slice 2a: write mode: the S3 credentials are mounted files and the db image writes its
+        # own conf; read mode: the settings go to the one-off as variables. No volume to fill either way.
         conflict = conflict_error_message(env)
         if conflict:
             log(conflict)
             return 1
-        log(f"pgBackRest volume config: {OPTED_IN_NO_VOLUME_NOTE}")
+        log(f"pgBackRest volume config: {conf_volume_note(env)}")
         return 0
 
     image = postgres_image if postgres_image is not None else postgres_image_from_env(env, config=config)

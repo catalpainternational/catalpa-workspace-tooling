@@ -1,0 +1,39 @@
+# A db-only project that opted in to pgBackRest secrets-as-files (#149): the S3 key and secret are compose
+# secrets, there is no conf volume. Settings are bare pass-through names that dk fills from the env.
+services:
+  db:
+    image: dkmicro-db:stub
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest archive-push %p
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGBACKREST_PG1_PATH: /var/lib/postgresql/18/docker
+      PGBACKREST_REPO1_TYPE:
+      PGBACKREST_STANZA:
+      PGBACKREST_REPO1_S3_BUCKET:
+      PGBACKREST_REPO1_S3_REGION:
+      PGBACKREST_REPO1_S3_ENDPOINT:
+      PGBACKREST_REPO1_S3_URI_STYLE:
+      PGBACKREST_REPO1_STORAGE_VERIFY_TLS:
+      PGBACKREST_REPO1_PATH:
+      PGBACKREST_REPO1_RETENTION_FULL_TYPE:
+      PGBACKREST_REPO1_RETENTION_FULL:
+      PGBACKREST_START_FAST:
+    volumes:
+      - pgdata:/var/lib/postgresql
+    secrets:
+      - pgbackrest_s3_key
+      - pgbackrest_s3_key_secret
+secrets:
+  pgbackrest_s3_key:
+    environment: PGBR_S3_WRITE_KEY
+  pgbackrest_s3_key_secret:
+    environment: PGBR_S3_WRITE_SECRET
+volumes:
+  pgdata:

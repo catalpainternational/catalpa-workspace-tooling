@@ -53,6 +53,25 @@ def uses_helper(env: dict[str, str]) -> bool:
     return resolve_mode(env) == "write"
 
 
+def uses_read_variables(env: dict[str, str]) -> bool:
+    """Whether dk's compose one-offs for this env get the pgBackRest settings as ``PGBACKREST_*``
+    variables of the one-off container: the project opted in (its compose mounts no conf volume) AND
+    the env is in read mode (``restore_from``, ``PGBR_S3_READ_*``; ``db`` itself never has the read
+    keys). A project that did not opt in keeps the conf volume its compose mounts; mode ``none`` and a
+    credential conflict keep their refusals. Use this, not ad hoc checks."""
+    if not opted_in(env):
+        return False
+    from catalpa_tooling.pgbackrest_volume_config import resolve_mode
+
+    return resolve_mode(env) == "read"
+
+
+def conf_volume_unused(env: dict[str, str]) -> bool:
+    """No conf volume is materialized, synced or described for this env: the helper path (write) or
+    the variables path (read) of an opted-in project."""
+    return uses_helper(env) or uses_read_variables(env)
+
+
 def missing_helper_message(where: str) -> str:
     """``where``: what was checked, e.g. ``the image 'x'`` or ``the image of the `db` service``."""
     return (
@@ -208,6 +227,20 @@ def compose_version_argv(compose_f_args: list[str], service: str) -> list[str]:
         "docker", "compose", *compose_f_args, "run", "--rm", "--no-deps", "-T",
         "--user", "root", "--entrypoint", HELPER_PATH, service, "--version",
     ]  # fmt: skip
+
+
+def compose_read_run_argv(
+    compose_f_args: list[str], service: str, variables: list[str], command: list[str]
+) -> list[str]:
+    """``docker compose run`` of the db service for a read-mode restore: ``-u postgres``, every
+    variable as a **bare** ``-e NAME`` (compose reads the value from the client environment, so no
+    value is in argv), ``--entrypoint pgbackrest``."""
+    out = [
+        "docker", "compose", *compose_f_args, "run", "-T", "--rm", "--no-deps", "-u", "postgres",
+    ]  # fmt: skip
+    for name in variables:
+        out += ["-e", name]
+    return [*out, "--entrypoint", "pgbackrest", service, *command]
 
 
 def compose_run_argv(
