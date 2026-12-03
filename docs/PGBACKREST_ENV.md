@@ -26,7 +26,10 @@ in the unit's env files.
 
 A rendered quadlet host doesn't use volumes for this. It passes every `pgbr_s3_write_*`
 credential to `db` as the matching `PGBACKREST_*` variable (a Podman secret) and keeps only tuning
-in two files (`fcos/backups.py`). That path has run backups, a restore and a cutover rehearsal.
+in two files (`fcos/backups.py`). That path has run backups, a restore and a cutover rehearsal. A project that
+declares the S3 key and secret as compose `secrets:` (the slice 1 opt-in below) gets those two as mounted files
+instead (#149 Q5; [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-not-hand-tested)); every other
+`pgbr_s3_write_*` stays a `type=env` secret.
 
 ## Why files were needed on compose (and why they may not be now)
 

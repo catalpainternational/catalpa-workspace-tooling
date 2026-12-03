@@ -391,6 +391,20 @@ class Backend:
             "and has no repository of its own to write to"
         )
 
+    def _s3_files_refusal(self, what: str) -> Usage | None:
+        """For an env whose pgBackRest S3 key and secret are mounted files (#149 Q5): ``what``
+        starts a one-off with ``--entrypoint``, which skips the image's entrypoint, the only thing
+        that would turn the files into pgBackRest's configuration. Refused until the image
+        provides a way (Bero slice 6)."""
+        if not self.committed.manifest.get("pgbackrest_s3_files") or self.restore.get("pgbackrest"):
+            return None
+        return Usage(
+            f"dk {self.env_name} {what}: this env's pgBackRest S3 key and secret are mounted files "
+            "(#149 Q5), and this one-off container skips the image's entrypoint, so nothing would "
+            "read them. Refused until the image gives one-offs a way to read the files (slice 6 of "
+            "#149, docs/M8_SECRETS_AS_FILES.md). `host create --empty` starts with no restore"
+        )
+
     def _db_read_args(self) -> list[str]:
         """``podman run`` options for a one-off like db, with the read credentials instead of
         db's own pgBackRest settings."""
@@ -517,6 +531,9 @@ class Backend:
             if any(a.startswith("--type=") for a in extra) and not any(a.startswith("--target-action") for a in extra):
                 extra.append("--target-action=promote")  # pgBackRest's default pauses: we wait for the end
         else:
+            refusal = self._s3_files_refusal("db restore")
+            if refusal:
+                raise refusal
             text = self._db_quadlet()
             if "PGBACKREST_" not in text:
                 raise Usage(f"{self.env_name}'s db has no pgBackRest repository (backups: [db] in info.yaml)")
@@ -657,6 +674,9 @@ class Backend:
         out: dict[str, bool] = {}
         for kind in self.restore_kinds():
             if kind == "db":
+                refusal = self._s3_files_refusal("restore check")
+                if refusal:
+                    raise refusal
                 args = self._db_read_args() if self.restore.get("pgbackrest") else podman_run_args(
                     self._db_quadlet(), volumes=volume_names(self.committed)
                 )
@@ -670,11 +690,45 @@ class Backend:
                     raise Usage("the restic unit mounts no backed-up directory")
                 cmd = ["podman", "run", "--rm", *args, *self._restic_lock_flag(), "snapshots", "--json", "--path", path]
             r = self.host.ssh(self.login, shlex.join(cmd), check=False)
-            try:
-                data = json.loads((r.stdout or b"").decode() or "null") if r.returncode == 0 else None
-            except json.JSONDecodeError:
+            stderr = (r.stderr or b"").decode(errors="replace").strip()
+            # A repository with no backup yet is an answer (pgBackRest: exit 0 and no backup;
+            # restic: its "no repository" exit 10 or message). Anything else failed to look, and
+            # must not read as "empty": the new volume would start empty over existing backups.
+            # restic prints "Is there a repository at the following location?" for a missing
+            # repository AND for access denied, so that phrase decides nothing: an auth failure
+            # (403, Access Denied, a bad key) is a failure, and only exit 10 or "repository does
+            # not exist" is empty. Not verified on a real S3 repository: restic's exit code for a
+            # missing repository there (10 is what restic documents since 0.17).
+            lowered = stderr.lower()
+            denied = any(
+                w in lowered
+                for w in ("access denied", "accessdenied", "403", "forbidden", "signaturedoesnotmatch",
+                          "invalidaccesskey", "unauthorized", "credentials")
+            )
+            no_repo = kind == "files" and not denied and (
+                r.returncode == 10 or "repository does not exist" in lowered
+            )
+            if no_repo:
                 data = None
+            else:
+                try:
+                    if r.returncode != 0:
+                        raise ValueError(f"exit {r.returncode}")
+                    data = json.loads((r.stdout or b"").decode() or "null")
+                except ValueError as exc:
+                    raise Usage(
+                        f"could not look in the {'pgBackRest' if kind == 'db' else 'restic'} repository "
+                        f"for something to restore ({exc}): {stderr[-300:] or 'no error output'}. "
+                        "Not starting an empty volume over backups that may exist"
+                    ) from exc
             if kind == "db":
+                bad = _pgbackrest_info_failure(data)
+                if bad:
+                    raise Usage(
+                        f"could not look in the pgBackRest repository for something to restore: {bad}. "
+                        f"`dk {self.env_name} db info` shows the detail. "
+                        "Not starting an empty volume over backups that may exist"
+                    )
                 out[kind] = bool(data) and any(st.get("backup") for st in data if isinstance(st, dict))
             else:
                 out[kind] = bool(data)
@@ -1035,6 +1089,34 @@ def _replay_wal_here(source: str) -> str:
         f"pg_ctl -s -D {data} -m fast -w stop && "
         f"echo 'Database: restored to {src}'\\''s latest transaction and opened for writes; the temporary Postgres is stopped.' >&2"
     )
+
+
+#: ``pgbackrest info`` reports a failure inside its JSON and still exits 0 (seen on a real host with a
+#: bad S3 key: ``[{"backup": [], "name": "main", "status": {"code": 99, "message": "other"}}]``). The
+#: status codes pgBackRest documents: 0 ok, 1 missing stanza path, 2 no valid backups, 3 missing stanza
+#: data, 4 different version, 5 database mismatch, 6 and up other mismatches, 99 other. Only 0, 1 and 2
+#: mean "nothing there to restore yet"; every other code, and a status we can't read, is a failure.
+#: Unverified: the exact JSON of a genuinely empty repository (an empty list is accepted as empty, and
+#: a stanza with status 1 or 2).
+_PGBACKREST_EMPTY_CODES = frozenset({0, 1, 2})
+
+
+def _pgbackrest_info_failure(data) -> str | None:
+    """What went wrong in ``pgbackrest --output=json info``'s parsed output, or None."""
+    if data is None or data == []:
+        return None
+    if not isinstance(data, list):
+        return "unexpected output"
+    for st in data:
+        status = st.get("status") if isinstance(st, dict) else None
+        if status is None and isinstance(st, dict) and st.get("backup"):
+            continue  # backups listed and no status block: nothing to doubt
+        code = status.get("code") if isinstance(status, dict) else None
+        if not isinstance(code, int) or code not in _PGBACKREST_EMPTY_CODES:
+            message = status.get("message") if isinstance(status, dict) else None
+            name = st.get("name", "?") if isinstance(st, dict) else "?"
+            return f"stanza {name} has status {code} ({str(message or 'no message')[:80]})"
+    return None
 
 
 def podman_run_args(

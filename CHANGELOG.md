@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
+  secrets (#149, slice Q5).** If the compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
+  `PGBR_S3_WRITE_SECRET` (the slice 1 opt-in) and lists them on `db`, the `db` unit mounts them (`type=mount`,
+  by the compose-secrets render) and no longer sets `PGBACKREST_REPO1_S3_KEY` / `_KEY_SECRET` as `type=env`
+  secrets; the other `PGBACKREST_*` settings are unchanged, and the manifest still lists both secrets for
+  `secrets push`. Declaring only one, or not listing them on `db`, fails the render. A project that doesn't
+  declare them renders byte-identical. Rotation still finds and (with `--restart`) restarts `db`, as before.
+  The mounts are `mode=0400` (a mode readable by everyone is refused). Needs an image whose entrypoint reads the
+  files (Bero base, slice 6): the one-offs of `db restore` and `host create`'s restore check skip the entrypoint,
+  so for an opted-in env they are refused (use `host create --empty`). Also for every quadlet env: a failing
+  repository lookup in `host create`'s restore check now stops instead of reading as "no backup yet".
+  Untested on a real host.
 - **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is
   mounted as `/run/secrets/zbx_tlspsk` (`uid=1997,gid=1995,mode=0400`) and the unit sets
   `ZBX_TLSPSKFILE`, instead of a `type=env` secret that `/proc/<pid>/environ` showed (for the credential form; a literal `ZBX_TLSPSK` in `info.yaml` `env:` is still an `Environment=` line, so keep the PSK in `credentials.yaml`). Setting `ZBX_TLSPSKFILE` yourself next to a credential PSK fails the render. The identity stays an

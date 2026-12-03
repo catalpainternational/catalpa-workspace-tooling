@@ -106,7 +106,10 @@ class BackupPlan:
     they need after (the ID ranges)."""
 
     pgbackrest: dict[str, str] = field(default_factory=dict)
-    """Credential key → the variable it sets in db."""
+    """Credential key → the variable it sets in db (a ``type=env`` secret)."""
+    pgbackrest_files: tuple[str, ...] = ()
+    """The S3 key and secret credentials of a project that declared them as compose secrets (#149
+    Q5): not ``type=env`` in db, mounted as files by the compose-secrets render (Q1) instead."""
     restic: dict[str, str] = field(default_factory=dict)
     """Credential key → the variable it sets in the restic unit, for a secret that stays
     ``type=env`` (the region, which is not secret). The rest are files: ``restic_lines``."""
@@ -129,7 +132,7 @@ class BackupPlan:
     @property
     def secrets(self) -> dict[str, str]:
         """Podman secret → credential key (the composed ones are ``composed``)."""
-        keys = (*self.pgbackrest, *self.restic, *self.pgbackrest_read, *self.restic_read, *self.restic_file_keys)
+        keys = (*self.pgbackrest, *self.pgbackrest_files, *self.restic, *self.pgbackrest_read, *self.restic_read, *self.restic_file_keys)
         return {secret_name(k): k for k in keys}
 
 
@@ -148,9 +151,14 @@ def plan_backups(
     project: str,
     declared_volumes: set[str],
     roles=None,
+    s3_as_files: bool = False,
 ) -> BackupPlan:
     """``roles``: the env's ``BackupSettings`` (``backups`` / ``restore_from``), which decide
-    what is rendered; the credentials only have to match them."""
+    what is rendered; the credentials only have to match them.
+
+    ``s3_as_files``: the project declared ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` as compose secrets
+    (``pgbackrest_env``'s opt-in). Then those two are not ``type=env`` in db: the compose-secrets
+    mounts give db the files, and its entrypoint reads them. Everything else stays as it is."""
     from catalpa_tooling.backup_settings import BackupSettings, credential_problems
 
     plan = BackupPlan()
@@ -177,6 +185,9 @@ def plan_backups(
             suffix = key[len(PGBR_PREFIX) :]
             if suffix not in PGBR_OPTION:
                 plan.problems.append(f"{key}: no pgBackRest option for `{suffix}`")
+                continue
+            if s3_as_files and suffix in ("KEY", "SECRET"):
+                plan.pgbackrest_files += (key,)
                 continue
             plan.pgbackrest[key] = pgbackrest_env_var(PGBR_OPTION[suffix])
         pg = config.ops.pgbackrest

@@ -166,6 +166,36 @@ def compose_env(
     return ctx.compose_file, env, ctx.use_prepulled_registry
 
 
+def _pgbackrest_s3_as_files(resolved: dict, db_service: str, env_name: str) -> bool:
+    """Whether the project declared ``PGBR_S3_WRITE_KEY`` and ``_SECRET`` as compose secrets (the
+    opt-in of ``pgbackrest_env``, #149 slice 1; Q5 here). Declaring one of the two is a mistake:
+    the other would stay an environment variable, and the entrypoint would find half a pair."""
+    from catalpa_tooling.pgbackrest_env import SECRET_SOURCES, declared_pgbackrest_sources
+
+    declared = declared_pgbackrest_sources(resolved, fold=True)
+    if not declared:
+        return False
+    missing = sorted(set(SECRET_SOURCES) - set(declared))
+    if missing:
+        raise RenderError(
+            f"{env_name}: the compose file declares a secret from {', '.join(sorted(declared))} but "
+            f"not from {', '.join(missing)}: declare both pgBackRest S3 credentials as secrets "
+            "(that is how a project opts in) or neither"
+        )
+    db = (resolved.get("services") or {}).get(db_service) or {}
+    listed = {
+        e if isinstance(e, str) else e.get("source") for e in (db.get("secrets") or [])
+    }
+    unused = sorted(n for names in declared.values() for n in names if n not in listed)
+    if unused:
+        raise RenderError(
+            f"{env_name}: service `{db_service}` doesn't list the secret(s) {', '.join(unused)}, "
+            "which the project declared for pgBackRest's S3 key and secret: without them db "
+            "would get neither a variable nor a file"
+        )
+    return True
+
+
 def render_env(
     config: ProjectConfig,
     env_name: str,
@@ -219,12 +249,14 @@ def render_env(
     hostname = settings.hostname or _default_hostname(project, env_name)
     db_service = config.stack.services.db
     from catalpa_tooling.backup_settings import BackupSettingsError, backup_settings
+    from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
 
     try:
         roles = backup_settings(config, env_name, info)
     except BackupSettingsError as exc:
         raise RenderError(str(exc)) from exc
     source = roles.restore_from
+    s3_as_files = _pgbackrest_s3_as_files(resolved, db_service, env_name)
     plan = plan_backups(
         config,
         settings,
@@ -232,6 +264,7 @@ def render_env(
         project=project,
         declared_volumes=set(resolved.get("volumes") or {}),
         roles=roles,
+        s3_as_files=s3_as_files,
     )
     if plan.problems:
         raise RenderError("backups:\n" + "\n".join(f"  - {p}" for p in plan.problems))
@@ -249,8 +282,11 @@ def render_env(
         extra_lines={db_service: plan.db_lines} if plan.db_lines else {},
         extra_volume_users={v: (restic_container,) for v in plan.restic_volumes} if restic_container else {},
         volume_owners=_volume_owners(config, settings),
-        credentials=frozenset(keys),
-        compose_env=env,
+        # Opted in: the S3 key and secret are mounted like any compose secret, whether or not
+        # credentials.yaml has them yet (as the type=env lines were), and dk defines the sources
+        # empty for an env without write credentials, as it does for compose (pgbackrest_env).
+        credentials=frozenset(keys) | frozenset(plan.pgbackrest_files),
+        compose_env={**{k: "" for k in SECRET_SOURCES}, **env} if s3_as_files else env,
     )
     try:
         q = quadlets_from_compose(resolved, inputs)
@@ -392,6 +428,10 @@ def render_env(
             "install": install,
         }
     )
+    if plan.pgbackrest_files:
+        # Opted in (#149 Q5): the S3 key and secret are mounted files, which the one-offs that skip
+        # the image's entrypoint (`db restore`, `restorable`) cannot read; `backend` refuses them.
+        manifest["pgbackrest_s3_files"] = True
     if plan.composed:
         manifest["composed_secrets"] = dict(sorted(plan.composed.items()))
     if restore:
