@@ -119,11 +119,13 @@ to match it.
 one-off container gets them as `PGBACKREST_*`, as the quadlet render's `restore_spec` already
 does, instead of a conf volume.
 
-### One-off containers: the `pgbackrest-secret-conf` helper (contract v1, proposed)
+### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
 
-Status: **proposed**, not yet adopted by the maintainer; the reference script is tested (below) but is
-not in any image. It is the contract that slice 2a of #149 (dk's one-offs on compose hosts) and the quadlet
-one-offs refused by Q5 (`db restore`, the restore check) wait for.
+Status: **adopted by the maintainer (2026-12-03)** as the way dk's one-offs get the S3 credentials, over the
+alternative of a dk wrapper (below). The reference script is tested (below) but is **not in any image yet**:
+putting it in the Bero `db` image is part of Bero slice 6, which is not built, and who writes it there is
+still to be settled. It is the contract that slice 2a of #149 (dk's one-offs on compose hosts) and the
+quadlet one-offs refused by Q5 (`db restore`, the restore check) wait for.
 
 **Why.** Everything dk starts with `docker run` / `podman run` / `compose run --entrypoint …` is a new
 container with no conf file, and `--entrypoint` skips the image's entrypoint, so the S3 key and secret that
@@ -183,7 +185,7 @@ same way, but it was not run); a value with leading or trailing spaces (`$(cat �
 spaces and drops trailing line breaks, and pgBackRest's ini parser may trim: S3 keys are alphanumeric
 or base64, which is what was tested); an image without `gosu`.
 
-**Alternative, not recommended.** dk could wrap each one-off in `sh -c 'export PGBACKREST_REPO1_S3_KEY=$(cat …) …'`.
+**Alternative, not chosen.** dk could wrap each one-off in `sh -c 'export PGBACKREST_REPO1_S3_KEY=$(cat …) …'`.
 That needs nothing from the image, but the key is then in that container's process environment for as
 long as the one-off runs, the thing #149 removes. For a short, operator-run restore the exposure is small,
 but it is a second mechanism to keep in step with the first.
