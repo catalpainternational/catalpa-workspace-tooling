@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **dk refuses an opted-in pgBackRest project that mounts the old conf volumes or has incomplete write credentials
+  (#149).** Both are silent: the database is healthy and the backups are broken (found by the review of the Bero
+  base's slice-6 draft, bero #2055). (1) If the `db` service of a project that declares the S3 key and secret as
+  compose secrets still mounts `/etc/pgbackrest/conf.d` or one of the old conf volumes, dk stops with an error that
+  names the mount and the likely causes (the `!override` overlay is listed before the base compose, or a Compose
+  older than about 2.24): the old `50-managed.conf` and the entrypoint's `10-secret.conf` both set `repo1-s3-key`
+  and pgBackRest fails with `[031]`. A mount at `/etc/postgresql/conf.d` alone is a warning. (2) An incomplete write
+  configuration (say stanza and bucket without key and secret) no longer exports `PGBACKREST_STANZA` and the other
+  `PGBACKREST_*` variables, which turned WAL archiving on with credentials that do not exist until the disk was full;
+  `up`, `db init|configure|backup|install-systemd|restore`, `restore`, `smoke` and `apply` refuse before they do
+  anything, as the conf-volume path always did, and `check` reports it. `ps`, `logs`, `exec`, `render` and `diff`
+  keep working. Not-opted-in projects, read mode, mode `none` and complete configurations are unchanged. Tested with
+  real `docker compose config` output (Compose 5.6.0, both include orders); not on a real host, with the Bero image,
+  or with an older Compose. See `docs/PGBACKREST_ENV.md`, "What dk checks for an opted-in project".
 - **A compose host's Zabbix agent reads its TLS PSK from a file, not from its environment (#149, slice 3).** On a
   rendered compose host (`render: true`, `monitoring: zabbix`) `zbx_tlspsk` is pushed by `secrets push` as its own
   file, `zabbix-agent2.psk` beside the other Zabbix files (root, group 1995, mode 0640), bind-mounted read-only with

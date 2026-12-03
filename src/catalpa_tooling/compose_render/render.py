@@ -141,3 +141,18 @@ def declared_secret_problems_for_env(config: ProjectConfig, env_name: str) -> li
     if not Path(compose_file).is_file():
         return []  # nothing to check (a tree with no compose file)
     return declared_secret_problems(config, compose_file, env)
+
+
+def optin_guard_problems_for_env(config: ProjectConfig, env_name: str) -> tuple[list[str], list[str]]:
+    """``(errors, warnings)`` for a project that opted in to pgBackRest-secrets-as-files (#149):
+    the old conf volume still mounted by ``db``, and an incomplete write configuration. Resolved with
+    the settings ``dk <env>`` gives compose, credentials as markers (no SOPS, no SSH): a credential
+    the env has counts as set, whatever its value. Nothing for a project that did not opt in."""
+    from catalpa_tooling.fcos.render import _read_info, compose_env
+    from catalpa_tooling.pgbackrest_env import optin_guard_problems
+
+    info = _read_info(config, env_name)
+    compose_file, env, _pulled = compose_env(config, env_name, info, credential_markers(config, env_name))
+    if not Path(compose_file).is_file():
+        return [], []
+    return optin_guard_problems(config, compose_file, env, check_opt_in=True)

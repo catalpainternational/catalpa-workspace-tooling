@@ -170,7 +170,7 @@ preflight, `restore`); with the volume gone they need another source. The helper
 the entrypoint's step 2 is the same code, so there is one place that knows the file format.
 
 **Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. Reference implementation (POSIX
-`sh`, 57 lines, no dependency but `gosu`, which the official `postgres` image ships):
+`sh`, 67 lines, no dependency but `gosu`, which the official `postgres` image ships):
 [`pgbackrest-secret-conf/pgbackrest-secret-conf`](pgbackrest-secret-conf/pgbackrest-secret-conf).
 
 ```
@@ -185,7 +185,7 @@ pgbackrest-secret-conf --version          # prints the contract version: 1
 | Privilege | **run as root** (the default for a one-off with no `--user`): the secret files may be root-only `0400` (the quadlet default of Q5), which `postgres` cannot read. With `--user NAME` the file is chowned to that user and `CMD` is run as that user through `gosu`, which is what pgBackRest needs (it refuses to run as root) |
 | `CMD` | exec'd after the file is written; its exit status is the helper's. No secret is in its arguments or environment: the values are only in the file. With no `CMD` the helper just writes the file |
 | `--optional` | when **neither** secret file exists, write nothing and carry on (an env without backups, which is what the entrypoint needs); when only one exists it is still an error |
-| Exit codes | `0` ok; `64` usage; `65` a secret file missing, empty, unreadable by the caller, or a value containing a line break; `66` the conf file cannot be written. A message names the file, never a value |
+| Exit codes | `0` ok; `64` usage; `65` a secret file missing, empty, holding no value once trimmed (only a newline or spaces: a file with bytes but no value would give pgBackRest an empty option, which it rejects on every archive-push), unreadable by the caller, or a value containing a line break; `66` the conf file cannot be written. A message names the file, never a value |
 
 **Who calls it.**
 
@@ -202,10 +202,10 @@ page. dk uses it only for a project that opted in (its compose declares the two 
 keep the conf-volume path until slice 2b removes it.
 
 **Tested** (2026-12-03, `postgres:18`, `dash`, `gosu`; pgBackRest 2.60.1 from the PGDG packages):
-[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 27 cases in the real image:
+[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 32 cases in the real image (27 from the first run, 5 added 2026-12-03 after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
 the file's mode, owner and exact contents for keys containing `+ / = #` and a secret with no trailing
 newline; the exec'd command runs as the requested user and inherits no secret in its environment or
-arguments; a second call replaces the value; a missing, empty, unreadable or multi-line secret fails with the
+arguments; a second call replaces the value; a missing, empty, newline-only, spaces-only, unreadable or multi-line secret fails with the
 right exit code, writes nothing and prints no value; `--optional` with none and with only one file;
 custom paths; the command's exit status passes through.
 [`pgbackrest-secret-conf/test-with-pgbackrest.sh`](pgbackrest-secret-conf/test-with-pgbackrest.sh) shows
@@ -280,6 +280,64 @@ The conf-volume machinery below is what slice 2b will remove: `materialize_confi
 and `db configure verify`, which reads the managed file today and would read the container's
 environment. By a rough count, 34 source and 51 test references to `pgbackrest_conf` alone;
 I haven't scoped it past that.
+
+## What dk checks for an opted-in project
+
+Two misconfigurations leave a database that looks healthy and backups that are broken. Both were found
+by the independent review of the Bero base's slice-6 draft (bero #2055). dk catches them before the image
+can; a project that did not opt in (no `PGBR_S3_WRITE_KEY` / `_SECRET` compose secrets) is not affected by
+either.
+
+**1. `db` still mounts the old conf volume (an error).** The Bero overlay drops the two conf volumes with
+`volumes: !override`. That only works when the overlay is listed *after* the base compose and the Compose
+knows `!override` (about 2.24 and newer). Otherwise the old volumes stay mounted: the old `50-managed.conf`
+holds `repo1-s3-key=…` and the entrypoint's `10-secret.conf` sets it too, so pgBackRest fails with
+`ERROR: [031]: option 'repo1-s3-key' cannot be set multiple times`. `archive-push`, `backup` and `restore`
+all fail while the container is healthy and WAL piles up. dk reads the `docker compose config
+--no-interpolate --format json` it already runs for the opt-in and looks at the `db` service's `volumes`
+(the configured service name: `stack.services.db`, else `db`). It refuses when a mount's target is
+`/etc/pgbackrest/conf.d`, or its source is one of the conf volumes (compose keys `postgres_conf` /
+`pgbackrest_conf`, the volume's `name:`, or the project's docker names). The message names the mount and the
+likely causes. A mount at `/etc/postgresql/conf.d` that is not one of those volumes is only a warning (a
+project may keep its own Postgres settings there; the archive drop-in the old mechanism put there is what
+goes away).
+
+With Compose 5.6.0, an overlay is applied when both files are under **one** `path:` list, base first; with
+two separate `include:` entries the overlay is not merged at all, in either order (the old mounts stay):
+
+```yaml
+include:
+  - path:
+      - compose.base.yaml      # the base first
+      - compose.overlay.yaml   # then the overlay with `volumes: !override`
+```
+
+**2. An incomplete write configuration (an error).** If any `PGBR_S3_WRITE_*` value is set but a required
+one is missing (stanza and bucket without key and secret, say), the two secret sources are empty, so no
+secret file is mounted. Before, dk printed `pgBackRest: missing required env for write mode: …` and still
+exported `PGBACKREST_STANZA`, the bucket and the rest, which makes the Bero entrypoint switch WAL archiving
+on with credentials that do not exist: `pg_wal` grows until the disk is full. The old conf-volume path
+refused in the same situation (`materialize_configs`). Now dk exports **no** `PGBACKREST_*` variable for an
+incomplete write configuration, and refuses the commands that start or change the stack or touch backups,
+before they do anything.
+
+| | |
+|---|---|
+| refuse (exit 1) | `dk <env>` / `up` (both checks, before volumes, builds and `up`), `db init`, `db configure …`, `db backup`, `db install-systemd`, `db restore`, `restore`, `smoke` (both checks), `dk <env> apply` on a `render: true` host (both checks, before it touches the host). `db backup`, `db init` and `db configure stanza-create` first run the Spaces credentials step, which may complete the configuration, and the refusal comes after it |
+| report | `dk <env> check` on a `render: true` host: both checks (errors fail it, a warning does not) |
+| keep working | `ps`, `logs`, `exec`, `manage`, `render`, `diff`. `db info`, `db check` and `db version` run pgBackRest in `db` and share its stanza check, which now also reports the incomplete write configuration |
+| unchanged | a project that did not opt in; read mode (`restore_from`, `PGBR_S3_READ_*`); mode `none` (no `PGBR_S3_WRITE_*` value at all, or all empty); a complete write configuration |
+
+`apply_pgbackrest_env` runs for every command, so it does not raise: it prints the message and leaves the
+variables out; the refusals above come from the marker `DK_PGBACKREST_SECRETS_AS_FILES` plus the same
+`problems()` check. The mount check costs one extra `docker compose config` for an opted-in project and
+nothing for any other.
+
+**Tested:** the checks against real `docker compose config` output of a throwaway project in both include
+orders (fixtures in `tests/fixtures/pgbackrest_optin_guards/`, captured with Compose 5.6.0), the refusals
+and the commands that must not refuse. **Not tested:** a real host, the Bero image and its overlay, a Compose
+older than 5.6.0 (`!override` support and the JSON shape of `volumes` there are assumed, not seen), `check` and
+`apply` on a real rendered host (the handler is tested with the host step stubbed).
 
 ## Migration
 

@@ -174,15 +174,112 @@ def apply_pgbackrest_env(
     ):
         if target != default:
             env_add[var] = target
-    for message in problems(env_add):
-        print(message, file=sys.stderr)
-    env_add.update(pgbackrest_container_env(env_add))
+    if problems(env_add):
+        # Incomplete write configuration: nothing of it reaches the container. The commands that
+        # start or change the stack refuse (``refuse_incomplete_write_config``, `check` reports it);
+        # this function runs for every command (`ps`, `logs`, `exec`…), so it must not raise.
+        # Exporting the stanza and bucket without credentials would make the db image switch WAL
+        # archiving on with credentials that do not exist, and pg_wal would grow until the disk is full.
+        print(incomplete_write_config_message(env_add), file=sys.stderr)
+    else:
+        env_add.update(pgbackrest_container_env(env_add))
     for source in SECRET_SOURCES:
         env_add.setdefault(source, "")
     return True
 
 
-def _declared_compose_config(config, compose_file: str, env: dict[str, str]) -> dict:
+# --- what dk refuses for an opted-in project (docs/PGBACKREST_ENV.md, "What dk checks") ---------
+
+#: Where the old mechanism mounted its pgBackRest drop-in volume, and the Postgres one.
+OLD_PGBACKREST_CONF_TARGET = "/etc/pgbackrest/conf.d"
+OLD_POSTGRES_CONF_TARGET = "/etc/postgresql/conf.d"
+#: The compose volume keys of the two conf volumes (``materialize_configs``' ``compose_volume_key``).
+OLD_CONF_VOLUME_KEYS = ("postgres_conf", "pgbackrest_conf")
+
+
+def incomplete_write_config(env: dict[str, str]) -> list[str]:
+    """What stops an opted-in project's write configuration being complete; ``[]`` for a project that
+    did not opt in, for read mode, mode ``none`` and a complete write configuration."""
+    from catalpa_tooling import pgbackrest_oneoff as oneoff
+
+    return problems(env) if oneoff.opted_in(env) else []
+
+
+def incomplete_write_config_message(env: dict[str, str]) -> str:
+    return "\n".join(
+        [
+            *problems(env),
+            "pgBackRest: this project keeps the S3 key and secret as compose secrets, and they come from "
+            "these settings, so without them no secret file is mounted. dk exports none of the "
+            "PGBACKREST_* settings either: the db image would otherwise turn WAL archiving on with "
+            "credentials that do not exist, and pg_wal would grow until the disk is full. Add the missing "
+            "PGBR_S3_WRITE_* values (credentials.yaml, or the env's settings), or remove every "
+            "PGBR_S3_WRITE_* value to run without backups.",
+        ]
+    )
+
+
+def refuse_incomplete_write_config(env: dict[str, str], *, what: str = "") -> int:
+    """0 to go ahead; 1 after printing why an opted-in project's incomplete write configuration stops
+    ``what`` (the command, for the message). Nothing is printed for any other project."""
+    if not incomplete_write_config(env):
+        return 0
+    # The explanation (`incomplete_write_config_message`) was printed where dk built this env.
+    print("\n".join(problems(env)), file=sys.stderr)
+    print(f"{what + ': ' if what else ''}refused, nothing was started or changed.", file=sys.stderr)
+    return 1
+
+
+_OLD_CONF_CAUSES = (
+    "The old 50-managed.conf holds repo1-s3-key, and the entrypoint's new drop-in sets it too, so pgBackRest "
+    "fails with `ERROR: [031]: option 'repo1-s3-key' cannot be set multiple times`: archive-push, backup and "
+    "restore all fail while the container looks healthy and WAL piles up. Likely causes: the overlay that drops "
+    "the conf volumes (`volumes: !override`) is listed BEFORE the base compose file (in `include:` or `-f` it "
+    "must come after it; with `include:` put both under one `path:` list, the base first), or the Compose is too "
+    "old to know `!override` (2.24 or newer). Fix the order or the Compose, check with `docker compose config "
+    "--format json`, and run again."
+)
+
+
+def old_conf_mount_findings(
+    compose_config: dict, db_service: str, *, volume_names: tuple[str, ...] = ()
+) -> tuple[list[str], list[str]]:
+    """``(errors, warnings)`` for the old pgBackRest conf mounts of an opted-in project's ``db``
+    service in the resolved compose config (``docker compose config --format json``, which lists a
+    service's volumes as objects with ``source`` / ``target`` / ``type``).
+
+    Error: a mount at ``/etc/pgbackrest/conf.d``, or of one of the two conf volumes (by compose key,
+    by the volume's ``name:`` or by ``volume_names``, the project's docker names). Warning: a mount at
+    ``/etc/postgresql/conf.d`` that is not one of those: a project may keep its own Postgres settings
+    there.
+    """
+    db = (compose_config.get("services") or {}).get(db_service) or {}
+    declared = compose_config.get("volumes") or {}
+    old_names = set(OLD_CONF_VOLUME_KEYS) | set(volume_names)
+    errors: list[str] = []
+    warnings: list[str] = []
+    for mount in db.get("volumes") or []:
+        if not isinstance(mount, dict):  # `config --format json` normalises, but never trust it
+            continue
+        source, target = str(mount.get("source") or ""), str(mount.get("target") or "").rstrip("/")
+        spec = declared.get(source) if source else None
+        source_name = str(spec.get("name") or "") if isinstance(spec, dict) else ""
+        old_volume = bool(source) and (source in old_names or source_name in old_names)
+        shown = f"{source or mount.get('type') or '?'} -> {target}"
+        if target == OLD_PGBACKREST_CONF_TARGET or old_volume:
+            errors.append(f"service `{db_service}` still mounts the old pgBackRest conf volume ({shown}).")
+        elif target == OLD_POSTGRES_CONF_TARGET:
+            warnings.append(
+                f"service `{db_service}` mounts {shown}. That is where the old mechanism put the archive "
+                "drop-in; an opted-in project no longer gets it. Ignore this if the mount is the project's "
+                "own Postgres settings."
+            )
+    if errors:
+        errors[-1] += "\n" + _OLD_CONF_CAUSES
+    return errors, warnings
+
+
+def _declared_compose_config(config, compose_file: str, env: dict[str, str], *, quiet: bool = False) -> dict:
     """The compose file as declared (``config --no-interpolate``): the opt-in needs only the
     secrets' literal source names, so a variable that isn't resolved yet can't hide it."""
     import json
@@ -204,6 +301,8 @@ def _declared_compose_config(config, compose_file: str, env: dict[str, str]) -> 
             return json.loads(proc.stdout or "{}")
         except json.JSONDecodeError:
             pass
+    if quiet:
+        return {}
     print(
         f"pgBackRest: could not read {compose_file} (`docker compose config --no-interpolate` failed), "
         "so dk cannot tell whether this project keeps the S3 key and secret as compose secrets. It is "
@@ -223,10 +322,58 @@ def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[s
     """
     if not compose_file:
         return False
-    try:
-        db_service = config.stack_service("db") if config.has_stack else "db"
-    except Exception:  # a project with no stack.services.db: the compose default
-        db_service = "db"
     return apply_pgbackrest_env(
-        _declared_compose_config(config, compose_file, env_add), env_add, db_service=db_service
+        _declared_compose_config(config, compose_file, env_add), env_add, db_service=_db_service_name(config)
     )
+
+
+def _db_service_name(config) -> str:
+    try:
+        return config.stack_service("db") if config.has_stack else "db"
+    except Exception:  # a project with no stack.services.db: the compose default
+        return "db"
+
+
+def optin_guard_problems(
+    config, compose_file: str, env: dict[str, str], *, check_opt_in: bool = False, explain: bool = True
+) -> tuple[list[str], list[str]]:
+    """``(errors, warnings)`` for an opted-in project about to start or change its stack: an
+    incomplete write configuration, and the old conf volume still mounted by ``db``.
+
+    ``check_opt_in``: decide the opt-in from the compose file (for callers whose ``env`` was not built
+    by ``apply_pgbackrest_env``, e.g. credential markers); otherwise the marker ``apply_pgbackrest_env``
+    set. ``explain=False``: only the missing values for an incomplete write configuration (the caller's
+    env was built by ``apply_pgbackrest_env``, which already printed the explanation). Costs one ``docker compose config`` for an opted-in project, nothing for any other.
+    """
+    from catalpa_tooling import pgbackrest_oneoff as oneoff
+
+    if not compose_file or not (check_opt_in or oneoff.opted_in(env)):
+        return [], []
+    declared = _declared_compose_config(config, compose_file, env, quiet=True)
+    if not declares_pgbackrest_secrets(declared):
+        return [], []
+    errors = problems(env)
+    if errors and explain:
+        errors = [incomplete_write_config_message(env)]
+    try:
+        from catalpa_tooling.stack_volumes import volume_names
+
+        names = volume_names(env, config=config)
+    except Exception:  # no project name to derive them from: the compose keys still match
+        names = ()
+    mount_errors, warnings = old_conf_mount_findings(declared, _db_service_name(config), volume_names=names)
+    return [*errors, *mount_errors], warnings
+
+
+def optin_preflight(config, compose_file: str, env: dict[str, str], *, what: str = "up") -> int:
+    """0 to go ahead, 1 after printing why an opted-in project may not ``what`` (before anything is
+    started). Warnings are printed and do not stop it. A project that did not opt in is unaffected."""
+    errors, warnings = optin_guard_problems(config, compose_file, env, explain=False)
+    for w in warnings:
+        print(f"Warning: {w}", file=sys.stderr)
+    if not errors:
+        return 0
+    for e in errors:
+        print(e, file=sys.stderr)
+    print(f"{what}: refused, nothing was started or changed.", file=sys.stderr)
+    return 1

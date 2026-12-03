@@ -40,6 +40,8 @@ def run(b: StackBackend, verb: str, ns: argparse.Namespace, *, dry_run: bool) ->
         new = verb.removeprefix("bkp_")
         warn_deprecated(verb, new, context=f"dk {env}")
         verb = new
+    if verb == "restore" and _refuse_incomplete_write(b, f"dk {env} restore"):
+        return 1
     if verb == "restore":
         return b.restore_all(
             _pgbackrest_extra(ns),
@@ -74,6 +76,9 @@ def run(b: StackBackend, verb: str, ns: argparse.Namespace, *, dry_run: bool) ->
         if rc != 0:
             return rc
 
+    # After the credentials step above, which may complete the configuration (Spaces provisioning).
+    if verb == "db" and sub in _DB_CHANGES and _refuse_incomplete_write(b, label):
+        return 1
     if verb == "db" and sub == "restore":
         return db_restore(
             b,
@@ -88,6 +93,15 @@ def run(b: StackBackend, verb: str, ns: argparse.Namespace, *, dry_run: bool) ->
     if verb == "db":
         return b.pgbackrest(sub, ns, dry_run=dry_run)
     return b.restic(sub, ns, dry_run=dry_run)
+
+
+def _refuse_incomplete_write(b: StackBackend, what: str) -> bool:
+    """True after printing why an opted-in project's incomplete write configuration stops ``what``
+    (#149); the conf-volume path refuses the same way in ``materialize_configs``. Never for a project
+    that did not opt in, nor for a backend with no compose env (a rendered quadlet host)."""
+    from catalpa_tooling.pgbackrest_env import refuse_incomplete_write_config
+
+    return refuse_incomplete_write_config(getattr(b, "env", None) or {}, what=what) != 0
 
 
 def _snapshot(ns: argparse.Namespace) -> str:
@@ -117,6 +131,8 @@ def _write_target(verb: str, sub: str, ns: argparse.Namespace) -> Literal["pgbac
 
 
 _RESTIC_READ_ONLY = ("snapshots", "check", "stats")
+#: ``db`` subcommands that configure, start or change backups or the database (not info/check/version).
+_DB_CHANGES = ("init", "configure", "backup", "restore", "install-systemd")
 
 
 def _refuse_unconfigured(b: StackBackend, what: str) -> str | None:

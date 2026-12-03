@@ -53,6 +53,19 @@ printf 'line1\nline2\n' > /run/secrets/pgbackrest_s3_key
 $H -- true 2>/dev/null; check "line break inside a value: exit 65" "$?" "65"
 printf '%s\n' "$K" > /run/secrets/pgbackrest_s3_key
 
+# 5b a file that has bytes but no value (only a newline, only spaces) is empty too: `-s` alone passes it and
+# the conf would get an empty option, which pgBackRest rejects on every archive-push
+rm -f /etc/pgbackrest/conf.d/10-secret.conf
+printf '\n' > /run/secrets/pgbackrest_s3_key_secret
+err=$($H -- true 2>&1); rc=$?; check "newline-only secret file: exit 65" "$rc" "65"
+check "newline-only secret file: no conf written" "$(ls /etc/pgbackrest/conf.d | wc -l)" "0"
+check "newline-only secret file: message names the file, not a value" "$(echo "$err" | grep -c -E 'pgbackrest_s3_key_secret holds no value')" "1"
+printf '%s' "$S" > /run/secrets/pgbackrest_s3_key_secret
+printf '   \n' > /run/secrets/pgbackrest_s3_key
+$H -- true 2>/dev/null; check "spaces-only key file: exit 65" "$?" "65"
+check "spaces-only key file: no conf written" "$(ls /etc/pgbackrest/conf.d | wc -l)" "0"
+printf '%s\n' "$K" > /run/secrets/pgbackrest_s3_key
+
 # 6 --optional: both absent is fine and writes nothing; only one present is still an error
 mv /run/secrets/pgbackrest_s3_key /run/secrets/.k; mv /run/secrets/pgbackrest_s3_key_secret /run/secrets/.s
 $H --optional -- true; check "optional, both absent: exit 0" "$?" "0"

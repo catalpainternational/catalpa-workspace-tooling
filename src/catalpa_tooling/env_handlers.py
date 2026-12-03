@@ -612,6 +612,12 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
             if compose_secret_preflight(config, compose_file, env_add) != 0:
                 return 1
+            # An opted-in project's old conf volume, or an incomplete write configuration (#149):
+            # both leave a healthy-looking database with broken or runaway backups.
+            from catalpa_tooling.pgbackrest_env import optin_preflight
+
+            if optin_preflight(config, compose_file, env_add, what=f"dk {env_name} up") != 0:
+                return 1
 
     # False unless the central hook below both ran and left the stack images in a known-good
     # state. Defaulting to False means every path that does not reach the hook — a pinned

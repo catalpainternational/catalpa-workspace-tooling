@@ -10,6 +10,7 @@ import yaml
 from catalpa_tooling.compose_render.render import (
     declared_secret_problems_for_env,
     generated_dir,
+    optin_guard_problems_for_env,
     render_compose_env,
 )
 from catalpa_tooling.config import ProjectConfig
@@ -51,6 +52,18 @@ def handle(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int:
         if command != "check":
             print(f"dk {env_name} {command}: not touching the host until the render is committed.", file=sys.stderr)
         return 1
+    if command in ("check", "apply"):
+        # #149: an opted-in project's old conf volume or incomplete write credentials. `check`
+        # reports it; `apply` refuses before it touches the host.
+        errors, warnings = optin_guard_problems_for_env(config, env_name)
+        for w in warnings:
+            print(f"Warning: {w}", file=sys.stderr)
+        if errors:
+            for e in errors:
+                print(e, file=sys.stderr)
+            if command != "check":
+                print(f"dk {env_name} {command}: not touching the host until that is fixed.", file=sys.stderr)
+            return 1
     if command == "check":
         problems = declared_secret_problems_for_env(config, env_name)
         if problems:
