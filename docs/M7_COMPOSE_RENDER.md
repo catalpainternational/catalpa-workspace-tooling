@@ -103,8 +103,13 @@ compose project before it lands (swlt_ws2 is the reference for old compose hosts
    `diff`, so the render owns the whole file. A project that needs another `ZBX_*` setting puts it
    under `env:` in `info.yaml`. A feature the render drops takes its files with it, the pushed
    `*.secret.env` included (it is rebuilt from the credentials if the feature returns).
-3. **Secrets**: values go into root-owned 0600 env files via `secrets push`. `apply` installs
-   only committed files, so `check` and `diff` never see values.
+3. **Secrets**: values go into root-owned 0600 files via `secrets push`: env files for pgBackRest's stanza and the
+   Zabbix agent, and, for restic, **files in the root-only directory `<config_dir>/restic-secrets/`**
+   (`restic_repository`, `restic_password`, `aws_credentials` composed from the two S3 keys, `region.env`),
+   which the backup script and the status script bind-mount read-only into the restic container
+   (`RESTIC_*_FILE`, `AWS_SHARED_CREDENTIALS_FILE`; #149 slice 4,
+   [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#slice-4-status-restic-on-rendered-compose-hosts-built-not-hand-tested)).
+   `apply` installs only committed files, so `check` and `diff` never see values.
 4. **Restarts**: `apply` never touches app containers. It restarts the Zabbix agent unit and
    changed timers automatically, and lists them in `--dry-run`.
 5. **Stale render**: a bare `dk <env>` on an opted-in compose env warns and deploys.

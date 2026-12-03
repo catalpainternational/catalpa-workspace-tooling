@@ -157,6 +157,7 @@ this way: root, 0600, mode checked by `check`) and bind-mounted read-only into t
 The Zabbix agent runs as uid 1997, and the restic units as whatever user the image runs; a bind-mounted
 0600 root file isn't readable by them, so the pushed file's owner or group (or mode 0640 with the
 agent's gid) is part of the slice. The container is transient, so I'd do restic after the others.
+**Update:** restic is built (slice 4, [below](#slice-4-status-restic-on-rendered-compose-hosts-built-not-hand-tested)); it needed no owner or group, because the restic container runs as root.
 
 **Partner.** Plain Docker secrets: leave the sources in `.env`, or point each secret at a file
 with an override. Nothing in it needs dk.
@@ -418,6 +419,120 @@ now, without that image:** render and `dk <env> diff` against the host; on the h
 -l /run/secrets; tr "\0" "\n" < /proc/1/environ | grep -c S3_KEY || true'` (the two files are there, `0`);
 `secrets push --dry-run` lists both; the unit starts and postgres comes up, with archive-push failing for
 missing credentials, which is the expected state.
+
+### Slice 4 status: restic on rendered compose hosts, built, not hand-tested
+
+(#149 slice 4. The quadlet side is Q4 above; this is the same design on `render: true` Ubuntu hosts.)
+
+**What changed.** restic's repository, password and S3 keys no longer travel in `restic-files-backup.secret.env`
+and no longer become container environment. `secrets push` writes a root-only directory
+`<config_dir>/restic-secrets/` (mode 0700, owner root), each file 0600:
+
+| File | Content | Read through |
+|---|---|---|
+| `restic_repository` | `restic_write_repository` (the value alone) | `RESTIC_REPOSITORY_FILE` |
+| `restic_password` | `restic_write_password` | `RESTIC_PASSWORD_FILE` |
+| `aws_credentials` | `[default]` with `aws_access_key_id`, `aws_secret_access_key`, optional `aws_session_token`, **composed at push time** from `restic_write_s3_access_key_id` + `_secret_access_key` (+ `_session_token`) | `AWS_SHARED_CREDENTIALS_FILE` |
+| `region.env` | `AWS_DEFAULT_REGION=<restic_write_s3_default_region>`: not secret, so a plain variable, passed as `--env-file` | the region |
+
+The decisions are the quadlet ones: one derived file (a rotation of either key refreshes it with one
+`secrets push`; nothing is stored twice), a half-set key pair is a **render** error (the committed manifest
+names which credential keys feed each file, from the key *names* in `credentials.yaml`, never the values), a
+line break in a value is refused at push, the old `restic_write_s3_*` keys are no longer pushed as separate
+secrets. `restic_*` flat legacy names are read when no `restic_write_*` exists. The shared pure functions are in
+`catalpa_tooling/aws_credentials.py` (`aws_credentials_file`, `compose_aws_credentials`), used by both renders.
+
+**Where the files are read.**
+
+- *The backup unit:* the committed `restic-files-backup.env` carries `RESTIC_SECRETS_DIR`; the script
+  (`systemd/restic-files-backup.sh`) mounts it read-only at `/run/secrets` and sets the three `*_FILE` variables
+  (and stops with "…is missing or empty (secrets push writes it)" before starting docker if a file is absent).
+  Without `RESTIC_SECRETS_DIR` (a host set up by `install-systemd`) the script keeps the old variables.
+- *The Zabbix status script* (`zabbix-backup-status.sh`, the `restic.snapshots` item): its `docker run` gets the
+  same mount and variables instead of `--env-file …secret.env`. (Edited in `compose_render/monitoring.py`: one
+  parameter, `restic_secret_args`; slice 3 owns the rest of that file.)
+- *dk's own one-offs on a `render: true` env:* `files init|backup|snapshots|check|stats|restore`, `restore`
+  (`files restore`) and `restore_from` read mode (`restic_read_*`; `--no-lock` kept). They do **not** use the pushed
+  directory: dk creates a throwaway Docker volume, fills it over stdin (`tar x` in an `alpine` helper, so no value is
+  in an argument, a variable or `docker inspect`), mounts it at `/run/secrets` and removes it afterwards (also on
+  failure). Why: `files init` creates the credentials and runs before any `secrets push`, a read-mode env has no
+  pushed read set, and it works the same against a remote `DOCKER_HOST`. The only variable left is
+  `AWS_DEFAULT_REGION`. A plain compose env (no `render: true`) is unchanged and still passes `-e`.
+- Not changed, not a compose `render: true` path: `dk <env> install-systemd` and `zabbix install` (refused or
+  unused on rendered envs), and `media pull/push` (rsync).
+
+**A repository that is not S3** (`rest:`, `sftp:`, a local path): same rule as the quadlet code. The AWS file
+exists only when an S3 key credential exists, so such a repository has the repository and password files only, and
+the container gets no `AWS_*` variable at all. If S3 keys are set anyway the file is composed (harmless).
+
+**Existing compose hosts: migration.** The old unit reads `restic-files-backup.secret.env`; the new one reads the
+directory. `secrets push` writes from the committed render and needs nothing applied, and `apply` removes files the
+new manifest dropped (here the old secret env file, with the old secrets in it). So, in this order:
+
+1. `dk <env> render`, review, commit (the manifest now lists the four files and no `restic-files-backup.secret.env`).
+2. `dk <env> secrets push` — writes `restic-secrets/`. The old unit keeps working on the old file meanwhile.
+3. `dk <env> apply` — installs the new env file, script, unit; **removes `restic-files-backup.secret.env`**
+   (`rm -f`, listed by `diff` first). `apply` and `check` list the new files as missing until step 2.
+4. `dk <env> files snapshots`, and `systemctl start <project>-restic-files-backup.service` once.
+
+If `apply` runs before `secrets push` the next timer run fails with the "missing" message (no data is lost; push
+and run again). Copies of the old secrets in an old backup of `/etc` or shell history are not touched.
+
+**Tested locally (real restic 0.18.1, real Docker; `docs/restic-secret-files/local-e2e.sh`, run 2026-12-03 on
+macOS/arm64 with amd64 emulation):** a restic `rest-server` stands in for the repository.
+`init`, `backup`, `snapshots`, `restore` through dk's own code path (`_docker_run_restic(secret_files=True)`) with the
+repository and password as files, the restored file content correct, no `dk-restic-secrets-*` volume left. A running
+container shaped like dk's one-off: `Config.Env` holds `AWS_DEFAULT_REGION`, `AWS_SHARED_CREDENTIALS_FILE`, `PATH`,
+`RESTIC_PASSWORD_FILE`, `RESTIC_REPOSITORY_FILE` and nothing else; a made-up password, access key and secret key appear
+0 times in `docker inspect`, `/proc/1/environ` and `env`; the mount is read-only. **The AWS credentials file is
+honoured:** against a fake S3 endpoint that prints what restic signs with, restic signed with the access key id from
+the file (`request signed with access key id: AKIAFAKEKEY…`), and with the file absent restic stopped with
+`s3.getCredentials: no credentials found`. The real `restic-files-backup.sh` with a host directory of files made a
+snapshot of a volume, stopped before docker with a clear message when `restic_password` was missing, and a password or
+repository file with a trailing newline works as well as one without. Unit tests: the manifest and the
+file list per case (S3, no S3, legacy names, session token, no region), the half-set pair, line breaks, the push
+script (payloads only, 0700 directory, rotation, a missing credential stops the push), `check`/`diff` of a missing or
+loose file, the migration plan (old secret file removed, new ones missing until push), the script's argv with a fake
+`docker`, dk's one-off argv and tar contents with no value in any argument, every `files` subcommand and `restore`
+passing `secret_files` on a rendered env, and a plain env unchanged.
+
+**Not tested:** a real Ubuntu droplet; real Spaces (the previous agents proved the credentials file against real
+Spaces on quadlet; the same file and variable are used here, but nothing here ran against one); the Zabbix agent
+reading the new status file; `apply` ordering on a real host; rotation on a host; SELinux hosts (rendered compose
+hosts are Ubuntu); `docker inspect` of the *unit's* container on a host (checked on an equivalent container).
+Remaining exposure, accepted: the files are readable by root and by any process in the restic container, and a
+one-off dk container's secrets volume exists for the duration of the run on the Docker host; `AWS_CA_BUNDLE` and
+`AWS_DEFAULT_REGION` are still variables (not secret).
+
+**Hand-test plan** (throwaway Ubuntu droplet, a **new, never-used** Spaces bucket and a scoped key, `render: true`
+env with `backups: [files]`, as in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md#how-the-hand-tests-were-run);
+the maintainer runs these, one command at a time, from the project folder; never print a value):
+
+1. `dk <env> render`, then `dk <env> check`: clean; `git diff` of `generated/compose` shows `restic-secrets/*`
+   in the manifest and `RESTIC_SECRETS_DIR` in `env/restic-files-backup.env`, no `restic-files-backup.secret.env`.
+2. `dk <env> host create --empty` (or an existing throwaway host), then `dk <env> apply --dry-run`, `apply`.
+3. `dk <env> diff` → says the four `restic-secrets/*` files are missing; `dk <env> files init` (creates the
+   credentials and the repository; it works before any push, from the throwaway volume); `dk <env> render`, commit
+   (the AWS and region files are now listed), `dk <env> secrets push`, `dk <env> check`: clean.
+4. On the host, as root: `ls -ln /etc/<project>/restic-secrets` (root, 0600; directory 0700), no `restic-files-backup.secret.env`.
+5. `dk <env> files backup`, `dk <env> files snapshots`: the snapshot is there. On the host: `systemctl start
+   <project>-restic-files-backup.service; journalctl -u <project>-restic-files-backup.service -n 20`: succeeds.
+6. While the unit runs (`docker ps`): `docker inspect <container> --format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1`
+   shows `RESTIC_*_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_DEFAULT_REGION`, no key, secret or password name.
+7. `dk <env> files restore latest` (throwaway data only): the files come back.
+8. Rotation: make a new key in Spaces, put it in `credentials.yaml`, `dk <env> secrets push`, `dk <env> files snapshots`
+   works with the new key; delete the old key; `files snapshots` still works.
+9. Monitoring (`monitoring: zabbix`): `systemctl start <project>-zabbix-agent2-backup-status.service`, then
+   `cat /var/lib/<project>-monitor/restic-snapshots.json` has the snapshot, and the `restic.snapshots` item returns it.
+10. Read mode: an env with `restore_from: <source>` and `restic_read_*` (made by `secrets read-key`):
+    `dk <env> files snapshots` and `dk <env> files restore latest` against the source's bucket.
+11. Migration of an existing host (use a host rendered with the previous release, with a backup in its bucket):
+    follow the four migration steps above; between steps 2 and 3 `systemctl start` the old unit once and see it
+    still works; after step 3 the old secret file is gone and the new unit works.
+12. Half-set pair: delete only `restic_write_s3_secret_access_key` from `credentials.yaml` and run `dk <env> render`: it
+    refuses, naming the setting. Put it back.
+13. Tear down: `dk <env> host destroy --dry-run`, `host destroy`; delete the bucket and keys; `docker volume ls`
+    on a machine you ran dk from shows no `dk-restic-secrets-*`.
 
 ### Design
 

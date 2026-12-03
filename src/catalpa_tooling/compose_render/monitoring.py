@@ -64,7 +64,7 @@ def monitoring_files(
     zbx_env: dict[str, str],
     *,
     config_dir: str,
-    restic_secret_file: str | None = None,
+    restic_secret_args: list[str] | None = None,
     built_docker_gid: int | None = None,
 ) -> MonitoringFiles:
     from catalpa_tooling import zabbix_systemd as z
@@ -180,7 +180,7 @@ def monitoring_files(
     if statuses:
         commands = _status_commands(
             userparams_all, statuses, db_container=z.pgbackrest_info_container(userparams_all),
-            restic_secret_file=restic_secret_file,
+            restic_secret_args=restic_secret_args,
         )
         add(
             "zabbix/zabbix-backup-status.sh",
@@ -309,7 +309,7 @@ def _proxy_cfg() -> str:
 
 
 def _status_commands(
-    env: dict[str, str], statuses: dict[str, bool], *, db_container: str | None, restic_secret_file: str | None
+    env: dict[str, str], statuses: dict[str, bool], *, db_container: str | None, restic_secret_args: list[str] | None
 ) -> dict[str, tuple[str, str]]:
     """Kind → (file name, the command whose output the file holds): what the userparameters ran
     through ``chroot`` and the Docker socket, as the plain host command."""
@@ -326,9 +326,12 @@ def _status_commands(
         )
     if "restic" in statuses:
         cmd = z._restic_snapshots_userparameter_command(env, chroot=False)
-        if restic_secret_file:
+        if restic_secret_args:
+            # The pushed files, mounted read-only: the repository, password and AWS credentials
+            # are in no environment (#149 slice 4).
             env_file = z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE
-            cmd = cmd.replace(f"--env-file {env_file} ", f"--env-file {env_file} --env-file {restic_secret_file} ", 1)
+            flags = " ".join(shlex.quote(a) for a in restic_secret_args)
+            cmd = cmd.replace(f"--env-file {env_file} ", f"--env-file {env_file} {flags} ", 1)
         cmds["restic"] = ("restic-snapshots.json", cmd)
     return cmds
 

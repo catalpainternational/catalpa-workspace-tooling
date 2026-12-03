@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final, Literal
 
@@ -388,13 +393,95 @@ _RESTIC_CONTAINER_ENV_KEYS: tuple[str, ...] = (
 )
 
 
-def _docker_run_env_flags(merged: dict[str, str]) -> list[str]:
+#: With ``secret_files`` only the region is still a variable: it is not secret (#149 slice 4, #287).
+_RESTIC_NON_SECRET_ENV_KEYS: tuple[str, ...] = ("AWS_DEFAULT_REGION",)
+
+#: Where a one-off's secret files are mounted, and the files in them (as on a rendered host's
+#: ``restic-secrets`` directory: ``compose_render.backups``).
+_SECRETS_MOUNT = "/run/secrets"
+_SECRETS_VOLUME_HELPER_IMAGE = "alpine:3.21"
+
+
+def _docker_run_env_flags(merged: dict[str, str], *, secret_files: bool = False) -> list[str]:
     """``docker run -e KEY`` for each key that is set (values come from ``merged`` via subprocess env)."""
     out: list[str] = []
-    for key in _RESTIC_CONTAINER_ENV_KEYS:
+    for key in _RESTIC_NON_SECRET_ENV_KEYS if secret_files else _RESTIC_CONTAINER_ENV_KEYS:
         if (merged.get(key) or "").strip():
             out.extend(["-e", key])
     return out
+
+
+def restic_secret_file_contents(merged: dict[str, str]) -> dict[str, str]:
+    """File name → text for the secrets a one-off gives restic as files: the repository, the
+    password and, when S3 keys are set, one AWS credentials file (``[default]``; the same builder
+    as the quadlet and compose renders: ``catalpa_tooling.aws_credentials``). The region is not
+    secret and stays a variable. ``merged`` is the resolved environment (``_merged_process_env_restic``).
+    Raises ``ValueError`` (naming the setting, never the value) for a line break in a value or a
+    half-set key pair."""
+    from catalpa_tooling.aws_credentials import aws_credentials_file
+
+    files: dict[str, str] = {}
+    for var, name in (("RESTIC_REPOSITORY", "restic_repository"), ("RESTIC_PASSWORD", "restic_password")):
+        value = (merged.get(var) or "").strip()
+        if not value:
+            raise ValueError(f"{var} is not set")
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"{var}: a line break in the value")
+        files[name] = value
+    key, secret = (merged.get("AWS_ACCESS_KEY_ID") or "").strip(), (merged.get("AWS_SECRET_ACCESS_KEY") or "").strip()
+    token = (merged.get("AWS_SESSION_TOKEN") or "").strip()
+    if bool(key) != bool(secret):
+        raise ValueError("only one of the S3 access key and secret is set: they are one credentials file and need both")
+    if key:
+        values = {"aws_access_key_id": key, "aws_secret_access_key": secret}
+        if token:
+            values["aws_session_token"] = token
+        files["aws_credentials"] = aws_credentials_file(values)
+    return files
+
+
+def _secrets_tar(files: dict[str, str]) -> bytes:
+    """The files as a tar stream: root-owned, 0600, so no other user in a helper can read them."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, text in sorted(files.items()):
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.uid, info.gid, info.uname, info.gname = len(data), 0o600, 0, 0, "root", "root"
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+@contextlib.contextmanager
+def _secrets_volume(merged: dict[str, str]) -> Iterator[str]:
+    """A throwaway Docker volume holding the secret files, removed afterwards.
+
+    The values reach it on stdin (``tar x`` in a helper container), never in an argument, an
+    environment variable or ``docker inspect``, and work the same against a remote ``DOCKER_HOST``
+    with no host path to prepare: ``files init`` runs before any ``secrets push``, and a read-mode
+    one-off needs no pushed read set. The volume exists only for the run (``try``/``finally``)."""
+    files = restic_secret_file_contents(merged)
+    name = f"dk-restic-secrets-{uuid.uuid4().hex[:12]}"
+    created = run_cmd(["docker", "volume", "create", name], env=merged, capture_output=True, text=True, check=False)
+    if created.returncode != 0:
+        raise RuntimeError(f"docker volume create failed: {(created.stderr or '').strip()[-300:]}")
+    try:
+        # The echoed argv holds no value: the files go in on stdin.
+        filled = run_cmd(
+            [
+                "docker", "run", "--rm", "-i", "-v", f"{name}:/s",
+                _SECRETS_VOLUME_HELPER_IMAGE, "tar", "x", "-C", "/s",
+            ],
+            env=merged,
+            input=_secrets_tar(files),
+            capture_output=True,
+            check=False,
+        )  # fmt: skip
+        if filled.returncode != 0:
+            raise RuntimeError("could not write the secret files into a volume: " + (filled.stderr or b"").decode(errors="replace").strip()[-300:])
+        yield name
+    finally:
+        run_cmd(["docker", "volume", "rm", "-f", name], env=merged, capture_output=True, check=False)
 
 
 def _restic_image(merged: dict[str, str]) -> str:
@@ -445,8 +532,32 @@ def _docker_run_restic(
     env: dict[str, str],
     volume_mounts: list[tuple[str, str, bool]],
     restic_argv: list[str],
+    *,
+    secret_files: bool = False,
 ) -> int:
-    """Run `docker run --rm` with restic image (entrypoint is `restic`)."""
+    """Run `docker run --rm` with restic image (entrypoint is `restic`).
+
+    ``secret_files`` (a rendered compose host, #149 slice 4): the repository, the password and the
+    S3 keys reach the container as files (``RESTIC_REPOSITORY_FILE``, ``RESTIC_PASSWORD_FILE``,
+    ``AWS_SHARED_CREDENTIALS_FILE``) from a throwaway volume, not as ``-e`` variables."""
+    if secret_files:
+        merged_for_files = _merged_process_env_restic(env)
+        try:
+            with _secrets_volume(merged_for_files) as vol:
+                return _run_restic_container(env, volume_mounts, restic_argv, secrets_volume=vol)
+        except (ValueError, RuntimeError) as exc:
+            print(f"restic: {exc}", file=sys.stderr)
+            return 1
+    return _run_restic_container(env, volume_mounts, restic_argv, secrets_volume=None)
+
+
+def _run_restic_container(
+    env: dict[str, str],
+    volume_mounts: list[tuple[str, str, bool]],
+    restic_argv: list[str],
+    *,
+    secrets_volume: str | None,
+) -> int:
     mode = restic_credential_mode(env)
     if mode == "read":
         rerr = _read_mode_argv_error(restic_argv)
@@ -478,7 +589,17 @@ def _docker_run_restic(
         # The CA PEM is the only host path bind-mounted here; the rest are named volumes (#128).
         cmd.extend(selinux_label_disable_args(merged))
     cmd.extend(ca_volume_args)
-    cmd.extend(_docker_run_env_flags(merged))
+    if secrets_volume:
+        cmd.extend(
+            [
+                "-v", f"{secrets_volume}:{_SECRETS_MOUNT}:ro",
+                "-e", f"RESTIC_REPOSITORY_FILE={_SECRETS_MOUNT}/restic_repository",
+                "-e", f"RESTIC_PASSWORD_FILE={_SECRETS_MOUNT}/restic_password",
+            ]
+        )  # fmt: skip
+        if (merged.get("AWS_ACCESS_KEY_ID") or "").strip():
+            cmd.extend(["-e", f"AWS_SHARED_CREDENTIALS_FILE={_SECRETS_MOUNT}/aws_credentials"])
+    cmd.extend(_docker_run_env_flags(merged, secret_files=secrets_volume is not None))
     cmd.extend(docker_ca_env_flags_for_restic(merged))
     for src, dest, ro in volume_mounts:
         spec = f"{src}:{dest}"
@@ -493,9 +614,9 @@ def _docker_run_restic(
     return r.returncode
 
 
-def _docker_run_restic_repo_only(env: dict[str, str], restic_argv: list[str]) -> int:
+def _docker_run_restic_repo_only(env: dict[str, str], restic_argv: list[str], *, secret_files: bool = False) -> int:
     """Run restic subcommands that only need repository credentials (no volume)."""
-    return _docker_run_restic(env, [], restic_argv)
+    return _docker_run_restic(env, [], restic_argv, secret_files=secret_files)
 
 
 def _docker_run_alpine(
@@ -527,6 +648,7 @@ def run_restic_command(
     *,
     read_only_django_media: bool,
     config: ProjectConfig | None = None,
+    secret_files: bool = False,
 ) -> int:
     """Run `restic …` with every configured volume mounted (see :func:`restic_backup_targets`)."""
     err = validate_restic_env(env)
@@ -538,10 +660,11 @@ def run_restic_command(
         env,
         [(vol, mount, read_only_django_media) for _key, vol, mount in targets],
         restic_argv,
+        secret_files=secret_files,
     )
 
 
-def run_backup(env: dict[str, str], *, config: ProjectConfig | None = None) -> int:
+def run_backup(env: dict[str, str], *, config: ProjectConfig | None = None, secret_files: bool = False) -> int:
     """restic backup of every configured compose volume, in one snapshot.
 
     An extra volume that does not exist is left out rather than mounted (``docker run -v``
@@ -561,6 +684,7 @@ def run_backup(env: dict[str, str], *, config: ProjectConfig | None = None) -> i
         env,
         [(vol, mount, True) for _key, vol, mount in targets],
         ["backup", *(mount for _key, _vol, mount in targets)],
+        secret_files=secret_files,
     )
     if rc == 0 and missing:
         print(f"restic backup: missing volume(s): {', '.join(missing)}.", file=sys.stderr)
@@ -568,37 +692,37 @@ def run_backup(env: dict[str, str], *, config: ProjectConfig | None = None) -> i
     return rc
 
 
-def run_snapshots(env: dict[str, str]) -> int:
+def run_snapshots(env: dict[str, str], *, secret_files: bool = False) -> int:
     err = validate_restic_env(env)
     if err:
         print(err, file=sys.stderr)
         return 1
-    return _docker_run_restic_repo_only(env, ["snapshots"])
+    return _docker_run_restic_repo_only(env, ["snapshots"], secret_files=secret_files)
 
 
-def run_init(env: dict[str, str]) -> int:
+def run_init(env: dict[str, str], *, secret_files: bool = False) -> int:
     """Create a new restic repository at RESTIC_REPOSITORY (run once per empty repo)."""
     err = validate_restic_env(env)
     if err:
         print(err, file=sys.stderr)
         return 1
-    return _docker_run_restic_repo_only(env, ["init"])
+    return _docker_run_restic_repo_only(env, ["init"], secret_files=secret_files)
 
 
-def run_check(env: dict[str, str]) -> int:
+def run_check(env: dict[str, str], *, secret_files: bool = False) -> int:
     err = validate_restic_env(env)
     if err:
         print(err, file=sys.stderr)
         return 1
-    return _docker_run_restic_repo_only(env, ["check"])
+    return _docker_run_restic_repo_only(env, ["check"], secret_files=secret_files)
 
 
-def run_stats(env: dict[str, str]) -> int:
+def run_stats(env: dict[str, str], *, secret_files: bool = False) -> int:
     err = validate_restic_env(env)
     if err:
         print(err, file=sys.stderr)
         return 1
-    return _docker_run_restic_repo_only(env, ["stats"])
+    return _docker_run_restic_repo_only(env, ["stats"], secret_files=secret_files)
 
 
 def run_restore(
@@ -608,6 +732,7 @@ def run_restore(
     env_name: str,
     skip_confirm: bool,
     config: ProjectConfig | None = None,
+    secret_files: bool = False,
 ) -> int:
     """Restore a snapshot into every configured volume via a staging volume.
 
@@ -671,6 +796,7 @@ def run_restore(
                 "--path",
                 primary_mount,
             ],
+            secret_files=secret_files,
         )
         if rc != 0:
             return rc
