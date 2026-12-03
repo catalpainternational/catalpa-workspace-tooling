@@ -381,6 +381,70 @@ Error: could not find a user namespace mapping for the relative mapping "@918503
 
 A rootless account can only map IDs inside its own ranges.
 
+## Part 5: real projects on one server, on dev-2.0 (cwt, 3 Dec 2026)
+
+Branch `feat/multi-env-host-dev-2.0`: #240's head 27c7e6b with dev-2.0 329c88f merged in. The
+server is [`vm/cwt-shared/host.yaml`](vm/cwt-shared/host.yaml): six accounts, booted from
+`dk host cwt-shared ignition` on a libvirt VM (cwt-vm-shared, Fedora CoreOS
+45.20261030.3.1, 4 vCPU, 10 GB). The two projects are real: catalpa-site (`spike/shared-host`
+152f8e89) and catalpa_bero (`spike/shared-host`), each with a new env `vmshared` with test
+credentials encrypted to a throwaway age key. Images were built on promax with `dk push` into
+the plain registry at 192.168.122.1:5003 (catalpa-site 76 s, bero 190 s). Everything below is
+measured on that VM.
+
+### The accounts, from the first boot
+
+```console
+$ cat /etc/subuid
+core:524288:65536
+catsite:589824:65536
+bero:655360:65536
+notes:720896:65536
+site:786432:65536
+blue:851968:65536
+green:917504:65536
+edge:2555904:65536
+$ sudo nft list tables
+table inet dk_loopback
+```
+
+### Two projects, each in its own account, behind one edge
+
+```console
+$ (catalpa-site) dk vmshared secrets push && dk vmshared --yes
+  caddy.service active   db.service active   django.service active
+$ (catalpa_bero) dk vmshared secrets push && dk vmshared --yes          # 93 s, pulls included
+  caddy collectstatic db django metabase redis rq_worker rq_worker_transcoding: active
+$ curl --resolve <name>:443:<vm> https://<name>/…
+catalpa-site.vm.test/ 200     bero.vm.test/ 200     bero.vm.test/admin/ 302     admin.bero.vm.test/ 302
+catsite (uid 1001): db django caddy
+bero    (uid 1002): db redis rq_worker rq_worker_transcoding metabase django caddy
+```
+
+The loopback firewall keeps them apart: each account reaches its own port and not the other's.
+
+```console
+catsite → 127.0.0.1:20010 (its own): 200
+catsite → 127.0.0.1:20020 (bero's):  refused
+bero    → 127.0.0.1:20010 (catalpa-site's): refused
+```
+
+### What the real projects needed (findings for dk)
+
+- **A test registry still asks for a login.** dk treats every registry but Docker Hub as
+  private (`fcos/host.py` `private_registries`), so a pull from the VM's plain registry stopped
+  with "needs a token for this pull". `host.yaml`'s `insecure_registries` is the hint it could
+  use. Here: `DK_REGISTRY_TOKEN=none DK_REGISTRY_USER=none`, which the plain registry accepts.
+- **bero's Caddy had two servers.** Its compose file defaults the admin, stats and redirect
+  addresses to `http://…` while dk serves the site on HTTPS, and dk refuses an env's Caddy with
+  more than one server behind the edge. Setting all four `CADDY_*_SITE_ADDRESS` in the env
+  fixed it. A real bero env on a shared server needs the same.
+- **Empty optional secrets.** Podman can't hold an empty secret; dk said so and named the fix
+  (move it to `env:` as empty), which worked.
+- Pushing images from promax: Docker trusts `127.0.0.1:5003` as an insecure registry but not
+  `192.168.122.1:5003`, so images were pushed to the first and the VM pulls the second (the
+  same registry); render's `caddy adapt` needed the second name tagged locally.
+
 ## Not tested
 
 Backups (pgBackRest and restic per env), Zabbix on a shared host, `host create` on
