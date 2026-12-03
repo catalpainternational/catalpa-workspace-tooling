@@ -16,6 +16,16 @@
   keep working. Not-opted-in projects, read mode, mode `none` and complete configurations are unchanged. Tested with
   real `docker compose config` output (Compose 5.6.0, both include orders); not on a real host, with the Bero image,
   or with an older Compose. See `docs/PGBACKREST_ENV.md`, "What dk checks for an opted-in project".
+- **A compose host's Zabbix agent reads its TLS PSK from a file, not from its environment (#149, slice 3).** On a
+  rendered compose host (`render: true`, `monitoring: zabbix`) `zbx_tlspsk` is pushed by `secrets push` as its own
+  file, `zabbix-agent2.psk` beside the other Zabbix files (root, group 1995, mode 0640), bind-mounted read-only with
+  `--mount type=bind` at `/run/secrets/zbx_tlspsk`, and the agent starts with `ZBX_TLSPSKFILE`. The key is no longer in
+  `zabbix-agent2.secret.env` (which keeps only the identity, and is no longer rendered when there is none), the unit,
+  `docker inspect`, `/proc/<pid>/environ` or the command line. `diff` and `apply` report the file missing, wrongly moded
+  or wrongly owned (`0:1995`); `apply` refuses to restart a running agent while its secret file is missing or wrong, so
+  **migrate an existing host with `secrets push` first, then `apply`** (steps in `docs/COMPOSE_SECRETS.md`). A host
+  without monitoring or without `zbx_tlspsk` is unchanged. Setting `ZBX_TLSPSKFILE` by hand alongside the credential is
+  refused. Tested locally with the pinned agent image; a droplet hand-test is still to do.
 - **pgBackRest one-offs get their S3 credentials through the image helper `pgbackrest-secret-conf`, for projects
   that declare the S3 key and secret as compose secrets (#149, slice 2a).** For such a project (the slice 1 opt-in)
   the one-offs that skip the image's entrypoint run `--entrypoint /usr/local/bin/pgbackrest-secret-conf … --user

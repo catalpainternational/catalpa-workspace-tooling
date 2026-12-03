@@ -121,6 +121,17 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
         if not plan.secrets_in_sync:
             print(f"Secret files are missing: `dk {env_name} secrets push`.", file=sys.stderr)
         return 0 if in_sync else 1
+    blocked = h.restarts_blocked_by_secrets(c, plan, h.restarts_for(c, plan))
+    if blocked and not getattr(ns, "no_restart", False) and not dry_run:
+        print(
+            f"dk {env_name} apply: it would restart a service whose secret file is missing or wrong on the "
+            f"host, which would stop it:",
+            file=sys.stderr,
+        )
+        for line in blocked:
+            print(f"  {line}", file=sys.stderr)
+        print(f"Run `dk {env_name} secrets push` first, then apply again (or --no-restart).", file=sys.stderr)
+        return 1
     rc = h.run_apply(
         c, target, plan, lines, env_name,
         dry_run=dry_run, yes=bool(getattr(ns, "yes", False)), no_restart=bool(getattr(ns, "no_restart", False)),

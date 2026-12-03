@@ -17,6 +17,12 @@ _RESTIC_EXAMPLE = (
 )
 
 
+def _fix_mode(dest: str, spec: dict) -> str:
+    """The commands that give a secret file its owner and mode (``group``: a numeric group id)."""
+    chown = f"chown 0:{int(spec['group'])} {dest}; " if spec.get("group") is not None else ""
+    return f"{chown}chmod {spec['mode']} {dest}"
+
+
 def example_path(dest: str) -> str:
     return f"secrets/{posixpath.basename(dest)}.example"
 
@@ -27,7 +33,9 @@ def secret_examples(manifest: dict) -> dict[str, str]:
     for dest, spec in (manifest.get("secret_files") or {}).items():
         kind = spec["kind"]
         body = (
-            "PGBR_STANZA=\n"
+            "<the PSK: 32 to 512 hex digits, and nothing else>\n"
+            if kind == "zabbix-psk"
+            else "PGBR_STANZA=\n"
             if kind == "pgbackrest"
             else _RESTIC_EXAMPLE
             if kind == "restic"
@@ -35,7 +43,7 @@ def secret_examples(manifest: dict) -> dict[str, str]:
         )
         out[example_path(dest)] = (
             GENERATED
-            + f"# Copy to {dest} on the host, fill in the values, then: chmod {spec['mode']} {dest}\n"
+            + f"# Copy to {dest} on the host, fill in the values, then: {_fix_mode(dest, spec)}\n"
             + body
         )
     return out
@@ -79,7 +87,7 @@ def install_script(manifest: dict) -> str:
         lines.append("missing=0")
         for dest, spec in secrets:
             lines.append(
-                f'[ -f "$D"{q(dest)} ] || {{ echo "missing secret file: {dest} (copy {example_path(dest)}, fill it in, chmod {spec["mode"]})" >&2; missing=1; }}'
+                f'[ -f "$D"{q(dest)} ] || {{ echo "missing secret file: {dest} (copy {example_path(dest)}, fill it in, {_fix_mode(dest, spec)})" >&2; missing=1; }}'
             )
         lines.append("")
     timers = list(manifest.get("timers") or [])
@@ -117,7 +125,8 @@ def readme(manifest: dict, *, env_name: str) -> str:
         if not e["file"].endswith("manifest.json")
     )
     secrets = "".join(
-        f"- `{dest}` (mode `{spec['mode']}`): see `{example_path(dest)}` for the keys.\n"
+        f"- `{dest}` (mode `{spec['mode']}`{', group `' + str(spec['group']) + '`' if spec.get('group') is not None else ''}): "
+        f"see `{example_path(dest)}` for {'its content' if spec['kind'] == 'zabbix-psk' else 'the keys'}.\n"
         for dest, spec in sorted((manifest.get("secret_files") or {}).items())
     )
     storage = "".join(

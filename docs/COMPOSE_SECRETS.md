@@ -146,7 +146,8 @@ start the db are not. A project with no secrets, or a compose file that doesn't 
 The old rule stays for projects that still use `${KEY:?}`. Quadlet renders reject `secrets:` altogether
 today; see [Quadlet hosts](#quadlet-hosts-fedora-coreos) for the plan. `required_secret_problems` lives in `fcos/render.py`, where rendered hosts use it too.
 
-**Zabbix and restic on rendered compose hosts (M7, catalpa-workspace-tooling#260 and #261).** The
+**Zabbix and restic on rendered compose hosts (M7, catalpa-workspace-tooling#260 and #261).** Zabbix is
+slice 3, built (see [Slice 3](#slice-3-the-zabbix-psk-as-a-file-on-compose-hosts)); restic is slice 4. The
 agent's `--env-file` puts the PSK in its `Config.Env` and process environment. The agent image takes
 a PSK file (`ZBX_TLSPSKFILE`, tested: the agent starts and uses it), so the pushed `zabbix-agent2.secret.env` could become a
 pushed `zabbix-agent2.psk` mounted read-only, with only the non-secret identity in the env file.
@@ -160,6 +161,68 @@ agent's gid) is part of the slice. The container is transient, so I'd do restic 
 
 **Partner.** Plain Docker secrets: leave the sources in `.env`, or point each secret at a file
 with an override. Nothing in it needs dk.
+
+## Slice 3: the Zabbix PSK as a file on compose hosts
+
+Status: built, tested locally (below), not yet hand-tested on a droplet (#149).
+
+**What changed.** On a rendered compose host (`render: true`, `monitoring: zabbix`) the `zbx_tlspsk`
+credential is no longer a line of `zabbix-agent2.secret.env`. `dk <env> secrets push` writes it as its
+own file, `<config dir>/zabbix-agent2.psk` (next to the other Zabbix files, `/etc/zabbix/` by default), containing the key and
+nothing else: **owner root, group 1995, mode 0640**. The agent's unit bind-mounts it read-only with
+`--mount type=bind,source=<that file>,target=/run/secrets/zbx_tlspsk,readonly` and the (non-secret) env
+file gets `ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk`. The key is in no env file, no unit file, no
+`docker inspect` output and not in the agent's environment or command line.
+
+- **The identity stays in `zabbix-agent2.secret.env`**, as on the quadlet side (Q3, where it stays an env secret): it is a
+  credential value, so it must not enter the committed render, but it isn't secret in Zabbix's sense (it travels in
+  clear in the TLS handshake). A project with a PSK and no identity gets no `secret.env` at all.
+- **Owner and group.** The agent runs as `--user 1997:1995`, so it reads the file through the group. Bind-mount
+  ownership is numeric: 1995 is the agent image's group, not a host group, and the host need not have it (`chown 0:1995`
+  and `stat -c %u:%g` work on bare numbers; the file shows as `root:1995` or `root:<whatever the host calls 1995>`).
+  Root keeps ownership so the file is root-managed like the other secret files; no other host user can read it.
+  The quadlet side uses uid 1997, mode 0400, because Podman's `type=mount` secrets can set a uid; a Docker
+  bind mount can't, so a root file plus the group is the equivalent.
+- **`--mount`, not `-v`.** With `-v`, Docker makes a *directory* of a missing source and the agent then fails oddly.
+  `--mount type=bind` refuses to start the container (`bind source path does not exist`), so a missing file
+  is a clear failure.
+- **Push, `check`, `diff`.** The manifest's `secret_files` entry is `{"kind": "zabbix-psk", "mode": "0640", "group": 1995}`.
+  `secrets push` writes it atomically (temp file, `chown 0:1995`, `chmod 0640`, `mv`); a PSK that is not 32 to 512 hex digits is
+  refused at push, by name, not value. `diff` and `apply` report the file as missing when it is absent, has another
+  mode, or is not owned by `0:1995` (`! secret /etc/…/zabbix-agent2.psk (owner 0:0, want 0:1995) missing (secrets push)`).
+  `check` compares the render only, as for every secret file. A changed PSK restarts the agent with
+  `secrets push --restart` (the file is replaced, so a running container keeps the old inode until restarted).
+- **No PSK in credentials:** unchanged (the render warns the agent would talk unencrypted; no file, no mount). Monitoring off: no change.
+- **Setting `ZBX_TLSPSKFILE` yourself while `zbx_tlspsk` is a credential is refused** at render (dk sets it), as on quadlet.
+
+**Migrating an existing compose host** (old unit, old `zabbix-agent2.secret.env` holding the PSK). In this order:
+
+1. `dk <env> render`, commit and merge the new render. (`diff`/`apply` refuse an uncommitted render.)
+2. `dk <env> secrets push`. This writes the new `zabbix-agent2.psk` **and rewrites `zabbix-agent2.secret.env` whole**
+   with the identity only, so the PSK line is gone from it. The running agent is unaffected (it has the environment it started with).
+3. `dk <env> apply`. It installs the new unit and env file and restarts the agent. If you skip step 2, `apply` **refuses** to
+   restart the agent while its PSK file is missing or wrongly owned (it would stop a working agent), and says to push first
+   (`--no-restart` overrides, and the file is then replaced without a restart). With no identity credential, the
+   render has no `secret.env` any more, so `apply` removes the old one (the host's old manifest lists it) rather than leave
+   the PSK on the disk.
+4. Check: `dk <env> diff` is empty; on the host `docker inspect zabbix-agent2 | grep -c TLSPSK` shows only `ZBX_TLSPSKFILE`
+   and the mount, never the key.
+
+Between steps 2 and 3 the old unit, if it restarted by itself, would start without the PSK (its env file no longer has it): do 3 right after 2.
+The old PSK stays in the host's backups and the old container's `Config.Env` until the container is recreated (step 3 does that); if the key is considered exposed, rotate it.
+
+**Tested locally (real Docker 29, the pinned `zabbix/zabbix-agent2:alpine-7.0.32`, the rendered unit's arguments:
+`--user 1997:1995 --cap-drop=ALL --security-opt=no-new-privileges`, the rendered env file, a dummy 64-hex PSK, no reachable server).**
+The file sat in a Docker volume so that its owner is real Linux ownership (a macOS bind mount would not show it).
+- `root:1995` `0640`: the agent starts, runs as `uid=1997 gid=1995`, reads the file, and tries TLS PSK connections to the (unreachable) server.
+- `root:root` `0640` (wrong group) and `root:1995` `0600` (wrong mode): the container exits 1 with
+  `invalid TLSPSKFile configuration parameter: open /run/secrets/zbx_tlspsk: permission denied`.
+- The key appears 0 times in `docker inspect`, in the container's `env`, in `/proc/1/environ` or in `/proc/1/cmdline`; `docker inspect`
+  shows `ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk` and the mount only.
+- `--mount type=bind` with a missing source: `invalid mount config for type "bind": bind source path does not exist`.
+
+**Not tested:** a real droplet (systemd, `apply`/`push` over SSH, a real host's uid/gid 1995 and 1997); the Zabbix server accepting
+the PSK (it needs server-side host rules, never provable in earlier hand-tests); that the agent re-reads a new file after `push --restart`.
 
 ## Quadlet hosts (Fedora CoreOS)
 
