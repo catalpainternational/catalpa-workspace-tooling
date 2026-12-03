@@ -1,0 +1,146 @@
+{
+  "env": "staging",
+  "compose_file": "compose.yml",
+  "user": "notes",
+  "uid": 1003,
+  "subuid": {
+    "start": 720896,
+    "count": 65536
+  },
+  "auto_update": false,
+  "network": "notes_staging_default",
+  "id_ranges": {
+    "caddy": {
+      "start": 10000,
+      "size": 5000,
+      "host_root_uid": 730895,
+      "services": [
+        "caddy"
+      ]
+    },
+    "db": {
+      "start": 15000,
+      "size": 5000,
+      "host_root_uid": 735895,
+      "services": [
+        "db"
+      ]
+    },
+    "web": {
+      "start": 20000,
+      "size": 5000,
+      "host_root_uid": 740895,
+      "services": [
+        "web"
+      ]
+    }
+  },
+  "bind_volumes": {
+    "caddy_data": {
+      "path": "/var/mnt/data/notes/caddy_data",
+      "services": [
+        "caddy"
+      ],
+      "id_range": "caddy",
+      "owner_uid": 730895,
+      "mode": "0700"
+    },
+    "pgdata": {
+      "path": "/var/mnt/data/notes/pgdata",
+      "services": [
+        "db"
+      ],
+      "id_range": "db",
+      "owner_uid": 736894,
+      "mode": "0700"
+    }
+  },
+  "podman_volumes": {},
+  "images": {
+    "caddy": "192.168.122.1:5003/cwt-shared/demo-caddy:spike",
+    "db": "docker.io/library/postgres:17-alpine",
+    "web": "docker.io/traefik/whoami:v1.10"
+  },
+  "secrets": {
+    "postgres_password": "POSTGRES_PASSWORD"
+  },
+  "install": [
+    {
+      "file": "caddy/caddy.json",
+      "dest": "/var/home/notes/.config/notes/caddy.json",
+      "owner": "notes",
+      "mode": "0644"
+    },
+    {
+      "file": "envfiles/caddy.env",
+      "dest": "/etc/notes/staging/caddy.env",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "envfiles/db.env",
+      "dest": "/etc/notes/staging/db.env",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "envfiles/web.env",
+      "dest": "/etc/notes/staging/web.env",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "manifest.json",
+      "dest": "/etc/notes/staging/fcos-manifest.json",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "quadlets/caddy.container",
+      "dest": "/etc/containers/systemd/users/1003/caddy.container",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "quadlets/db.container",
+      "dest": "/etc/containers/systemd/users/1003/db.container",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "quadlets/notes_staging_default.network",
+      "dest": "/etc/containers/systemd/users/1003/notes_staging_default.network",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "quadlets/web-task.container",
+      "dest": "/etc/containers/systemd/users/1003/web-task.container",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "quadlets/web.container",
+      "dest": "/etc/containers/systemd/users/1003/web.container",
+      "owner": "root",
+      "mode": "0644"
+    },
+    {
+      "file": "systemd/caddy.socket",
+      "dest": "/var/home/notes/.config/systemd/user/caddy.socket",
+      "owner": "notes",
+      "mode": "0644"
+    }
+  ],
+  "hostname": "cwt-shared",
+  "timezone": "Asia/Dili",
+  "config_dir": "/etc/notes/staging",
+  "masked_units": [],
+  "proxy": "caddy",
+  "system_secrets": {},
+  "timers": [],
+  "host": "cwt-shared",
+  "links": {
+    "/var/home/notes/.config/systemd/user/sockets.target.wants/caddy.socket": "../caddy.socket"
+  }
+}
