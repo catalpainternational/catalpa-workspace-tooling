@@ -483,7 +483,9 @@ about how to do it:
 - **A test registry still asks for a login.** dk treats every registry but Docker Hub as
   private (`fcos/host.py` `private_registries`), so a pull from the VM's plain registry stopped
   with "needs a token for this pull". `host.yaml`'s `insecure_registries` is the hint it could
-  use. Here: `DK_REGISTRY_TOKEN=none DK_REGISTRY_USER=none`, which the plain registry accepts.
+  use. This run passed `DK_REGISTRY_TOKEN=none DK_REGISTRY_USER=none`, which the plain registry
+  accepts. Fixed in b79ace9 (Josh, 3 Dec): a registry host.yaml lists there needs no token, so
+  the workaround is no longer needed (unit-tested; not re-run on the VM).
 - **bero's Caddy had two servers.** Its compose file defaults the admin, stats and redirect
   addresses to `http://…` while dk serves the site on HTTPS, and dk refuses an env's Caddy with
   more than one server behind the edge. Setting all four `CADDY_*_SITE_ADDRESS` in the env
