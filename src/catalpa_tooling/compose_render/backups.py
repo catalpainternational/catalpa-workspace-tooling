@@ -7,6 +7,7 @@ settings stay inside it, as on any compose deploy."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from catalpa_tooling.backup_settings import BackupSettings
@@ -73,6 +74,14 @@ def restic_env_text(config: ProjectConfig, env: dict[str, str], project: str) ->
 def secret_env_text(kind: str, credentials: dict, keys: list[str] | None = None) -> tuple[str, list[str]]:
     """(the ``*.secret.env`` text, problems) from the decrypted credentials. Never printed."""
     by_key = {str(k).upper(): str(v) for k, v in credentials.items() if k != "sops" and not isinstance(v, dict | list)}
+    if kind == "zabbix-psk":
+        # The whole file is the PSK (hex), nothing else: the agent reads it with ZBX_TLSPSKFILE.
+        psk = _clean(by_key.get("ZBX_TLSPSK"))
+        if not psk:
+            return "", ["credentials.yaml has no zbx_tlspsk"]
+        if not re.fullmatch(r"[0-9a-fA-F]{32,512}", psk):
+            return "", ["zbx_tlspsk is not 32 to 512 hexadecimal digits (the agent would not start)"]
+        return psk + "\n", []
     lines = [SECRET_HEADER.rstrip("\n")]
     if kind == "zabbix":
         missing = [k for k in keys or [] if not _clean(by_key.get(k))]

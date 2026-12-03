@@ -174,7 +174,8 @@ def test_plan_on_an_empty_host_then_in_sync(bero) -> None:
             e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
             for e in c.manifest["install"]
         },
-        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        secret_files={p: int(spec["mode"], 8) for p, spec in c.manifest["secret_files"].items()},
+        secret_owners={p: f"0:{spec['group']}" for p, spec in c.manifest["secret_files"].items() if "group" in spec},
         links=dict(ch._timer_links(c)),
     )
     plan = ch.make_plan(c, state)
@@ -188,7 +189,8 @@ def test_plan_removes_files_a_render_dropped_and_restarts_changed_timers(bero) -
             e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
             for e in c.manifest["install"]
         },
-        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        secret_files={p: int(spec["mode"], 8) for p, spec in c.manifest["secret_files"].items()},
+        secret_owners={p: f"0:{spec['group']}" for p, spec in c.manifest["secret_files"].items() if "group" in spec},
         links=dict(ch._timer_links(c)),
     )
     timer = "/etc/systemd/system/bero_shape-restic-files-backup.timer"
@@ -257,13 +259,18 @@ def test_zabbix_files_are_rendered(bero_zabbix) -> None:
     manifest = json.loads(files["manifest.json"])
     unit = files["zabbix/bero_shape-zabbix-agent2.service"]
     assert unit.count("--env-file") == 2 and "zabbix-agent2.secret.env" in unit
+    # The PSK is a read-only bind-mounted file, not an environment variable.
+    assert "--mount type=bind,source=/etc/bero_shape/zabbix-agent2.psk,target=/run/secrets/zbx_tlspsk,readonly" in unit
     assert "--group-add" not in unit  # the agent has no Docker access
     env = files["zabbix/zabbix-agent2.docker.env"]
     assert "ZBX_HOSTNAME=bero-staging.example" in env and "ZBX_TLSCONNECT=psk" in env
     assert "ZBX_METADATA=docker app" in env
     assert "@@dk-secret" not in "".join(files.values())
     secret = manifest["secret_files"]["/etc/bero_shape/zabbix-agent2.secret.env"]
-    assert secret == {"kind": "zabbix", "mode": "0600", "keys": ["ZBX_TLSPSK", "ZBX_TLSPSKIDENTITY"]}
+    assert secret == {"kind": "zabbix", "mode": "0600", "keys": ["ZBX_TLSPSKIDENTITY"]}  # no PSK in an env file
+    assert manifest["secret_files"]["/etc/bero_shape/zabbix-agent2.psk"] == {"kind": "zabbix-psk", "mode": "0640", "group": 1995}
+    assert "ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk" in env
+    assert "ZBX_TLSPSK=" not in env
     assert manifest["services"] == ["bero_shape-zabbix-agent2-docker-ro.service", "bero_shape-zabbix-agent2.service"]
     assert "bero_shape-zabbix-agent2-backup-status.timer" in manifest["timers"]
     assert "merge_env" not in manifest  # the env file is an ordinary, whole-file install entry
@@ -396,7 +403,8 @@ def _zbx_state(c: ch.Committed, *, env_text: str | None = None):
             e["dest"]: ch.HostFile(mode=int(e["mode"], 8), owner="root", text=c.files[e["file"]])
             for e in c.manifest["install"]
         },
-        secret_files={p: 0o600 for p in c.manifest["secret_files"]},
+        secret_files={p: int(spec["mode"], 8) for p, spec in c.manifest["secret_files"].items()},
+        secret_owners={p: f"0:{spec['group']}" for p, spec in c.manifest["secret_files"].items() if "group" in spec},
         links=dict(ch._timer_links(c)),
     )
     if env_text is not None:
@@ -675,7 +683,10 @@ def test_handover_files_are_rendered_and_say_what_they_are(bero_storage, tmp_pat
     assert {"secrets/pgbackrest-backup.secret.env.example", "secrets/restic-files-backup.secret.env.example",
             "secrets/zabbix-agent2.secret.env.example"} <= set(files)
     ex = files["secrets/zabbix-agent2.secret.env.example"]
-    assert "ZBX_TLSPSK=\n" in ex and "@@dk-secret" not in ex
+    assert "ZBX_TLSPSKIDENTITY=\n" in ex and "ZBX_TLSPSK=" not in ex.replace("ZBX_TLSPSKIDENTITY=", "")
+    assert "@@dk-secret" not in ex
+    psk_ex = files["secrets/zabbix-agent2.psk.example"]
+    assert "chown 0:1995 /etc/bero_shape/zabbix-agent2.psk; chmod 0640" in psk_ex
     readme = files["README.md"]
     assert "sh install.sh" in readme and "dk staging apply" in readme and "pgBackRest's own configuration" in readme
     assert "/etc/bero_shape/pgbackrest-backup.secret.env" in readme and "/srv/caddy" in readme
@@ -913,3 +924,146 @@ def test_check_with_only_the_pgbackrest_secrets_is_clean(config) -> None:
     assert handle(ns("render"), config, "prod") == 0
     _with_secret_fixture(config, extra_secret=False)
     assert handle(ns("check"), config, "prod") == 0
+
+
+# --- Slice 3 of #149: the Zabbix agent reads its PSK from a file ---------------------------------
+
+from catalpa_tooling.compose_render.monitoring import monitoring_files  # noqa: E402
+from catalpa_tooling.compose_render.render import _compose_settings  # noqa: E402
+from catalpa_tooling.fcos.quadlets import SECRET_MARK  # noqa: E402
+
+PSK_DEST = "/etc/bero_shape/zabbix-agent2.psk"
+SECRET_ENV_DEST = "/etc/bero_shape/zabbix-agent2.secret.env"
+
+
+def _mon(cfg, zbx_env: dict[str, str]):
+    from catalpa_tooling.fcos.render import _read_info
+
+    env = _compose_settings(cfg, "staging", _read_info(cfg, "staging"))
+    return monitoring_files(cfg, env, {"ZABBIX_DOCKER_GROUP_GID": "988", **zbx_env}, config_dir="/etc/bero_shape")
+
+
+def _mark(key: str) -> str:
+    return SECRET_MARK.format(key=key)
+
+
+def test_the_psk_is_a_mounted_file_and_in_no_env_file_or_unit(bero_zabbix) -> None:
+    m = _mon(bero_zabbix, {"ZBX_TLSPSK": _mark("ZBX_TLSPSK"), "ZBX_TLSPSKIDENTITY": _mark("ZBX_TLSPSKIDENTITY")})
+    unit = m.files["zabbix/bero_shape-zabbix-agent2.service"]
+    # --mount, not -v: a missing source stops the unit instead of docker making a directory of it.
+    assert f"--mount type=bind,source={PSK_DEST},target=/run/secrets/zbx_tlspsk,readonly" in unit
+    assert f"-v {PSK_DEST}" not in unit
+    env = m.files["zabbix/zabbix-agent2.docker.env"]
+    assert "ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk" in env and "ZBX_TLSCONNECT=psk" in env
+    assert m.secret_files[SECRET_ENV_DEST]["keys"] == ["ZBX_TLSPSKIDENTITY"]
+    assert m.secret_files[PSK_DEST] == {"kind": "zabbix-psk", "mode": "0640", "group": 1995}
+    assert PSK_DEST in m.service_files["bero_shape-zabbix-agent2.service"]  # a new PSK restarts the agent
+    assert "TLSPSK=" not in "".join(m.files.values()).replace("TLSPSKIDENTITY", "").replace("TLSPSKFILE", "")
+
+
+def test_a_psk_without_an_identity_leaves_no_secret_env_at_all(bero_zabbix) -> None:
+    m = _mon(bero_zabbix, {"ZBX_TLSPSK": _mark("ZBX_TLSPSK")})
+    assert set(m.secret_files) == {PSK_DEST}
+    unit = m.files["zabbix/bero_shape-zabbix-agent2.service"]
+    assert unit.count("--env-file") == 1 and "secret.env" not in unit
+
+
+def test_without_a_psk_nothing_about_it_is_rendered(bero_zabbix) -> None:
+    m = _mon(bero_zabbix, {})
+    assert m.secret_files == {}
+    text = "".join(m.files.values())
+    assert "TLSPSK" not in text and "zabbix-agent2.psk" not in text and "--mount" not in text
+    assert m.files["zabbix/bero_shape-zabbix-agent2.service"].count("--env-file") == 1
+
+
+def test_setting_the_psk_file_oneself_is_refused_when_dk_mounts_one(bero_zabbix) -> None:
+    with pytest.raises(RenderError, match="ZBX_TLSPSKFILE is set"):
+        _mon(bero_zabbix, {"ZBX_TLSPSK": _mark("ZBX_TLSPSK"), "ZBX_TLSPSKFILE": "/elsewhere"})
+
+
+def test_psk_file_text_is_the_key_alone_and_is_never_echoed() -> None:
+    psk = "0123456789abcdef" * 4
+    text, problems = secret_env_text("zabbix-psk", {"zbx_tlspsk": psk})
+    assert (text, problems) == (psk + "\n", [])
+    for bad in ({}, {"zbx_tlspsk": "not hex at all, but 32 chars long!!"}, {"zbx_tlspsk": "abcd"}):
+        text, problems = secret_env_text("zabbix-psk", bad)
+        assert text == "" and len(problems) == 1
+        assert all(v not in problems[0] for v in bad.values())  # names only, never the value
+
+
+def test_the_identity_file_no_longer_gets_the_psk(bero_zabbix) -> None:
+    text, problems = secret_env_text("zabbix", _CREDS, ["ZBX_TLSPSKIDENTITY"])
+    assert problems == [] and "ZBX_TLSPSKIDENTITY=t" in text and "0123456789abcdef" not in text
+
+
+def test_diff_reports_a_missing_or_wrongly_owned_or_moded_psk_file(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    state = _zbx_state(c)
+    assert ch.make_plan(c, state).secrets_in_sync
+    del state.secret_files[PSK_DEST]
+    state.secret_files[PSK_DEST] = None
+    assert ch.make_plan(c, state).secrets_missing == [PSK_DEST]
+    state.secret_files[PSK_DEST] = 0o600  # root only: the agent (uid 1997, group 1995) couldn't read it
+    state.secret_owners[PSK_DEST] = "0:1995"
+    assert ch.make_plan(c, state).secrets_missing == [f"{PSK_DEST} (mode 600, want 0640)"]
+    state.secret_files[PSK_DEST] = 0o640
+    state.secret_owners[PSK_DEST] = "0:0"  # the right mode, the wrong group
+    assert ch.make_plan(c, state).secrets_missing == [f"{PSK_DEST} (owner 0:0, want 0:1995)"]
+    out = "\n".join(ch.describe_plan(ch.make_plan(c, state)))
+    assert f"! secret {PSK_DEST} (owner 0:0, want 0:1995) missing (secrets push)" in out
+
+
+def test_the_state_script_asks_for_numeric_owner_and_group(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    assert "stat -c %u:%g" in ch.state_script(c)
+    s = ch.parse_state(f"P\t{PSK_DEST}\t640\t0:1995\nP\t/x\t600\nQ\t/y\n")
+    assert s.secret_files == {PSK_DEST: 0o640, "/x": 0o600, "/y": None} and s.secret_owners == {PSK_DEST: "0:1995"}
+
+
+def test_push_writes_the_psk_file_owned_by_root_in_the_agents_group(bero_zabbix) -> None:
+    c = _committed(bero_zabbix)
+    host = _RecordingHost()
+    assert ch.push_secret_files(host, c, _CREDS, dry_run=False) == 0
+    script = host.scripts[-1]
+    assert "0123456789abcdef" not in script  # the value travels base64 encoded, never in the clear
+    psk_block = script[script.index(f"mktemp {PSK_DEST}") : script.index(f"echo pushed {PSK_DEST}")]
+    assert 'chown 0:1995 "$t"' in psk_block and 'chmod 0640 "$t"' in psk_block
+    assert psk_block.index("chown") < psk_block.index("chmod") < psk_block.index("mv -f")
+    secret_env_block = script[script.index(f"mktemp {SECRET_ENV_DEST}") : script.index(f"echo pushed {SECRET_ENV_DEST}")]
+    assert "chown" not in secret_env_block and "chmod 0600" in secret_env_block  # the other files are as before
+
+
+def test_migration_apply_refuses_to_restart_the_agent_until_the_psk_file_is_pushed(bero_zabbix) -> None:
+    """A host on the old render: the old unit, and an env file with the PSK in it, no PSK file."""
+    c = _committed(bero_zabbix)
+    state = _zbx_state(c)
+    unit = "/etc/systemd/system/bero_shape-zabbix-agent2.service"
+    old_unit = c.files["zabbix/bero_shape-zabbix-agent2.service"].replace(
+        f"    --mount type=bind,source={PSK_DEST},target=/run/secrets/zbx_tlspsk,readonly \\\n", ""
+    )
+    assert old_unit != c.files["zabbix/bero_shape-zabbix-agent2.service"]
+    state.files[unit] = ch.HostFile(mode=0o644, owner="root", text=old_unit)
+    state.secret_files[PSK_DEST] = None
+    plan = ch.make_plan(c, state)
+    assert unit in {ch_.dest for ch_ in plan.changes}
+    r = ch.restarts_for(c, plan)
+    assert "bero_shape-zabbix-agent2.service" in r.services
+    assert ch.restarts_blocked_by_secrets(c, plan, r) == [f"bero_shape-zabbix-agent2.service: {PSK_DEST}"]
+    # After `secrets push` the file is there, and the restart goes ahead.
+    state.secret_files[PSK_DEST] = 0o640
+    state.secret_owners[PSK_DEST] = "0:1995"
+    plan = ch.make_plan(c, state)
+    assert ch.restarts_blocked_by_secrets(c, plan, ch.restarts_for(c, plan)) == []
+
+
+def test_migration_removes_an_old_secret_env_that_no_longer_exists_in_the_render(bero_zabbix) -> None:
+    """A PSK-only host: the render has no secret.env any more, so apply removes the old one (which
+    holds the PSK) rather than leave it on the disk."""
+    c = _committed(bero_zabbix)
+    state = _zbx_state(c)
+    old = json.loads(state.files[c.manifest_dest].text)
+    old["secret_files"] = {**old["secret_files"], "/etc/bero_shape/zabbix-agent2.legacy.secret.env": {"kind": "zabbix"}}
+    state.files[c.manifest_dest] = ch.HostFile(mode=0o644, owner="root", text=json.dumps(old))
+    plan = ch.make_plan(c, state)
+    assert plan.remove == ["/etc/bero_shape/zabbix-agent2.legacy.secret.env"]
+    assert "rm -f /etc/bero_shape/zabbix-agent2.legacy.secret.env" in ch.apply_script(c, plan, ch.restarts_for(c, plan))
