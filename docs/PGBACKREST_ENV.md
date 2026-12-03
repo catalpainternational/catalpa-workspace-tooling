@@ -281,6 +281,64 @@ and `db configure verify`, which reads the managed file today and would read the
 environment. By a rough count, 34 source and 51 test references to `pgbackrest_conf` alone;
 I haven't scoped it past that.
 
+## What dk checks for an opted-in project
+
+Two misconfigurations leave a database that looks healthy and backups that are broken. Both were found
+by the independent review of the Bero base's slice-6 draft (bero #2055). dk catches them before the image
+can; a project that did not opt in (no `PGBR_S3_WRITE_KEY` / `_SECRET` compose secrets) is not affected by
+either.
+
+**1. `db` still mounts the old conf volume (an error).** The Bero overlay drops the two conf volumes with
+`volumes: !override`. That only works when the overlay is listed *after* the base compose and the Compose
+knows `!override` (about 2.24 and newer). Otherwise the old volumes stay mounted: the old `50-managed.conf`
+holds `repo1-s3-key=…` and the entrypoint's `10-secret.conf` sets it too, so pgBackRest fails with
+`ERROR: [031]: option 'repo1-s3-key' cannot be set multiple times`. `archive-push`, `backup` and `restore`
+all fail while the container is healthy and WAL piles up. dk reads the `docker compose config
+--no-interpolate --format json` it already runs for the opt-in and looks at the `db` service's `volumes`
+(the configured service name: `stack.services.db`, else `db`). It refuses when a mount's target is
+`/etc/pgbackrest/conf.d`, or its source is one of the conf volumes (compose keys `postgres_conf` /
+`pgbackrest_conf`, the volume's `name:`, or the project's docker names). The message names the mount and the
+likely causes. A mount at `/etc/postgresql/conf.d` that is not one of those volumes is only a warning (a
+project may keep its own Postgres settings there; the archive drop-in the old mechanism put there is what
+goes away).
+
+With Compose 5.6.0, an overlay is applied when both files are under **one** `path:` list, base first; with
+two separate `include:` entries the overlay is not merged at all, in either order (the old mounts stay):
+
+```yaml
+include:
+  - path:
+      - compose.base.yaml      # the base first
+      - compose.overlay.yaml   # then the overlay with `volumes: !override`
+```
+
+**2. An incomplete write configuration (an error).** If any `PGBR_S3_WRITE_*` value is set but a required
+one is missing (stanza and bucket without key and secret, say), the two secret sources are empty, so no
+secret file is mounted. Before, dk printed `pgBackRest: missing required env for write mode: …` and still
+exported `PGBACKREST_STANZA`, the bucket and the rest, which makes the Bero entrypoint switch WAL archiving
+on with credentials that do not exist: `pg_wal` grows until the disk is full. The old conf-volume path
+refused in the same situation (`materialize_configs`). Now dk exports **no** `PGBACKREST_*` variable for an
+incomplete write configuration, and refuses the commands that start or change the stack or touch backups,
+before they do anything.
+
+| | |
+|---|---|
+| refuse (exit 1) | `dk <env>` / `up` (both checks, before volumes, builds and `up`), `db init`, `db configure …`, `db backup`, `db install-systemd`, `db restore`, `restore`, `smoke` (both checks), `dk <env> apply` on a `render: true` host (both checks, before it touches the host). `db backup`, `db init` and `db configure stanza-create` first run the Spaces credentials step, which may complete the configuration, and the refusal comes after it |
+| report | `dk <env> check` on a `render: true` host: both checks (errors fail it, a warning does not) |
+| keep working | `ps`, `logs`, `exec`, `manage`, `render`, `diff`. `db info`, `db check` and `db version` run pgBackRest in `db` and share its stanza check, which now also reports the incomplete write configuration |
+| unchanged | a project that did not opt in; read mode (`restore_from`, `PGBR_S3_READ_*`); mode `none` (no `PGBR_S3_WRITE_*` value at all, or all empty); a complete write configuration |
+
+`apply_pgbackrest_env` runs for every command, so it does not raise: it prints the message and leaves the
+variables out; the refusals above come from the marker `DK_PGBACKREST_SECRETS_AS_FILES` plus the same
+`problems()` check. The mount check costs one extra `docker compose config` for an opted-in project and
+nothing for any other.
+
+**Tested:** the checks against real `docker compose config` output of a throwaway project in both include
+orders (fixtures in `tests/fixtures/pgbackrest_optin_guards/`, captured with Compose 5.6.0), the refusals
+and the commands that must not refuse. **Not tested:** a real host, the Bero image and its overlay, a Compose
+older than 5.6.0 (`!override` support and the JSON shape of `volumes` there are assumed, not seen), `check` and
+`apply` on a real rendered host (the handler is tested with the host step stubbed).
+
 ## Migration
 
 pgBackRest documents precedence as command line, then environment, then config file (tested on
