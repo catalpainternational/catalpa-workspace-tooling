@@ -764,115 +764,134 @@ def test_probe_error_is_caught_by_the_stanza_flow(capsys) -> None:
     assert rc == 1 and "Cannot connect" in capsys.readouterr().err
 
 
-# --- read mode: recovery needs archive-get inside `db` (second gap found by the hand-test) -------------
+# --- read mode: the WAL is replayed in a one-off, so `db` never holds the read settings --------------------
 
 
-def _run_restore_read(pg, *, wait=None, up_rcs=None, capsys=None):
-    stack, m = _restore_patches(pg)
-    if up_rcs is not None:
-        m["up"].side_effect = up_rcs
-    if wait is not None:
-        m["wait"].side_effect = wait
-    run = []
-    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0):
-        orig = pg.run_interruptible
+def _run_read_restore(pg, *, replay_rc=0, restore_rc=0, extras=None, wait=(True, "")):
+    """Run a read-mode restore with docker patched out; return (rc, mocks, calls) where calls is the
+    ordered list of ('run', argv, env) / ('up', env) / ('wait',)."""
+    stack, m = _restore_patches(pg, responds=True)
+    calls: list = []
+    rcs = iter([restore_rc, replay_rc])
 
-        def spy(argv, **kw):
-            run.append(list(argv))
-            return orig(argv, **kw)
+    def fake_run(argv, **kw):
+        calls.append(("run", list(argv), kw.get("env")))
+        return subprocess.CompletedProcess(argv, next(rcs))
 
-        with patch.object(pg, "run_interruptible", spy):
-            rc = run_restore_offline(
-                opted_in_read_env(), compose_file="compose.yaml", env_name="reader", skip_confirm=True, config=CONFIG
-            )
-    return rc, m, run
+    def fake_up(compose_file, env, **kw):
+        calls.append(("up", pg._merged_process_env(env), kw))
+        return 0
 
-
-def test_recovery_env_is_the_read_settings_with_key_and_secret_as_secret_sources() -> None:
-    from catalpa_tooling.pgbackrest_env import pgbackrest_recovery_env
-
-    out = pgbackrest_recovery_env(opted_in_read_env())
-    assert out["PGBR_S3_WRITE_KEY"] == KEY and out["PGBR_S3_WRITE_SECRET"] == SECRET
-    assert out["PGBACKREST_REPO1_TYPE"] == "s3" and out["PGBACKREST_STANZA"]
-    # the read key and secret are NOT plain variables of db
-    assert "PGBACKREST_REPO1_S3_KEY" not in out and "PGBACKREST_REPO1_S3_KEY_SECRET" not in out
-    assert KEY not in [v for k, v in out.items() if k.startswith("PGBACKREST_")]
-    assert pgbackrest_recovery_env(opted_in_env()) == {}
-
-
-def test_read_restore_recovers_with_read_settings_then_recreates_without(capsys) -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    rc, m, _ = _run_restore_read(pg)
-    assert rc == 0
-    first, final = m["up"].call_args_list
-    assert first.kwargs["force_recreate"] and final.kwargs["force_recreate"]
-    assert first.kwargs["extra_env"]["PGBR_S3_WRITE_KEY"] == KEY
-    assert not final.kwargs.get("extra_env")  # the final state has no read settings
-    assert m["wait"].call_count == 2  # recovery, then the restart without credentials
-    err = capsys.readouterr().err
-    assert KEY not in err and SECRET not in err
-
-
-def test_read_restore_recovery_values_are_in_env_never_in_argv() -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    seen = []
-    with patch.object(pg, "run_interruptible", lambda argv, **kw: seen.append((list(argv), kw.get("env"))) or subprocess.CompletedProcess(argv, 0)), \
-         patch.object(pg, "compose_dash_f_args", return_value=["-f", "compose.yaml"]):
-        pg._compose_up_db("compose.yaml", opted_in_read_env(), force_recreate=True, extra_env={"PGBR_S3_WRITE_KEY": KEY})
-    argv, env = seen[0]
-    assert KEY not in " ".join(argv) and env["PGBR_S3_WRITE_KEY"] == KEY
-
-
-def test_read_restore_final_recreate_failure_says_what_state_db_is_in(capsys) -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    rc, m, _ = _run_restore_read(pg, up_rcs=[0, 7])
-    err = capsys.readouterr().err
-    assert rc == 7 and "holds the READ key and secret as secret files" in err
-    assert KEY not in err and SECRET not in err
-
-
-def test_read_restore_recovery_that_exits_removes_the_container(capsys) -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    rc, m, run = _run_restore_read(pg, wait=[(False, "`docker compose logs -f db` exited before PostgreSQL reported recovery complete.")])
-    assert rc == 1 and m["up"].call_count == 1
-    assert any(a[-3:] == ["rm", "-sf", "db"] for a in run)  # no read key left in a stopped container
-    assert "was removed so the READ key does not stay" in capsys.readouterr().err
-
-
-def test_read_restore_timeout_leaves_db_running_and_says_so(capsys) -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    rc, m, run = _run_restore_read(pg, wait=[(False, "timed out after 5s waiting for `x` in `db` logs.")])
-    err = capsys.readouterr().err
-    assert rc == 1 and not any("rm" in a for a in run)
-    assert "may still be recovering" in err and "holds the READ key and secret as secret files" in err
-
-
-def test_up_failure_in_read_recovery_removes_the_container(capsys) -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    rc, m, run = _run_restore_read(pg, up_rcs=[5])
-    assert rc == 5 and any(a[-3:] == ["rm", "-sf", "db"] for a in run)
-
-
-def test_write_mode_restore_recreates_db_once_without_extras() -> None:
-    from catalpa_tooling import pgbackrest_db as pg
-
-    stack, m = _restore_patches(pg)
-    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0):
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0), \
+         patch.object(pg, "run_interruptible", fake_run), patch.object(pg, "_compose_up_db", fake_up), \
+         patch.object(pg, "wait_db_logs_for_recovery_ready", lambda *a, **k: calls.append(("wait",)) or wait):
         rc = run_restore_offline(
-            opted_in_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG
+            opted_in_read_env(), compose_file="compose.yaml", env_name="reader", skip_confirm=True,
+            config=CONFIG, extra_pgbackrest_args=extras or [],
         )
-    assert rc == 0 and m["up"].call_count == 1 and not m["up"].call_args.kwargs.get("extra_env")
+    return rc, m, calls
 
 
-def test_read_dry_run_describes_the_two_recreates(minimal_project, capsys) -> None:
+def test_replay_argv_is_bare_names_with_sh_and_no_value(minimal_project) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    argv = pg.build_restore_replay_argv(opted_in_read_env(), compose_file="compose.yaml", config=minimal_project, dry_run=True)
+    assert argv[:2] == ["docker", "compose"] and "-u" in argv and argv[argv.index("-u") + 1] == "postgres"
+    assert argv[argv.index("--entrypoint") + 1] == "sh" and "-c" in argv
+    names = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert "PGBACKREST_REPO1_S3_KEY" in names and "PGBACKREST_PG1_PATH" in names
+    assert all("=" not in n for n in names)
+    assert KEY not in " ".join(argv) and SECRET not in " ".join(argv)
+    script = argv[-1]
+    assert "pg_ctl" in script and "pg_is_in_recovery()" in script and "archive_mode=off" in script
+    # not read mode / not opted in: no replay
+    assert pg.build_restore_replay_argv(opted_in_env(), compose_file="c.yaml") is None
+
+
+def test_replay_script_is_shared_with_the_quadlet_restore() -> None:
+    import inspect
+
+    from catalpa_tooling.fcos import backend
+
+    assert "oneoff.replay_wal_script" in inspect.getsource(backend)
+
+
+def test_read_restore_order_is_restore_replay_then_one_normal_recreate(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, calls = _run_read_restore(pg, extras=["--type=immediate"])
+    assert rc == 0
+    kinds = [c[0] for c in calls]
+    assert kinds == ["run", "run", "up", "wait"]  # db is only started after the replay succeeded
+    restore, replay = calls[0][1], calls[1][1]
+    assert restore[restore.index("--entrypoint") + 1] == "pgbackrest" and "restore" in restore
+    assert replay[replay.index("--entrypoint") + 1] == "sh"
+    assert "--target-action=promote" in restore  # added for a --type without a target action
+    up_env = calls[2][1]
+    assert calls[2][2].get("force_recreate") and "extra_env" not in calls[2][2]
+    # the recreate holds no read settings as db variables, and the write secret sources stay empty
+    assert not [k for k in up_env if k.startswith("PGBACKREST_REPO1_S3_KEY")]
+    assert up_env.get("PGBR_S3_WRITE_KEY", "") == "" and up_env.get("PGBR_S3_WRITE_SECRET", "") == ""
+    err = capsys.readouterr().err
+    assert KEY not in err and SECRET not in err
+
+
+def test_read_restore_both_runs_get_values_in_env_only() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, calls = _run_read_restore(pg)
+    for kind, argv, env in calls[:2]:
+        assert KEY not in " ".join(argv) and SECRET not in " ".join(argv)
+        assert env["PGBACKREST_REPO1_S3_KEY"] == KEY and env["PGBACKREST_REPO1_S3_KEY_SECRET"] == SECRET
+
+
+def test_read_restore_replay_failure_does_not_start_db_and_says_the_state(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, calls = _run_read_restore(pg, replay_rc=1)
+    err = capsys.readouterr().err
+    assert rc == 1 and [c[0] for c in calls] == ["run", "run"]
+    assert "restored but not recovered" in err and "was not started" in err and "No credentials were left" in err
+    assert "dk reader db restore" in err and KEY not in err and SECRET not in err
+
+
+def test_read_restore_ctrl_c_during_replay_leaves_db_stopped(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    rc, m, calls = _run_read_restore(pg, replay_rc=130)
+    assert rc == 130 and "up" not in [c[0] for c in calls]
+    assert "cancelled" in capsys.readouterr().err
+
+
+def test_read_restore_target_action_pause_and_type_none_are_refused_before_db_stops(capsys) -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    for bad in ("--target-action=pause", "--target-action=shutdown", "--type=none"):
+        rc, m, calls = _run_read_restore(pg, extras=[bad])
+        assert rc == 1 and not calls and m["stop"].call_count == 0
+        assert bad in capsys.readouterr().err
+
+
+def test_read_restore_keeps_an_explicit_promote_and_adds_none_without_type() -> None:
+    from catalpa_tooling.pgbackrest_db import read_restore_extras
+
+    assert read_restore_extras(["--type=immediate", "--target-action=promote"]) == ["--type=immediate", "--target-action=promote"]
+    assert read_restore_extras([]) == []
+    assert read_restore_extras(["--type=time", "--target=2026-01-01"])[-1] == "--target-action=promote"
+
+
+def test_write_mode_restore_has_no_replay_and_one_recreate() -> None:
+    from catalpa_tooling import pgbackrest_db as pg
+
+    stack, m = _restore_patches(pg)
+    with stack, patch.object(pg, "ensure_pgbackrest_conf_before_restore", return_value=0):
+        rc = run_restore_offline(opted_in_env(), compose_file="compose.yaml", env_name="dev", skip_confirm=True, config=CONFIG)
+    assert rc == 0 and m["up"].call_count == 1 and len(m["argv"]) == 1
+
+
+def test_read_dry_run_prints_the_replay_without_values(minimal_project, capsys) -> None:
     from catalpa_tooling.pgbackrest_db import plan_restore_offline
 
     plan_restore_offline(opted_in_read_env(), compose_file="compose.yaml", env_name="reader", config=minimal_project)
     err = capsys.readouterr().err
-    assert "recreate `db` without them" in err and KEY not in err and SECRET not in err
+    assert "WAL replay" in err and "--entrypoint sh" in err and KEY not in err and SECRET not in err

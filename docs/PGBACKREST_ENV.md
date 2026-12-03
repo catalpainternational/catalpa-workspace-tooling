@@ -132,24 +132,27 @@ container is transient, and this is the same accepted exposure as the quadlet `r
 opted-in project in read mode (status lines say so). Before slice 2a's read-mode fix such a restore ran
 pgBackRest with no configuration at all (found by the maintainer's hand-test; it predates #291).
 
-**Recovery (a second gap found by the hand-test).** After the one-off, PostgreSQL recovers inside `db`, and its
-`restore_command` (`pgbackrest archive-get`) needs the repository, which `db` has no settings for in read mode.
-So dk (`pgbackrest_recovery_env`) recreates `db` **once** with the READ settings: the non-secret ones as the
-`PGBACKREST_*` variables `db`'s compose passes through, and the READ key and secret as the values of the two WRITE
-secrets' source variables (`PGBR_S3_WRITE_KEY` / `_SECRET`) **for that one `docker compose up` only**, so the image's
-entrypoint helper writes its 0600 conf from **mounted files**: the read key is never an environment variable of `db`
-(checked with real Docker: conf `600 postgres`, no key or secret in `env` or `docker inspect`). When PostgreSQL reports
-recovery complete, `db` is recreated **again without them**. If recovery fails after the first recreate, `db` is
-removed (the restored data stays) so the read key does not stay in a stopped container; on a timeout or Ctrl-C `db`
-is left running and dk says it holds the READ settings and how to recreate it without them. Afterwards the project's
-compose still enables archiving: with no credentials `archive_command` fails and logs, as it does for any env without
-backups. **This is a security decision for the maintainer:** the read credentials of another env's backups are in
-`db` as files for the duration of recovery. The alternative, not chosen, is self-contained backups (`archive-copy`,
-so the backup carries the WAL it needs); the quadlet render takes a third route (below).
-**Quadlet** has no such gap: `_replay_wal_here` replays the source's WAL inside the restore one-off with the read key
-(temporary Postgres, no connections, no archiving), promotes and stops it, so the `db` unit starts on a cluster that
-is already out of recovery and never needs the repository (pinned by `tests/test_restore_from.py`). That design keeps
-the read key out of `db` entirely; adopting it for compose is the better option if the maintainer prefers.
+**Recovery (a second gap found by the hand-test): the WAL is replayed in a second one-off, as on quadlet.** After
+`pgbackrest restore`, PostgreSQL recovers by running the `restore_command` pgBackRest wrote (`archive-get`), which needs
+the repository, and `db` has no read settings. So dk runs a **second** one-off of the same kind (`docker compose run -T
+--rm --no-deps -u postgres -e <NAME>… --entrypoint sh db -c <script>`, bare `-e NAME`) whose script
+(`oneoff.replay_wal_script`, **shared with the quadlet restore**, `fcos/backend.py` `_db_restore_line`) starts a temporary
+PostgreSQL on the restored PGDATA (no listener, `archive_mode=off`), waits until recovery is over, stops it with `pg_ctl
+-m fast`, and exits non-zero (a server that died during recovery fails it at once; otherwise it gives up after an hour).
+Then `db` is recreated **once, normally**, with no read settings and no read secrets, on an already recovered cluster.
+`db` never holds the read key, as a variable or a file: it exists only inside the two transient one-offs (read-only
+credential, containers removed at exit; `docker inspect` of a running one-off shows it, as for quadlet's `restore_spec`).
+A restore's `--type=` without a `--target-action` gets `--target-action=promote` (as on quadlet); `--target-action=pause`,
+`--target-action=shutdown` and `--type=none` are refused before `db` is stopped, because they leave no writable cluster to
+hand over. A later start of `db` has no read credentials, so it cannot `archive-get`; that is intended (`restore_command`
+stays in `postgresql.auto.conf`, unused outside recovery; the signal file is gone after promotion, as on quadlet). The
+project's compose still enables archiving, so `archive_command` fails and logs, as for any env without backups. If the
+replay fails, `db` is **not** started: the data volume is restored but not recovered, no credential was left anywhere, and
+dk says to fix the cause and run `dk <env> db restore` again; Ctrl-C removes the leftover one-off like the restore does.
+Limits shared with quadlet: the temporary server uses PostgreSQL's defaults plus the restored `postgresql.conf`/auto.conf
+(not `db`'s `command:` flags), so a source with a larger `max_connections` than the default cannot be replayed this way.
+An earlier version of this section recreated `db` twice, with the read key as a mounted file in between; it was replaced
+by this, which keeps the key out of `db` altogether.
 
 ### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
 
@@ -245,7 +248,7 @@ one place that knows the helper's name and flags).
 | compose: the repository probe before it | the same, `pgbackrest --stanza=… --output=json info` (plus the plain-text retry) |
 | compose: `db configure verify` preflight | the same, `pgbackrest version`: the helper exits 65 when a secret file is missing, empty or unreadable, so this also proves the mounts |
 | compose: `db restore` | the same, `pgbackrest … restore --delta …` as separate arguments (no `sh -c`) |
-| compose, **read mode** (`restore_from`, opted in): `db restore` | `docker compose run -T --rm --no-deps -u postgres -e PGBACKREST_REPO1_S3_KEY … --entrypoint pgbackrest db --stanza=… restore --delta …`: the READ settings and `PGBACKREST_PG1_PATH` as variables (bare `-e NAME`, values only in dk's process env), no helper, no conf volume. Mode `none` and a conflict keep their refusals |
+| compose, **read mode** (`restore_from`, opted in): `db restore` | `docker compose run -T --rm --no-deps -u postgres -e PGBACKREST_REPO1_S3_KEY … --entrypoint pgbackrest db --stanza=… restore --delta …`: the READ settings and `PGBACKREST_PG1_PATH` as variables (bare `-e NAME`, values only in dk's process env), no helper, no conf volume; then a second one-off with the same variables replays the WAL (`--entrypoint sh`, the script quadlet uses), then `db` is recreated once with no read settings. Mode `none` and a conflict keep their refusals |
 | compose: `materialize_configs`, `ensure_pgbackrest_conf_before_restore`, `describe_pgbackrest_conf_status` (`up`, `db configure`, `db restore`, smoke, worktrees) | do nothing and print that the volume config is not used |
 | quadlet: `db restore`, `restore`'s database part, `restorable()`'s db probe (`host create`'s restore check) | `podman run --rm <the db unit's options> --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE [flags] --user postgres -- pgbackrest …`; the flags come from the unit's `Secret=pgbr_s3_write_key|secret,type=mount,target=…` lines. `restorable()` still fails loudly on an error status in the JSON |
 | detection, both runtimes | `<runtime> run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE --version` must print `1`; otherwise dk stops, before it stops the app or db, with a message that names this section and Bero slice 6 (a `docker run`/`podman run`/ssh failure is reported as that, not as a missing helper) |

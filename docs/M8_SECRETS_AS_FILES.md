@@ -92,7 +92,7 @@ Compose (a `render: true` env or plain compose on a throwaway droplet):
    passes the READ settings as variables of the one-off (bare `-e NAME`, no helper, no conf volume); `dk <env> db restore --dry-run`
    prints names only and says the volume config is not used. **Run it for real: Part C of
    [`docs/pgbackrest-secret-conf/local-e2e/README.md`](pgbackrest-secret-conf/local-e2e/README.md)** (a restore from Part B's bucket must
-   give `dk_marker||f`). Found by the hand-test that the first version of this slice ran pgBackRest with no config here. The recovery then recreates `db` with the READ settings (key and secret as files) and again without them: after the restore, `docker exec <project>-db-1 ls /etc/pgbackrest/conf.d` must show no `10-secret.conf` and `env` no `PGBACKREST_REPO1_S3_*`. Real-Docker check without S3: `sh docs/pgbackrest-secret-conf/test-dk-read-recovery.sh`.
+   give `dk_marker||f`). Found by the hand-test that the first version of this slice ran pgBackRest with no config here. Recovery runs in a second one-off (temporary PostgreSQL, `archive-get`, promote, stop), then `db` is recreated once with no read settings: afterwards `docker exec <project>-db-1 sh -c 'ls /run/secrets; ls /etc/pgbackrest/conf.d; env | grep -c PGBACKREST_REPO1_S3'` must show no secret files, no `10-secret.conf` and 0. Real-Docker run with a POSIX repository, no S3: `sh docs/pgbackrest-secret-conf/test-dk-read-recovery.sh`.
 7. A `stack.services.db` that is not `db`: `db restore` stops, runs, restarts and waits on that service.
 
 Quadlet (a throwaway Fedora CoreOS host, as in "How the hand-tests were run"):

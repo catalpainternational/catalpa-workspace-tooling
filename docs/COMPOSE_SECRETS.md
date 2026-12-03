@@ -367,12 +367,12 @@ Moving them to files needs the same entrypoint support the write side waits for;
 secret are therefore in that transient container's environment (read-only credential, removed at exit).
 
 **Compose read-mode recovery** (found by the maintainer's hand-test, after the one-off worked): PostgreSQL's `restore_command`
-(`archive-get`) runs inside `db`, which has no read settings, so recovery failed (`[103] unable to find a valid
-repository`). dk now recreates `db` once with the READ settings (the key and secret as the two declared secrets'
-mounted files, by pointing `PGBR_S3_WRITE_KEY` / `_SECRET` at the read values for that one `up`; the rest as variables),
-then again without them once recovery is complete; details and the security decision in
-[PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-changes-in-dk). **Quadlet** is not affected: the restore one-off replays the
-source's WAL itself (`_replay_wal_here`), so the `db` unit starts out of recovery. Not run against real S3.
+(`archive-get`) runs wherever recovery runs, and `db` has no read settings, so recovery inside `db` failed (`[103] unable to
+find a valid repository`). Compose now does what quadlet does (`_replay_wal_here`, now the shared `oneoff.replay_wal_script`): a
+second one-off with the read settings starts a temporary PostgreSQL, replays the source's WAL, promotes and stops it, and `db`
+is recreated once, normally, on a recovered cluster. The read key lives only in the transient one-offs, never in `db`; details,
+`--target-action` handling and failure semantics in [PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-changes-in-dk). Run against a
+real POSIX repository with real Docker (`test-dk-read-recovery.sh`); not against real S3.
 
 **Hand-tested** (2026-12-03, a Fedora CoreOS droplet; a throwaway quadlet env copied from a project's
 staging, `backups: [db, files]`, no `restore_from`, its own Spaces bucket; `host create` on a new volume

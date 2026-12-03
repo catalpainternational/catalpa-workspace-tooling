@@ -230,17 +230,22 @@ def compose_version_argv(compose_f_args: list[str], service: str) -> list[str]:
 
 
 def compose_read_run_argv(
-    compose_f_args: list[str], service: str, variables: list[str], command: list[str]
+    compose_f_args: list[str],
+    service: str,
+    variables: list[str],
+    command: list[str],
+    *,
+    entrypoint: str = "pgbackrest",
 ) -> list[str]:
     """``docker compose run`` of the db service for a read-mode restore: ``-u postgres``, every
     variable as a **bare** ``-e NAME`` (compose reads the value from the client environment, so no
-    value is in argv), ``--entrypoint pgbackrest``."""
+    value is in argv), ``--entrypoint pgbackrest`` (``sh`` for the WAL replay)."""
     out = [
         "docker", "compose", *compose_f_args, "run", "-T", "--rm", "--no-deps", "-u", "postgres",
     ]  # fmt: skip
     for name in variables:
         out += ["-e", name]
-    return [*out, "--entrypoint", "pgbackrest", service, *command]
+    return [*out, "--entrypoint", entrypoint, service, *command]
 
 
 def compose_run_argv(
@@ -274,3 +279,27 @@ def podman_run_argv(run_args: list[str], flags: list[str], command: list[str]) -
         "podman", "run", "--rm", *options, "--user", "root", "--entrypoint", HELPER_PATH, image,
         *helper_command(flags, command),
     ]  # fmt: skip
+
+
+def replay_wal_script(source: str) -> str:
+    """Shell for a read-mode restore one-off (compose and quadlet share it): after ``pgbackrest restore``,
+    start a temporary PostgreSQL on the restored ``$PGBACKREST_PG1_PATH``, let it replay the source's WAL
+    through the ``restore_command`` pgBackRest wrote (``archive-get``, which has the read settings because the
+    one-off has them), wait until recovery is over (the recovery target action must be ``promote``), stop it
+    cleanly and exit non-zero, with the temporary server stopped, if anything fails. ``db``'s own pgBackRest
+    can't reach the source's repository, so ``db`` must start on a cluster that is already out of recovery.
+    The server is not reachable (no listener) and does not archive. It stays alive only while this container
+    does; a server that died during recovery fails the replay at once instead of waiting out the hour."""
+    data = '"$PGBACKREST_PG1_PATH"'
+    src = source.replace("'", "")
+    return (
+        f"echo 'Database: starting a temporary Postgres to replay {src}'\\''s WAL up to its latest "
+        "transaction (read key; no connections, no archiving)…' >&2 && "
+        f"pg_ctl -s -D {data} -o \"-c listen_addresses='' -c archive_mode=off\" -w -t 3600 start && "
+        "{ n=0; until [ \"$(psql -X -At -U postgres -d postgres -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do "
+        f"pg_ctl -s -D {data} status >/dev/null || {{ echo 'The temporary Postgres exited during recovery.' >&2; exit 1; }}; "
+        "n=$((n+1)); if [ $n -gt 720 ]; then echo 'Still in recovery after an hour: stopping.' >&2; "
+        f"pg_ctl -D {data} -m fast -w stop; exit 1; fi; sleep 5; done; }} && "
+        f"pg_ctl -s -D {data} -m fast -w stop && "
+        f"echo 'Database: restored to {src}'\\''s latest transaction and opened for writes; the temporary Postgres is stopped.' >&2"
+    )

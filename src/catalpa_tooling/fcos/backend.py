@@ -556,7 +556,7 @@ class Backend:
             + "".join(" " + shlex.quote(a) for a in extra)
         )
         if self.restore.get("pgbackrest"):
-            inner += " && " + _replay_wal_here(source or "the source")
+            inner += " && " + oneoff.replay_wal_script(source or "the source")
         if self._s3_files():
             # Through the image's helper (as root: it reads the root-only secret files, writes the
             # 0600 conf, and runs the shell as postgres), not `--entrypoint sh` with no credentials.
@@ -1092,24 +1092,6 @@ _PROD_DATA_NOTE = (
     "\n  This env gets {source}'s data, personal data included, and the app may send email from "
     "it: ops.post_db_restore is where a project deals with that."
 )
-
-
-def _replay_wal_here(source: str) -> str:
-    """Shell, in the one-off restore container: replay the source's WAL to its end with the read
-    key, promote, stop cleanly. db's own pgBackRest can't reach the source's repository, so
-    db's unit must start on a cluster that is already out of recovery."""
-    data = '"$PGBACKREST_PG1_PATH"'
-    src = source.replace("'", "")
-    return (
-        f"echo 'Database: starting a temporary Postgres to replay {src}'\\''s WAL up to its latest "
-        "transaction (read key; no connections, no archiving)…' >&2 && "
-        f"pg_ctl -s -D {data} -o \"-c listen_addresses='' -c archive_mode=off\" -w -t 3600 start && "
-        "{ n=0; until [ \"$(psql -X -At -U postgres -d postgres -c 'select pg_is_in_recovery()' 2>/dev/null)\" = f ]; do "
-        "n=$((n+1)); if [ $n -gt 720 ]; then echo 'Still in recovery after an hour: stopping.' >&2; "
-        f"pg_ctl -D {data} -m fast -w stop; exit 1; fi; sleep 5; done; }} && "
-        f"pg_ctl -s -D {data} -m fast -w stop && "
-        f"echo 'Database: restored to {src}'\\''s latest transaction and opened for writes; the temporary Postgres is stopped.' >&2"
-    )
 
 
 #: ``pgbackrest info`` reports a failure inside its JSON and still exits 0 (seen on a real host with a
