@@ -170,7 +170,7 @@ preflight, `restore`); with the volume gone they need another source. The helper
 the entrypoint's step 2 is the same code, so there is one place that knows the file format.
 
 **Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. Reference implementation (POSIX
-`sh`, 57 lines, no dependency but `gosu`, which the official `postgres` image ships):
+`sh`, 67 lines, no dependency but `gosu`, which the official `postgres` image ships):
 [`pgbackrest-secret-conf/pgbackrest-secret-conf`](pgbackrest-secret-conf/pgbackrest-secret-conf).
 
 ```
@@ -185,7 +185,7 @@ pgbackrest-secret-conf --version          # prints the contract version: 1
 | Privilege | **run as root** (the default for a one-off with no `--user`): the secret files may be root-only `0400` (the quadlet default of Q5), which `postgres` cannot read. With `--user NAME` the file is chowned to that user and `CMD` is run as that user through `gosu`, which is what pgBackRest needs (it refuses to run as root) |
 | `CMD` | exec'd after the file is written; its exit status is the helper's. No secret is in its arguments or environment: the values are only in the file. With no `CMD` the helper just writes the file |
 | `--optional` | when **neither** secret file exists, write nothing and carry on (an env without backups, which is what the entrypoint needs); when only one exists it is still an error |
-| Exit codes | `0` ok; `64` usage; `65` a secret file missing, empty, unreadable by the caller, or a value containing a line break; `66` the conf file cannot be written. A message names the file, never a value |
+| Exit codes | `0` ok; `64` usage; `65` a secret file missing, empty, holding no value once trimmed (only a newline or spaces: a file with bytes but no value would give pgBackRest an empty option, which it rejects on every archive-push), unreadable by the caller, or a value containing a line break; `66` the conf file cannot be written. A message names the file, never a value |
 
 **Who calls it.**
 
@@ -202,10 +202,10 @@ page. dk uses it only for a project that opted in (its compose declares the two 
 keep the conf-volume path until slice 2b removes it.
 
 **Tested** (2026-12-03, `postgres:18`, `dash`, `gosu`; pgBackRest 2.60.1 from the PGDG packages):
-[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 27 cases in the real image:
+[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 32 cases in the real image (27 from the first run, 5 added 2026-12-03 after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
 the file's mode, owner and exact contents for keys containing `+ / = #` and a secret with no trailing
 newline; the exec'd command runs as the requested user and inherits no secret in its environment or
-arguments; a second call replaces the value; a missing, empty, unreadable or multi-line secret fails with the
+arguments; a second call replaces the value; a missing, empty, newline-only, spaces-only, unreadable or multi-line secret fails with the
 right exit code, writes nothing and prints no value; `--optional` with none and with only one file;
 custom paths; the command's exit status passes through.
 [`pgbackrest-secret-conf/test-with-pgbackrest.sh`](pgbackrest-secret-conf/test-with-pgbackrest.sh) shows
