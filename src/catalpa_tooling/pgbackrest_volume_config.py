@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
+from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.config import DEFAULT_PGBR_PG1_PATH, ProjectConfig
+from catalpa_tooling.pgbackrest_oneoff import PgbackrestHelperMissing
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.stack_volumes import (
     _compose_project_name,
@@ -33,6 +35,10 @@ _DOCKER_CLI_FAILURE_RC = 125
 
 class PgbackrestProbeUnavailable(RuntimeError):
     """A pgBackRest volume probe could not run, so its result says nothing about the volume."""
+
+
+#: What the helper check can raise: the image has none, or the check could not run.
+HELPER_CHECK_ERRORS = (PgbackrestHelperMissing, PgbackrestProbeUnavailable)
 
 
 def _raise_if_probe_unavailable(
@@ -224,10 +230,126 @@ def read_managed_pgbackrest_repo_settings(
     return _parse_pgbackrest_managed_ini(r.stdout or "")
 
 
+OPTED_IN_NO_VOLUME_NOTE = (
+    "not used: this project's pgBackRest S3 key and secret are compose secrets (files), and "
+    "one-off containers get them through pgbackrest-secret-conf (#149)"
+)
+
+OPTED_IN_READ_NOTE = (
+    "not used: this project's compose mounts no conf volume (its pgBackRest S3 key and secret are "
+    "compose secrets, #149), so the read settings (PGBR_S3_READ_*) are passed to the restore "
+    "one-off as PGBACKREST_* variables, not through a conf volume"
+)
+
+
+def conf_volume_note(env: dict[str, str]) -> str:
+    return OPTED_IN_READ_NOTE if oneoff.uses_read_variables(env) else OPTED_IN_NO_VOLUME_NOTE
+
+
+#: (compose file, db service, DOCKER_HOST) whose helper already answered ``--version`` in this process.
+_HELPER_CHECKED: set[tuple[str, str, str]] = set()
+
+
+def _db_service(config: ProjectConfig | None) -> str:
+    return config.stack_service("db") if config is not None and config.has_stack else "db"
+
+
+def _compose_f_args(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None,
+    dk_env_name: str | None,
+    write_overrides: bool = True,
+) -> list[str]:
+    """``-f`` arguments for a one-off of the db service. ``write_overrides=False`` (a dry run)
+    gives the plain compose file and writes nothing: the dc-backup TLS override is a file dk writes."""
+    from catalpa_tooling.dc_backup.hosts import compose_dash_f_args
+
+    if not compose_file:
+        raise PgbackrestProbeUnavailable(
+            "pgBackRest: this one-off needs the compose file to run through pgbackrest-secret-conf"
+        )
+    if not write_overrides:
+        return ["-f", compose_file]
+    return compose_dash_f_args(
+        compose_file, env, config=config, env_name=dk_env_name, compose_verb="run"
+    )
+
+
+def require_pgbackrest_helper(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None = None,
+    dk_env_name: str | None = None,
+) -> None:
+    """Stop unless the db service's image has the ``pgbackrest-secret-conf`` helper.
+
+    Runs ``docker compose run --rm --no-deps -T --user root --entrypoint pgbackrest-secret-conf
+    <db service> --version`` (the container the one-off will use, same ``-f`` files) and expects the
+    contract version. ``PgbackrestHelperMissing``: the image has none (exit 126/127, or other
+    output). ``PgbackrestProbeUnavailable``: the check could not run (unreachable daemon or ssh host,
+    an image that is not there or cannot be pulled, anything else): never reported as missing.
+    """
+    service = _db_service(config)
+    f_args = _compose_f_args(
+        env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+    )
+    host = (env.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
+    key = (str(compose_file), service, host)
+    if key in _HELPER_CHECKED:
+        return
+    r = run_cmd(
+        oneoff.compose_version_argv(f_args, service),
+        env={**os.environ, **env},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        print_cmd=False,
+    )
+    where = f"the image of the `{service}` service"
+    verdict = oneoff.classify_version_check(r.returncode, r.stdout, r.stderr)
+    if verdict == "missing":
+        raise PgbackrestHelperMissing(oneoff.missing_helper_message(where))
+    if verdict == "error":
+        raise PgbackrestProbeUnavailable(
+            oneoff.check_failed_message(where, r.returncode, r.stderr)
+        )
+    _HELPER_CHECKED.add(key)
+
+
+def compose_helper_run(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None,
+    dk_env_name: str | None,
+    command: list[str],
+    **run_kwargs,
+) -> subprocess.CompletedProcess:
+    """Run ``command`` (``["pgbackrest", …]``) in a one-off of the db service through the helper.
+
+    ``docker compose run --rm --no-deps -T --user root --entrypoint pgbackrest-secret-conf db …``:
+    the container has the service's own secrets, ``PGBACKREST_*`` environment, PGDATA volume and
+    network, and no conf volume. ``run_kwargs`` go to ``subprocess.run``.
+    """
+    argv = oneoff.compose_run_argv(
+        _compose_f_args(env, compose_file=compose_file, config=config, dk_env_name=dk_env_name),
+        _db_service(config),
+        oneoff.env_file_flags(env),
+        command,
+    )
+    return run_cmd(argv, env={**os.environ, **env}, stdin=subprocess.DEVNULL, **run_kwargs)
+
+
 def describe_pgbackrest_conf_status(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> str:
     """Human-readable volume config vs credentials (for ``db restore --dry-run``)."""
+    if oneoff.conf_volume_unused(env):
+        return conf_volume_note(env)
     expected = expected_pgbackrest_repo_settings(env, config=config)
     if expected is None:
         mode = resolve_mode(env)
@@ -693,8 +815,19 @@ def stanza_create_allowed(env: dict[str, str]) -> bool:
     return resolve_mode(env) == "write"
 
 
-def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
+def run_pgbackrest_verify(
+    env: dict[str, str],
+    *,
+    image: str,
+    compose_file: str | None = None,
+    config: ProjectConfig | None = None,
+    dk_env_name: str | None = None,
+) -> int:
     """Preflight for ``db configure verify``: ``pgbackrest version`` against the conf volume.
+
+    For a project that opted in to secrets-as-files there is no volume: the one-off runs through
+    ``pgbackrest-secret-conf``, which also fails (exit 65) when a secret file is missing or empty,
+    so this proves the credentials are mounted and readable, not just that the binary starts.
 
     Online ``pgbackrest check`` requires a running PostgreSQL and must run in the ``db`` container
     (see ``run_configure_verify_online_check`` in ``pgbackrest_db``); a throwaway ``docker run``
@@ -707,22 +840,43 @@ def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
     vol_pgb = volume_names(env)[1]
     mode = resolve_mode(env)
 
-    ver = run_cmd(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--entrypoint",
-            "pgbackrest",
-            "-v",
-            f"{vol_pgb}:/etc/pgbackrest/conf.d",
-            image,
-            "version",
-        ],
-        env=docker_env,
-        check=False,
-    )
+    if oneoff.uses_helper(env):
+        try:
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
+            ver = compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", "version"],
+                check=False,
+            )
+        except HELPER_CHECK_ERRORS as e:
+            log(str(e))
+            return 1
+    else:
+        # An opted-in read env has no conf volume, and `version` needs no settings.
+        volume_args = [] if oneoff.uses_read_variables(env) else ["-v", f"{vol_pgb}:/etc/pgbackrest/conf.d"]
+        ver = run_cmd(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--entrypoint",
+                "pgbackrest",
+                *volume_args,
+                image,
+                "version",
+            ],
+            env=docker_env,
+            check=False,
+        )
     if ver.returncode != 0:
+        cause = oneoff.describe_helper_exit(ver.returncode) if oneoff.uses_helper(env) else None
+        if cause:
+            log(cause)
         log("pgBackRest: pgbackrest version failed.")
         return ver.returncode
 
@@ -777,14 +931,56 @@ def parse_pgbackrest_info_stanza_healthy(
 
 
 def pgbackrest_stanza_exists_in_repo(
-    env: dict[str, str], *, image: str, config: ProjectConfig | None = None
+    env: dict[str, str],
+    *,
+    image: str,
+    config: ProjectConfig | None = None,
+    compose_file: str | None = None,
+    dk_env_name: str | None = None,
 ) -> bool:
-    """True when ``pgbackrest info`` reports the stanza healthy (``status: ok`` in the repository)."""
+    """True when ``pgbackrest info`` reports the stanza healthy (``status: ok`` in the repository).
+
+    A project that opted in to secrets-as-files runs the probe through ``pgbackrest-secret-conf``
+    (``PgbackrestHelperMissing`` when the image has none).
+    """
     if resolve_mode(env) != "write":
         return False
     stanza = stanza_from_env_for_pgbackrest(env)
     if not stanza:
         return False
+    if oneoff.uses_helper(env):
+        require_pgbackrest_helper(
+            env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+        )
+
+        def helper_info(*options: str) -> subprocess.CompletedProcess:
+            return compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", f"--stanza={stanza}", *options, "info"],
+                capture_output=True,
+                text=True,
+                check=False,
+                print_cmd=False,
+            )
+
+        r = helper_info("--output=json")
+        cause = oneoff.describe_helper_exit(r.returncode)
+        if cause:  # the helper itself failed: its stderr names the file, never a value
+            print(f"pgBackRest: {cause}\n  {(r.stderr or '').strip()[-300:]}", file=sys.stderr)
+            return False
+        if r.returncode != 0 and not (r.stdout or r.stderr):
+            return False
+        if parse_pgbackrest_info_stanza_healthy(r.stdout or "", r.stderr or "", stanza=stanza):
+            return True
+        if (r.stdout or "").strip().startswith(("[", "{")):
+            return False
+        r_text = helper_info()
+        return parse_pgbackrest_info_stanza_healthy(
+            r_text.stdout or "", r_text.stderr or "", stanza=stanza
+        )
     docker_env = _docker_env_for_remote(env)
     vol_pgb = volume_names(env, config=config)[1]
     sq = shlex.quote(stanza)
@@ -848,9 +1044,18 @@ def pgbackrest_stanza_exists_in_repo(
 
 
 def run_pgbackrest_stanza_create(
-    env: dict[str, str], *, image: str, config: ProjectConfig | None = None
+    env: dict[str, str],
+    *,
+    image: str,
+    config: ProjectConfig | None = None,
+    compose_file: str | None = None,
+    dk_env_name: str | None = None,
 ) -> int:
-    """Run ``pgbackrest stanza-create`` against the repository (WRITE mode only)."""
+    """Run ``pgbackrest stanza-create`` against the repository (WRITE mode only).
+
+    A project that opted in to secrets-as-files runs it as a one-off of the db service through
+    ``pgbackrest-secret-conf``, with no conf volume.
+    """
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
 
@@ -886,6 +1091,29 @@ def run_pgbackrest_stanza_create(
             "(starts `db` automatically), or `dk <env> compose up -d db` then retry."
         )
         return 1
+
+    if oneoff.uses_helper(env):
+        try:
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
+            r = compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", f"--stanza={stanza}", "--no-online", "stanza-create"],
+                check=False,
+            )
+        except HELPER_CHECK_ERRORS as e:
+            log(str(e))
+            return 1
+        if r.returncode != 0:
+            cause = oneoff.describe_helper_exit(r.returncode)
+            if cause:
+                log(cause)
+            log("pgBackRest: stanza-create failed.")
+        return r.returncode
 
     sq = shlex.quote(stanza)
     r = run_cmd(
@@ -972,6 +1200,16 @@ def ensure_pgbackrest_conf_before_restore(
     if conflict:
         print(conflict, file=sys.stderr)
         return 1
+    if oneoff.conf_volume_unused(env):
+        if oneoff.uses_read_variables(env):
+            # Nothing is synced, but a read env missing a setting must stop here, before `db` is
+            # stopped, not inside the one-off.
+            missing = _validate_repo_vars(_extract_stanza_vars(env, PREFIX_READ), mode="read")
+            if missing:
+                print(missing, file=sys.stderr)
+                return 1
+        print(f"pgBackRest restore: volume config: {conf_volume_note(env)}", file=sys.stderr)
+        return 0
 
     mode = resolve_mode(env)
     if mode == "none":
@@ -1069,6 +1307,16 @@ def materialize_configs(
     """
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
+
+    if oneoff.conf_volume_unused(env):
+        # #149 slice 2a: write mode: the S3 credentials are mounted files and the db image writes its
+        # own conf; read mode: the settings go to the one-off as variables. No volume to fill either way.
+        conflict = conflict_error_message(env)
+        if conflict:
+            log(conflict)
+            return 1
+        log(f"pgBackRest volume config: {conf_volume_note(env)}")
+        return 0
 
     image = postgres_image if postgres_image is not None else postgres_image_from_env(env, config=config)
     ops = _require_pgbackrest_ops(config)

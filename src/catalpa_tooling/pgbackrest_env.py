@@ -28,6 +28,7 @@ import sys
 
 from catalpa_tooling.fcos.backups import PGBR_OPTION, pgbackrest_env_var
 from catalpa_tooling.pgbackrest_volume_config import (
+    PREFIX_READ,
     PREFIX_WRITE,
     conflict_error_message,
     resolve_mode,
@@ -94,11 +95,30 @@ def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:
     """
     if resolve_mode(env) != "write":
         return {}
+    return _container_options(env, PREFIX_WRITE, secrets=False)
+
+
+def pgbackrest_read_env(env: dict[str, str]) -> dict[str, str]:
+    """The ``PGBACKREST_*`` variables of a read-mode restore one-off (``restore_from``), from the
+    ``PGBR_S3_READ_*`` credentials and the same tuning, **including the key and secret**.
+
+    ``db`` never gets these. dk puts the values in the environment it runs ``docker compose`` with and
+    names the variables with a bare ``-e NAME``, so no value is ever in argv. Empty unless the env is
+    in read mode. The READ key and secret then sit in that transient container's environment (a
+    read-only credential; the container is removed at exit), as the quadlet render's ``restore_spec``
+    does for ``restore_from``.
+    """
+    if resolve_mode(env) != "read":
+        return {}
+    return _container_options(env, PREFIX_READ, secrets=True)
+
+
+def _container_options(env: dict[str, str], prefix: str, *, secrets: bool) -> dict[str, str]:
     options: dict[str, str] = {"repo1-type": "s3"}
     for suffix, option in PGBR_OPTION.items():
-        if suffix in SECRET_SUFFIXES:
+        if suffix in SECRET_SUFFIXES and not secrets:
             continue
-        options[option] = _text(env, f"{PREFIX_WRITE}{suffix}")
+        options[option] = _text(env, f"{prefix}{suffix}")
     for name, option, default, boolean in _TUNING:
         raw = _text(env, name)
         options[option] = _yn(raw, default) if boolean and raw else (raw or default)
@@ -107,7 +127,7 @@ def pgbackrest_container_env(env: dict[str, str]) -> dict[str, str]:
         options["start-fast"] = "y"
     name, option, default = _RETENTION
     options["repo1-retention-full"] = (
-        _text(env, f"{PREFIX_WRITE}RETENTION_FULL") or _text(env, name) or default
+        _text(env, f"{prefix}RETENTION_FULL") or _text(env, name) or default
     )
     from catalpa_tooling.dc_backup.hosts import DC_BACKUP_CA_CONTAINER_PATH, dc_backup_ca_host_path
 
@@ -127,13 +147,33 @@ def problems(env: dict[str, str]) -> list[str]:
     return [f"pgBackRest: missing required env for write mode: {', '.join(missing)}"] if missing else []
 
 
-def apply_pgbackrest_env(compose_config: dict, env_add: dict[str, str]) -> bool:
+def apply_pgbackrest_env(
+    compose_config: dict, env_add: dict[str, str], *, db_service: str = "db"
+) -> bool:
     """Add the opted-in project's ``PGBACKREST_*`` variables and secret sources to ``env_add``.
+
+    Also marks the opt-in for dk's own one-offs (``pgbackrest_oneoff``): a flag, plus the file
+    targets when the db service mounts the two secrets somewhere other than the helper's default.
 
     Returns whether the project opted in; when it didn't, ``env_add`` is untouched.
     """
+    from catalpa_tooling import pgbackrest_oneoff as oneoff
+
     if not declares_pgbackrest_secrets(compose_config):
+        # The marker is dk's to set: a value that came in from `info.yaml` `env:` or the shell
+        # must not force the helper path on a project that did not opt in.
+        for stale in (oneoff.OPT_IN_ENV, oneoff.KEY_FILE_ENV, oneoff.SECRET_FILE_ENV):
+            env_add.pop(stale, None)
         return False
+
+    env_add[oneoff.OPT_IN_ENV] = "1"
+    key_file, secret_file = oneoff.compose_secret_targets(compose_config, db_service)
+    for var, target, default in (
+        (oneoff.KEY_FILE_ENV, key_file, oneoff.DEFAULT_KEY_FILE),
+        (oneoff.SECRET_FILE_ENV, secret_file, oneoff.DEFAULT_SECRET_FILE),
+    ):
+        if target != default:
+            env_add[var] = target
     for message in problems(env_add):
         print(message, file=sys.stderr)
     env_add.update(pgbackrest_container_env(env_add))
@@ -159,12 +199,19 @@ def _declared_compose_config(config, compose_file: str, env: dict[str, str]) -> 
         check=False,
         print_cmd=False,
     )
-    if proc.returncode != 0:
-        return {}
-    try:
-        return json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        return {}
+    if proc.returncode == 0:
+        try:
+            return json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            pass
+    print(
+        f"pgBackRest: could not read {compose_file} (`docker compose config --no-interpolate` failed), "
+        "so dk cannot tell whether this project keeps the S3 key and secret as compose secrets. It is "
+        "treated as NOT opted in (the conf-volume path, which writes the S3 key into a volume). "
+        "Fix the compose file and run again if the project is opted in.",
+        file=sys.stderr,
+    )
+    return {}
 
 
 def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[str, str]) -> bool:
@@ -176,4 +223,10 @@ def apply_pgbackrest_env_from_compose(config, compose_file: str, env_add: dict[s
     """
     if not compose_file:
         return False
-    return apply_pgbackrest_env(_declared_compose_config(config, compose_file, env_add), env_add)
+    try:
+        db_service = config.stack_service("db") if config.has_stack else "db"
+    except Exception:  # a project with no stack.services.db: the compose default
+        db_service = "db"
+    return apply_pgbackrest_env(
+        _declared_compose_config(config, compose_file, env_add), env_add, db_service=db_service
+    )

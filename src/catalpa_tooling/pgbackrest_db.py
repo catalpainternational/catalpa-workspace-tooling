@@ -25,8 +25,12 @@ from catalpa_tooling.stack_volumes import (
     ensure_postgres_data_volume,
     postgres_data_volume_name,
 )
+from catalpa_tooling import pgbackrest_oneoff as oneoff
+from catalpa_tooling.pgbackrest_env import pgbackrest_read_env
 from catalpa_tooling.pgbackrest_volume_config import (
     _pgdata_has_control_file,
+    HELPER_CHECK_ERRORS,
+    require_pgbackrest_helper,
     conflict_error_message,
     describe_pgbackrest_conf_status,
     ensure_pgbackrest_conf_before_restore,
@@ -35,6 +39,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     PgbackrestProbeUnavailable,
     pgbackrest_managed_conf_materialized,
     pgbackrest_stanza_exists_in_repo,
+    postgres_image_from_env,
     postgres_pg1_path,
     resolve_mode,
     run_pgbackrest_stanza_create,
@@ -163,6 +168,11 @@ def _compose_exec_pgbackrest(
     return r.returncode
 
 
+def _db_service_name(config: ProjectConfig | None) -> str:
+    """The compose service the database runs in (``stack.services.db``, else ``db``)."""
+    return config.stack_service("db") if config is not None and config.has_stack else DEFAULT_DB_SERVICE
+
+
 def db_service_responds(compose_file: str, env: dict[str, str], service: str = DEFAULT_DB_SERVICE) -> bool:
     """True if ``docker compose exec db true`` succeeds."""
     r = run_cmd(
@@ -195,7 +205,7 @@ def ensure_db_service_running(
 ) -> int:
     """Start ``db`` with ``docker compose up -d db --wait`` when it does not respond to exec."""
     if service is None:
-        service = config.stack_service("db") if config is not None and config.has_stack else DEFAULT_DB_SERVICE
+        service = _db_service_name(config)
     if db_service_responds(compose_file, env, service):
         return 0
     bind_kwargs: dict = {}
@@ -246,9 +256,14 @@ def run_bkp_db_stanza_create_flow(
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
 ) -> int:
-    """Materialize conf if needed, ensure PGDATA, skip when stanza exists, then ``stanza-create``."""
+    """Materialize conf if needed, ensure PGDATA, skip when stanza exists, then ``stanza-create``.
+
+    A project that opted in to secrets-as-files has no conf volume: nothing is materialized, and the
+    repository probe and ``stanza-create`` run through ``pgbackrest-secret-conf`` (#149).
+    """
+    opted_in = oneoff.uses_helper(env)
     try:
-        conf_present = pgbackrest_managed_conf_materialized(env, config=config)
+        conf_present = True if opted_in else pgbackrest_managed_conf_materialized(env, config=config)
     except PgbackrestProbeUnavailable as e:
         # Rewriting config we could not read is worse than stopping.
         print(f"pgBackRest stanza-create: {e}", file=sys.stderr)
@@ -264,7 +279,14 @@ def run_bkp_db_stanza_create_flow(
         if rc != 0:
             return rc
 
-    if pgbackrest_stanza_exists_in_repo(env, image=image, config=config):
+    try:
+        stanza_exists = pgbackrest_stanza_exists_in_repo(
+            env, image=image, config=config, compose_file=compose_file, dk_env_name=dk_env_name
+        )
+    except HELPER_CHECK_ERRORS as e:
+        print(f"pgBackRest stanza-create: {e}", file=sys.stderr)
+        return 1
+    if stanza_exists:
         print(
             "pgBackRest: stanza is healthy in repository (info status ok); skipping stanza-create.",
             file=sys.stderr,
@@ -291,7 +313,9 @@ def run_bkp_db_stanza_create_flow(
             )
             return 1
 
-    return run_pgbackrest_stanza_create(env, image=image, config=config)
+    return run_pgbackrest_stanza_create(
+        env, image=image, config=config, compose_file=compose_file, dk_env_name=dk_env_name
+    )
 
 
 def run_bkp_db_init(
@@ -1064,8 +1088,10 @@ def run_backup(compose_file: str, env: dict[str, str], backup_type: BackupType) 
     return _compose_exec_pgbackrest(compose_file, env, "backup", f"--type={backup_type}")
 
 
-def _compose_stop_db(compose_file: str, env: dict[str, str]) -> int:
-    """``docker compose stop db`` (idempotent)."""
+def _compose_stop_db(
+    compose_file: str, env: dict[str, str], service: str = DEFAULT_DB_SERVICE
+) -> int:
+    """``docker compose stop <db service>`` (idempotent)."""
     r = run_interruptible(
         [
             "docker",
@@ -1073,7 +1099,7 @@ def _compose_stop_db(compose_file: str, env: dict[str, str]) -> int:
             "-f",
             compose_file,
             "stop",
-            "db",
+            service,
         ],
         env=_merged_process_env(env),
         stdin=subprocess.DEVNULL,
@@ -1089,8 +1115,9 @@ def _compose_up_db(
     force_recreate: bool = False,
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
+    service: str = DEFAULT_DB_SERVICE,
 ) -> int:
-    """``docker compose up -d db`` (optionally ``--force-recreate`` after offline restore)."""
+    """``docker compose up -d <db service>`` (optionally ``--force-recreate`` after offline restore)."""
     f_args = compose_dash_f_args(
         compose_file, env, config=config, env_name=dk_env_name, compose_verb="up"
     )
@@ -1103,7 +1130,7 @@ def _compose_up_db(
     ]
     if force_recreate:
         argv.append("--force-recreate")
-    argv.append("db")
+    argv.append(service)
     r = run_interruptible(
         argv,
         env=_merged_process_env(env),
@@ -1113,10 +1140,12 @@ def _compose_up_db(
     return r.returncode
 
 
-def _oneoff_db_container_filters(env: dict[str, str]) -> list[str]:
+def _oneoff_db_container_filters(
+    env: dict[str, str], service: str = DEFAULT_DB_SERVICE
+) -> list[str]:
     filters = [
         "label=com.docker.compose.oneoff=True",
-        "label=com.docker.compose.service=db",
+        f"label=com.docker.compose.service={service}",
     ]
     project = (env.get("COMPOSE_PROJECT_NAME") or "").strip()
     if project:
@@ -1124,10 +1153,12 @@ def _oneoff_db_container_filters(env: dict[str, str]) -> list[str]:
     return filters
 
 
-def _list_oneoff_db_container_ids(env: dict[str, str]) -> list[str]:
+def _list_oneoff_db_container_ids(
+    env: dict[str, str], service: str = DEFAULT_DB_SERVICE
+) -> list[str]:
     merged = _merged_process_env(env)
     ps_argv = ["docker", "ps", "-q"]
-    for f in _oneoff_db_container_filters(env):
+    for f in _oneoff_db_container_filters(env, service):
         ps_argv.extend(["--filter", f])
     listed = run_cmd(
         ps_argv,
@@ -1150,7 +1181,7 @@ def _list_oneoff_db_container_ids(env: dict[str, str]) -> list[str]:
             "ps",
             "-q",
             "--filter",
-            f"name={project}-db-run-",
+            f"name={project}-{service}-run-",
         ],
         env=merged,
         capture_output=True,
@@ -1161,9 +1192,11 @@ def _list_oneoff_db_container_ids(env: dict[str, str]) -> list[str]:
     return [line for line in (listed.stdout or "").splitlines() if line.strip()]
 
 
-def _remove_interrupted_compose_run_db(compose_file: str, env: dict[str, str]) -> None:
+def _remove_interrupted_compose_run_db(
+    compose_file: str, env: dict[str, str], service: str = DEFAULT_DB_SERVICE
+) -> None:
     """Stop and remove one-off ``db`` containers left when ``compose run`` is interrupted."""
-    ids = _list_oneoff_db_container_ids(env)
+    ids = _list_oneoff_db_container_ids(env, service)
     if not ids:
         print(
             "pgBackRest restore: no interrupted one-off `db` container found to stop.",
@@ -1231,6 +1264,7 @@ def wait_db_logs_for_recovery_ready(
     *,
     timeout_sec: int,
     since: str | None = None,
+    service: str = DEFAULT_DB_SERVICE,
 ) -> tuple[bool, str]:
     """Follow ``docker compose logs -f db`` until ``_PG_RECOVERY_READY_LOG`` appears or timeout.
 
@@ -1255,7 +1289,7 @@ def wait_db_logs_for_recovery_ready(
     ]
     if since:
         argv.extend(["--since", since])
-    argv.append("db")
+    argv.append(service)
     proc = subprocess.Popen(
         argv,
         env=merged,
@@ -1323,13 +1357,78 @@ def wait_db_logs_for_recovery_ready(
         th.join(timeout=5)
 
 
+def read_one_off_env(env: dict[str, str], config: ProjectConfig | None = None) -> dict[str, str]:
+    """The variables (name → value) of a read-mode restore one-off of an opted-in project: the
+    ``PGBR_S3_READ_*`` settings mapped to ``PGBACKREST_*`` and ``PGBACKREST_PG1_PATH`` (the
+    ``ops.pgbackrest.pg1_path`` value, as the conf volume's stanza section had it). **Holds the READ key
+    and secret**: merge it into the process environment of ``docker compose`` only, name it with bare
+    ``-e NAME``, never print the values."""
+    return {**pgbackrest_read_env(env), "PGBACKREST_PG1_PATH": postgres_pg1_path(env, config=config)}
+
+
+def read_restore_extras(extras: Sequence[str]) -> list[str]:
+    """The pgBackRest arguments of a read-mode restore, as the quadlet restore has them: a recovery
+    ``--type=`` without a ``--target-action`` gets ``--target-action=promote`` (pgBackRest's default
+    pauses, and the replay waits for the end of recovery). ``--target-action=pause|shutdown`` and
+    ``--type=none`` cannot be replayed to a writable cluster here: ``ValueError``."""
+    out = list(extras)
+    for a in out:
+        if a in ("--target-action=pause", "--target-action=shutdown") or a == "--type=none":
+            raise ValueError(
+                f"pgBackRest restore: `{a}` does not work with a read-mode restore (restore_from): dk replays "
+                "the source's WAL in a one-off and opens the cluster for writes before `db` starts. Use "
+                "`--target-action=promote` or leave it out."
+            )
+    if any(a.startswith("--type=") for a in out) and not any(a.startswith("--target-action") for a in out):
+        out.append("--target-action=promote")
+    return out
+
+
+def build_restore_replay_argv(
+    env: dict[str, str],
+    *,
+    compose_file: str,
+    config: ProjectConfig | None = None,
+    env_name: str | None = None,
+    dry_run: bool = False,
+) -> list[str] | None:
+    """The read-mode WAL replay one-off: ``docker compose run … -u postgres -e NAME … --entrypoint sh db -c
+    <the shared replay script>`` (bare ``-e NAME`` only; values are in the process environment). It starts
+    a temporary PostgreSQL on the restored PGDATA, lets it replay WAL through ``archive-get`` (the one-off
+    has the READ settings, ``db`` never does), promotes and stops it. None unless opted in, read mode."""
+    stanza = resolve_stanza(env)
+    if not stanza or not oneoff.uses_read_variables(env):
+        return None
+    return oneoff.compose_read_run_argv(
+        ["-f", compose_file]
+        if dry_run
+        else compose_dash_f_args(compose_file, env, config=config, env_name=env_name, compose_verb="run"),
+        _db_service_name(config),
+        sorted(read_one_off_env(env, config)),
+        ["-c", oneoff.replay_wal_script(f"stanza {stanza}")],
+        entrypoint="sh",
+    )
+
+
 def build_restore_offline_argv(
     env: dict[str, str],
     *,
     compose_file: str,
     extra_pgbackrest_args: Sequence[str] | None = None,
+    config: ProjectConfig | None = None,
+    env_name: str | None = None,
+    dry_run: bool = False,
 ) -> list[str] | None:
-    """Return ``docker compose run … pgbackrest restore`` argv, or ``None`` if env is invalid."""
+    """Return ``docker compose run … pgbackrest restore`` argv, or ``None`` if env is invalid.
+
+    ``dry_run`` writes nothing: the helper path normally adds the dc-backup TLS override (a file dk
+    writes, so the one-off gets the CA bundle and ``extra_hosts`` the ``db`` service has) and a dry
+    run leaves it out of the printed command.
+
+    For a project that opted in to secrets-as-files the one-off runs through
+    ``pgbackrest-secret-conf`` (``docker compose run … --entrypoint pgbackrest-secret-conf db
+    --user postgres -- pgbackrest … restore --delta``, no shell) instead of ``sh -c`` over a conf volume.
+    """
     err = validate_pgbackrest_env(env)
     if err:
         return None
@@ -1337,6 +1436,34 @@ def build_restore_offline_argv(
     if not stanza:
         return None
     extras = tuple(extra_pgbackrest_args or ())
+    if oneoff.uses_read_variables(env):
+        # Opted-in project, read mode: no conf volume and no helper. The settings are variables of
+        # this one-off, named bare (the values travel in the process environment, see
+        # `read_one_off_env`), and pgBackRest is the entrypoint.
+        return oneoff.compose_read_run_argv(
+            ["-f", compose_file]
+            if dry_run
+            else compose_dash_f_args(compose_file, env, config=config, env_name=env_name, compose_verb="run"),
+            _db_service_name(config),
+            sorted(read_one_off_env(env, config)),
+            [
+                *_log_level_argv(env, for_restore=True),
+                f"--stanza={stanza}",
+                "restore",
+                "--delta",
+                *read_restore_extras(extras),
+            ],
+        )
+    if oneoff.uses_helper(env):
+        service = _db_service_name(config)
+        return oneoff.compose_run_argv(
+            ["-f", compose_file]
+            if dry_run
+            else compose_dash_f_args(compose_file, env, config=config, env_name=env_name, compose_verb="run"),
+            service,
+            oneoff.env_file_flags(env),
+            ["pgbackrest", *_log_level_argv(env, for_restore=True), f"--stanza={stanza}", "restore", "--delta", *extras],
+        )
     extra_shell = " ".join(shlex.quote(a) for a in extras)
     inner = (
         f"pgbackrest {_log_level_argv_shell(env, for_restore=True)}"
@@ -1386,11 +1513,18 @@ def plan_restore_offline(
     expected = expected_pgbackrest_repo_settings(env, config=config)
     pg1 = postgres_pg1_path(env, config=config)
     data_vol = postgres_data_volume_name(env, config=config)
-    restore_argv = build_restore_offline_argv(
-        env,
-        compose_file=compose_file,
-        extra_pgbackrest_args=extra_pgbackrest_args,
-    )
+    try:
+        restore_argv = build_restore_offline_argv(
+            env,
+            compose_file=compose_file,
+            extra_pgbackrest_args=extra_pgbackrest_args,
+            config=config,
+            env_name=env_name,
+            dry_run=True,
+        )
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if restore_argv is None:
         print("pgBackRest restore: could not build restore command.", file=sys.stderr)
         return 1
@@ -1411,13 +1545,48 @@ def plan_restore_offline(
     print(f"  PGDATA volume: {data_vol}", file=sys.stderr)
     print(f"  pg1-path: {pg1}", file=sys.stderr)
     print(f"  Volume config: {describe_pgbackrest_conf_status(env, config=config)}", file=sys.stderr)
+    sync_step = (
+        "check the db image has pgbackrest-secret-conf (no conf volume)"
+        if oneoff.uses_helper(env)
+        else "pass the read settings as variables (no conf volume)"
+        if oneoff.uses_read_variables(env)
+        else "sync pgBackRest config if needed"
+    )
     print(
-        "  Steps: ensure volumes → sync pgBackRest config if needed → "
+        f"  Steps: ensure volumes → {sync_step} → "
         "stop `db` if running → pgBackRest restore → "
-        "`docker compose up -d --force-recreate db` → wait for recovery → post-restore hooks",
+        + (
+            "replay the source's WAL in a one-off (temporary PostgreSQL, promoted, stopped) → "
+            if oneoff.uses_read_variables(env)
+            else ""
+        )
+        + "`docker compose up -d --force-recreate db` → wait for recovery → post-restore hooks",
         file=sys.stderr,
     )
+    if oneoff.uses_read_variables(env):
+        names = ", ".join(sorted(read_one_off_env(env, config)))
+        print(
+            "  Read mode: the settings are passed to the one-off as variables, by name only here "
+            f"(values, the read key and secret included, travel in the environment, never in argv): {names}",
+            file=sys.stderr,
+        )
+    if oneoff.conf_volume_unused(env):
+        print(
+            "  (The real run also adds the dc-backup TLS override file to `-f` when DOCKER_ADD_HOST / "
+            "DC_BACKUP_CA_FILE are set; a dry run writes nothing.)",
+            file=sys.stderr,
+        )
     print(f"  pgBackRest command: {format_shell_command(restore_argv)}", file=sys.stderr)
+    replay_argv = build_restore_replay_argv(
+        env, compose_file=compose_file, config=config, env_name=env_name, dry_run=True
+    )
+    if replay_argv:
+        print(
+            "  Then the WAL replay (read key only in this one-off; `db` never gets it): "
+            + format_shell_command(replay_argv[: replay_argv.index("-c")])
+            + " -c '<replay script: pg_ctl start, wait for the end of recovery, pg_ctl stop>'",
+            file=sys.stderr,
+        )
     if config is not None:
         run_post_db_restore_manage_commands(
             config,
@@ -1474,6 +1643,19 @@ def run_restore_offline(
     ):
         return 1
 
+    service = _db_service_name(config)
+    helper = oneoff.uses_helper(env)
+    if helper:
+        # Before anything is stopped or confirmed: an image without the helper (or a check that
+        # could not run) must not leave `db` stopped. Checked in the container the restore uses.
+        try:
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=env_name
+            )
+        except HELPER_CHECK_ERRORS as e:
+            print(f"pgBackRest restore: {e}", file=sys.stderr)
+            return 1
+
     if not skip_confirm:
         print(
             "WARNING: This runs pgBackRest restore into the stack's postgres_data volume. "
@@ -1487,44 +1669,55 @@ def run_restore_offline(
             print("Cancelled.", file=sys.stderr)
             return 1
 
-    if db_service_responds(compose_file, env):
+    # Known valid before `db` is stopped: the command, and the environment it needs.
+    try:
+        restore_argv = build_restore_offline_argv(
+            env,
+            compose_file=compose_file,
+            extra_pgbackrest_args=extra_pgbackrest_args,
+            config=config,
+            env_name=env_name,
+        )
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if restore_argv is None:
+        print("pgBackRest restore: could not build restore command.", file=sys.stderr)
+        return 1
+    replay_argv = build_restore_replay_argv(env, compose_file=compose_file, config=config, env_name=env_name)
+    restore_env = _merged_process_env(env)
+    if oneoff.uses_read_variables(env):
+        restore_env.update(read_one_off_env(env, config))  # values only here, never in argv
+
+    if db_service_responds(compose_file, env, service):
         print(
-            "pgBackRest restore: stopping `db` so the data directory is not in use…",
+            f"pgBackRest restore: stopping `{service}` so the data directory is not in use…",
             file=sys.stderr,
         )
-        rc = _compose_stop_db(compose_file, env)
+        rc = _compose_stop_db(compose_file, env, service)
         if rc == 130:
             print("pgBackRest restore: cancelled.", file=sys.stderr)
             return rc
         if rc != 0:
             print(
-                f"pgBackRest restore: `docker compose -f {compose_file} stop db` failed "
+                f"pgBackRest restore: `docker compose -f {compose_file} stop {service}` failed "
                 f"(exit {rc}). Stop `db` manually, then retry.",
                 file=sys.stderr,
             )
             return rc
-        if db_service_responds(compose_file, env):
+        if db_service_responds(compose_file, env, service):
             print(
-                "pgBackRest restore: `db` still appears to be running after `compose stop db`. "
+                f"pgBackRest restore: `{service}` still appears to be running after `compose stop {service}`. "
                 "Stop it manually, then retry.",
                 file=sys.stderr,
             )
             return 1
 
-    restore_argv = build_restore_offline_argv(
-        env,
-        compose_file=compose_file,
-        extra_pgbackrest_args=extra_pgbackrest_args,
-    )
-    if restore_argv is None:
-        print("pgBackRest restore: could not build restore command.", file=sys.stderr)
-        return 1
-
     r = run_interruptible(
         restore_argv,
-        env=_merged_process_env(env),
+        env=restore_env,
         stdin=subprocess.DEVNULL,
-        on_interrupt=lambda: _remove_interrupted_compose_run_db(compose_file, env),
+        on_interrupt=lambda: _remove_interrupted_compose_run_db(compose_file, env, service),
     )
     if r.returncode == 130:
         print("pgBackRest restore: cancelled.", file=sys.stderr)
@@ -1536,8 +1729,42 @@ def run_restore_offline(
         return r.returncode
     if r.returncode != 0:
         print("pgBackRest: restore failed.", file=sys.stderr)
+        if helper:
+            cause = oneoff.describe_helper_exit(r.returncode)
+            if cause:
+                print(f"pgBackRest restore: {cause}", file=sys.stderr)
+            print(
+                f"The `{service}` service was stopped for restore (if it was running) and is still "
+                f"stopped; the data directory may be half restored. Fix the cause and retry, or start "
+                f"it with `docker compose up -d {service}`.",
+                file=sys.stderr,
+            )
         return r.returncode
 
+    if replay_argv:
+        print(
+            "pgBackRest restore: pgBackRest finished; replaying the source's WAL in a one-off with a temporary "
+            "PostgreSQL (the read key is only in this container, `db` is not started yet)…",
+            file=sys.stderr,
+        )
+        rr = run_interruptible(
+            replay_argv,
+            env=restore_env,
+            stdin=subprocess.DEVNULL,
+            on_interrupt=lambda: _remove_interrupted_compose_run_db(compose_file, env, service),
+        )
+        if rr.returncode != 0:
+            print(
+                "pgBackRest restore: cancelled." if rr.returncode == 130 else "pgBackRest restore: the WAL replay failed.",
+                file=sys.stderr,
+            )
+            print(
+                f"The data directory is restored but not recovered, and `{service}` was not started. No credentials "
+                "were left anywhere: the one-off container is removed and `db` never had them. Fix the cause "
+                f"(see the messages above) and run `dk {env_name} db restore` again.",
+                file=sys.stderr,
+            )
+            return rr.returncode
     print(
         "pgBackRest restore: pgBackRest finished; recreating `db` and waiting for PostgreSQL "
         "recovery (log line: database system is ready to accept connections)…",
@@ -1545,7 +1772,7 @@ def run_restore_offline(
     )
     logs_since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rc_up = _compose_up_db(
-        compose_file, env, force_recreate=True, config=config, dk_env_name=env_name
+        compose_file, env, force_recreate=True, config=config, dk_env_name=env_name, service=service
     )
     if rc_up == 130:
         print("pgBackRest restore: cancelled during `db` startup.", file=sys.stderr)
@@ -1565,7 +1792,7 @@ def run_restore_offline(
     timeout_sec = _restore_recovery_timeout_sec(env)
     try:
         ok, reason = wait_db_logs_for_recovery_ready(
-            compose_file, env, timeout_sec=timeout_sec, since=logs_since
+            compose_file, env, timeout_sec=timeout_sec, since=logs_since, service=service
         )
     except KeyboardInterrupt:
         print("pgBackRest restore: cancelled while waiting for PostgreSQL recovery.", file=sys.stderr)

@@ -1,6 +1,9 @@
 # pgBackRest settings as environment variables on compose (design draft)
 
-Status: draft for review, nothing built. Spike run 2026-12-02 on a local compose stack ("What I tested"
+Status (2026-12-03): dk's side is built: slice 1 of #149 (the `PGBACKREST_*` variables and the opt-in) and slice 2a
+(one-offs through the helper, "What changes in dk"); the image side (the entrypoint step and the helper, Bero
+slice 6) is not, and slice 2b (deleting the conf volumes) is deferred to 2.x. The rest of this page is the
+original design draft. Spike run 2026-12-02 on a local compose stack ("What I tested"
 below); one design correction came out of it (`PGBACKREST_PG1_PATH`). Follows from the M7 rendered-compose-host work (the design is
 [M7_COMPOSE_RENDER.md](M7_COMPOSE_RENDER.md); its slice 4b found that `db init`
 has nothing to render) and from the question of how well a rendered compose
@@ -115,17 +118,49 @@ is unchanged, and `up` still materializes the conf volumes until slice 2 removes
 `up` no longer materializes anything. `backups: [db]` still decides what an env does; the credentials still have
 to match it.
 
-**Read mode (`restore_from`).** Unchanged in spirit: `db` never gets the read keys. The restore's
-one-off container gets them as `PGBACKREST_*`, as the quadlet render's `restore_spec` already
-does, instead of a conf volume.
+**Read mode (`restore_from`).** `db` never gets the read keys. For an opted-in project (compose declares the
+two WRITE secrets) the restore's one-off gets the READ settings as `PGBACKREST_*` variables, as the quadlet
+render's `restore_spec` already does, **instead of a conf volume** and without the helper: dk runs
+`docker compose run -T --rm --no-deps -u postgres -e <NAME> … --entrypoint pgbackrest db --stanza=… restore --delta …`
+(`oneoff.uses_read_variables`; names from `PGBR_OPTION` / `pgbackrest_env_var`, plus `PGBACKREST_PG1_PATH` from
+`ops.pgbackrest.pg1_path`). The values are in the process environment dk gives compose and are passed only as
+bare `-e NAME`, never `NAME=value`, so no secret is in argv, a log or the dry run (which prints names only).
+**Honest exposure:** the READ key and secret sit in that one-off container's environment while it runs, so
+`docker inspect` shows them until the container is removed at exit. They are a read-only credential, the
+container is transient, and this is the same accepted exposure as the quadlet `restore_spec`; the long-lived
+`db` container still has no read keys. The conf volume is neither materialized, synced nor described for an
+opted-in project in read mode (status lines say so). Before slice 2a's read-mode fix such a restore ran
+pgBackRest with no configuration at all (found by the maintainer's hand-test; it predates #291).
+
+**Recovery (a second gap found by the hand-test): the WAL is replayed in a second one-off, as on quadlet.** After
+`pgbackrest restore`, PostgreSQL recovers by running the `restore_command` pgBackRest wrote (`archive-get`), which needs
+the repository, and `db` has no read settings. So dk runs a **second** one-off of the same kind (`docker compose run -T
+--rm --no-deps -u postgres -e <NAME>… --entrypoint sh db -c <script>`, bare `-e NAME`) whose script
+(`oneoff.replay_wal_script`, **shared with the quadlet restore**, `fcos/backend.py` `_db_restore_line`) starts a temporary
+PostgreSQL on the restored PGDATA (no listener, `archive_mode=off`), waits until recovery is over, stops it with `pg_ctl
+-m fast`, and exits non-zero (a server that died during recovery fails it at once; otherwise it gives up after an hour).
+Then `db` is recreated **once, normally**, with no read settings and no read secrets, on an already recovered cluster.
+`db` never holds the read key, as a variable or a file: it exists only inside the two transient one-offs (read-only
+credential, containers removed at exit; `docker inspect` of a running one-off shows it, as for quadlet's `restore_spec`).
+A restore's `--type=` without a `--target-action` gets `--target-action=promote` (as on quadlet); `--target-action=pause`,
+`--target-action=shutdown` and `--type=none` are refused before `db` is stopped, because they leave no writable cluster to
+hand over. A later start of `db` has no read credentials, so it cannot `archive-get`; that is intended (`restore_command`
+stays in `postgresql.auto.conf`, unused outside recovery; the signal file is gone after promotion, as on quadlet). The
+project's compose still enables archiving, so `archive_command` fails and logs, as for any env without backups. If the
+replay fails, `db` is **not** started: the data volume is restored but not recovered, no credential was left anywhere, and
+dk says to fix the cause and run `dk <env> db restore` again; Ctrl-C removes the leftover one-off like the restore does.
+Limits shared with quadlet: the temporary server uses PostgreSQL's defaults plus the restored `postgresql.conf`/auto.conf
+(not `db`'s `command:` flags), so a source with a larger `max_connections` than the default cannot be replayed this way.
+An earlier version of this section recreated `db` twice, with the read key as a mounted file in between; it was replaced
+by this, which keeps the key out of `db` altogether.
 
 ### One-off containers: the `pgbackrest-secret-conf` helper (contract v1)
 
 Status: **adopted by the maintainer (2026-12-03)** as the way dk's one-offs get the S3 credentials, over the
-alternative of a dk wrapper (below). The reference script is tested (below) but is **not in any image yet**:
-putting it in the Bero `db` image is part of Bero slice 6, which is not built, and who writes it there is
-still to be settled. It is the contract that slice 2a of #149 (dk's one-offs on compose hosts) and the
-quadlet one-offs refused by Q5 (`db restore`, the restore check) wait for.
+alternative of a dk wrapper (below). **dk's side is built (slice 2a of #149, see "What changes in dk")**; the
+reference script is tested (below) but is **not in any image yet**: putting it in the Bero `db` image is part of
+Bero slice 6, which is not built, and who writes it there is still to be settled. Until an image has it, an
+opted-in project's one-offs stop with a message that names this section.
 
 **Why.** Everything dk starts with `docker run` / `podman run` / `compose run --entrypoint …` is a new
 container with no conf file, and `--entrypoint` skips the image's entrypoint, so the S3 key and secret that
@@ -159,7 +194,7 @@ pgbackrest-secret-conf --version          # prints the contract version: 1
 2. dk's compose one-offs, with the same secrets and `PGBACKREST_*` environment as the `db` service:
    `docker run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf … IMAGE --user postgres -- pgbackrest --stanza=… stanza-create`,
    and `docker compose run --rm --no-deps --entrypoint /usr/local/bin/pgbackrest-secret-conf db --user postgres -- pgbackrest restore …`.
-3. The quadlet one-offs refused today (`db restore`, `restore`, `host create`'s restore check) with
+3. The quadlet one-offs that Q5 used to refuse (`db restore`, `restore`, `host create`'s restore check) with
    `podman run --entrypoint …` the same way, with the `Secret=…,type=mount` lines of the `db` unit.
 
 dk detects the helper with `--version` and, if the image has none, stops with a message that names this
@@ -178,9 +213,19 @@ pgBackRest itself accepts the file: without it `pgbackrest info` stops with `req
 repo1-s3-key`; with the helper's file it gets past that to a connection error, and `pgbackrest help`
 shows the option as `<redacted>`. Run them with
 `docker run --rm -v "$PWD/docs/pgbackrest-secret-conf":/t:ro postgres:18 sh /t/test.sh`.
+[`pgbackrest-secret-conf/test-dk-one-offs.sh`](pgbackrest-secret-conf/test-dk-one-offs.sh) (slice 2a, not run in
+CI) builds a stub image from [`Dockerfile.stub`](pgbackrest-secret-conf/Dockerfile.stub) (`postgres:18`, the PGDG
+`pgbackrest`, the reference helper) and runs dk's own one-off builder against a throwaway compose project that
+mounts the secrets at a non-default target: the one-off runs as `postgres`, the conf is `600 postgres`, no
+secret-looking variable is in its environment, and `pgbackrest info` gets past `requires option: repo1-s3-key`
+to a connection error (that run's `info` JSON is the fixture of the unit tests).
 
-**Not tested:** the helper inside the real Bero `db` image or under its entrypoint (slice 6); a real
-backup, `stanza-create` or restore using the file; Podman (`--entrypoint` and `Secret=` lines work the
+**Hand-tested end to end with real S3 (2026-12-03, b27cd42, the local-e2e stub image and its entrypoint):** `stanza-create`, `info`, `verify`, a full backup and a real
+`db restore` through the helper with no conf volume (compose, write mode), and a read-mode restore (variables, then the WAL replay one-off, then one normal
+recreate of `db`: it ends with no secret files, no conf and no `PGBACKREST_REPO1_S3*` variables). The CLI's missing-helper and could-not-check messages were seen
+for real.
+
+**Not tested:** the helper inside the real Bero `db` image or under its entrypoint (slice 6; the stub entrypoint stands in); Podman (`--entrypoint` and `Secret=` lines work the
 same way, but it was not run); a value with leading or trailing spaces (`$(cat …)` keeps leading
 spaces and drops trailing line breaks, and pgBackRest's ini parser may trim: S3 keys are alphanumeric
 or base64, which is what was tested); an image without `gosu`.
@@ -196,7 +241,39 @@ need only the env files, as in the M7 backup render). **All.** As today, through
 
 ## What changes in dk
 
-The conf-volume machinery is the bulk of it: `materialize_configs`, `volume_names`,
+**Slice 2a (built, #149; dk side only).** For a project that opted in, dk's one-offs call the helper and
+mount no conf volume; a project that did not opt in is byte-for-byte as before (`pgbackrest_oneoff.py` is the
+one place that knows the helper's name and flags).
+
+| Command | Opted in |
+|---|---|
+| marker | `apply_pgbackrest_env` sets `DK_PGBACKREST_SECRETS_AS_FILES=1` in dk's process environment (never a container's: compose passes only listed variables), plus `DK_PGBACKREST_KEY_FILE` / `_SECRET_FILE` when the `db` service mounts a secret somewhere other than `/run/secrets/pgbackrest_s3_key[_secret]`; dk reads the targets from the compose config it already resolves |
+| compose: `stanza-create` (`db init`, `db configure stanza-create`) | `docker compose run --rm --no-deps -T --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf db [--key-file …] [--secret-file …] --user postgres -- pgbackrest --stanza=… --no-online stanza-create` |
+| compose: the repository probe before it | the same, `pgbackrest --stanza=… --output=json info` (plus the plain-text retry) |
+| compose: `db configure verify` preflight | the same, `pgbackrest version`: the helper exits 65 when a secret file is missing, empty or unreadable, so this also proves the mounts |
+| compose: `db restore` | the same, `pgbackrest … restore --delta …` as separate arguments (no `sh -c`) |
+| compose, **read mode** (`restore_from`, opted in): `db restore` | `docker compose run -T --rm --no-deps -u postgres -e PGBACKREST_REPO1_S3_KEY … --entrypoint pgbackrest db --stanza=… restore --delta …`: the READ settings and `PGBACKREST_PG1_PATH` as variables (bare `-e NAME`, values only in dk's process env), no helper, no conf volume; then a second one-off with the same variables replays the WAL (`--entrypoint sh`, the script quadlet uses), then `db` is recreated once with no read settings. Mode `none` and a conflict keep their refusals |
+| compose: `materialize_configs`, `ensure_pgbackrest_conf_before_restore`, `describe_pgbackrest_conf_status` (`up`, `db configure`, `db restore`, smoke, worktrees) | do nothing and print that the volume config is not used |
+| quadlet: `db restore`, `restore`'s database part, `restorable()`'s db probe (`host create`'s restore check) | `podman run --rm <the db unit's options> --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE [flags] --user postgres -- pgbackrest …`; the flags come from the unit's `Secret=pgbr_s3_write_key|secret,type=mount,target=…` lines. `restorable()` still fails loudly on an error status in the JSON |
+| detection, both runtimes | `<runtime> run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf IMAGE --version` must print `1`; otherwise dk stops, before it stops the app or db, with a message that names this section and Bero slice 6 (a `docker run`/`podman run`/ssh failure is reported as that, not as a missing helper) |
+
+Why `docker compose run` and not `docker run`: the one-off must be the `db` service's own container (its
+secrets, its `PGBACKREST_*` variables, its PGDATA volume, the dc-backup TLS override), which `compose run`
+gives without dk re-deriving any of it. `--user root` because the service may set a user that cannot read a
+root-only secret file; the helper drops to `postgres`. **The helper is used in write mode only** (`oneoff.uses_helper`: opted in AND `PGBR_S3_WRITE_*`). In read mode
+(`restore_from`, `PGBR_S3_READ_*`) an opted-in compose project passes the READ settings as variables instead
+(see "Read mode" above); mode `none` and a WRITE/READ conflict keep their refusals; a project that has not
+opted in keeps the conf-volume path unchanged. Quadlet read mode already used the read keys as variables. The helper check runs `compose run … --entrypoint …/pgbackrest-secret-conf <db service> --version`
+in the very container the one-off uses (`docker compose run` exits 1, not 127, for a missing entrypoint; dk
+reads the runtime's `exec: "<helper>": … no such file` message for that, and treats any other failure as "could not
+check", never as "no helper"). For an opted-in project `materialize_configs` no longer rewrites
+`postgres_conf/30-…archive.conf`, so `archive_command` depends on the image's entrypoint (Bero slice 6). The dc-backup
+TLS override (`extra_hosts`, the CA mount) is part of every helper one-off including `db restore`, which the
+conf-volume restore never had; `--dry-run` writes nothing and says so; the conf-volume code (group A) stays for projects that did not opt in (slice 2b, deferred to 2.x);
+the empty conf volumes that `ensure_external_stack_volumes` still creates for compose are left (a project that
+opted in may keep or drop them in its compose file). Hand-tested on compose with real S3 and the stub image (2026-12-03); untested: the real Bero image, Podman and quadlet one-offs, a droplet, and a read-mode source with non-default `max_connections` (the replay's temporary PostgreSQL runs on defaults plus the restored config, as on quadlet: check Bero's db settings before relying on read-mode restores). See `docs/M8_SECRETS_AS_FILES.md`, "Slice 2a hand-test plan".
+
+The conf-volume machinery below is what slice 2b will remove: `materialize_configs`, `volume_names`,
 `render_pgbackrest_ini`, `ensure_pgbackrest_conf_before_restore`,
 `pgbackrest_managed_conf_materialized`, `read_managed_pgbackrest_repo_settings`,
 `describe_pgbackrest_conf_status`, the conf volumes in `ensure_volumes` / `wipe` / worktree seeding,
@@ -265,7 +342,7 @@ pulled here. The mechanism is the same for the two S3 options; **S3 itself was n
 
 Not tested: S3 and MinIO; the `archive-async` spool process across a key rotation (the container is
 recreated by a changed secret, which restarts it, so the stale-key case shouldn't arise, but it is
-untested); `restore_from` read mode; a real Bero `db` image and its `01-init.sh`.
+untested); Podman; a real Bero `db` image and its `01-init.sh`. (Real S3, write and read mode on compose, was hand-tested on 2026-12-03: see "One-off containers".)
 
 ## Open questions
 

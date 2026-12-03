@@ -429,8 +429,9 @@ def render_env(
         }
     )
     if plan.pgbackrest_files:
-        # Opted in (#149 Q5): the S3 key and secret are mounted files, which the one-offs that skip
-        # the image's entrypoint (`db restore`, `restorable`) cannot read; `backend` refuses them.
+        # Opted in (#149 Q5): the S3 key and secret are mounted files. The one-offs that skip the
+        # image's entrypoint (`db restore`, `restorable`) run through the image's
+        # `pgbackrest-secret-conf` helper (#149 slice 2a) when this is set.
         manifest["pgbackrest_s3_files"] = True
     if plan.composed:
         manifest["composed_secrets"] = dict(sorted(plan.composed.items()))

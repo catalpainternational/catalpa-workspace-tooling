@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **pgBackRest one-offs get their S3 credentials through the image helper `pgbackrest-secret-conf`, for projects
+  that declare the S3 key and secret as compose secrets (#149, slice 2a).** For such a project (the slice 1 opt-in)
+  the one-offs that skip the image's entrypoint run `--entrypoint /usr/local/bin/pgbackrest-secret-conf … --user
+  postgres -- pgbackrest …` as root, so the helper reads the mounted secret files and writes the 0600 conf (contract
+  v1, `docs/PGBACKREST_ENV.md`): on compose `db configure stanza-create` (the repository probe and `stanza-create
+  --no-online`), the `db configure verify` preflight and `db restore`, as `docker compose run` of the `db` service
+  (its secrets, `PGBACKREST_*`, PGDATA, network; no conf volume); on quadlet hosts `db restore`, `restore` and
+  `host create`'s restore check, which Q5 used to refuse, as `podman run` with the `db` unit's secret mounts
+  (`restorable()` still fails loudly on an error status in `pgbackrest info`). `--key-file`/`--secret-file` are
+  passed when the secrets are mounted at non-default targets. Before using it dk runs `… --version` (expects `1`); an
+  image without the helper stops the command with a message that names the contract and Bero slice 6. For an opted-in
+  project `up`, `db configure`, `db restore` and the smoke paths no longer materialize the conf volumes and say so.
+  The helper is used in **write mode only**. An opted-in compose project in read mode (`restore_from`) gets the
+  READ settings as `PGBACKREST_*` variables of the `db restore` one-off (`docker compose run -T --rm --no-deps -u
+  postgres -e NAME … --entrypoint pgbackrest db … restore`; bare `-e NAME`, values only in dk's process env, none in
+  argv, logs or the dry run; no conf volume, no helper). Found by the maintainer's hand-test: before this, that restore
+  ran pgBackRest with no configuration at all (a gap since slice 1, not from this change). The READ key and secret sit in
+  that transient container's environment and show in `docker inspect` until it exits (the quadlet `restore_spec` has
+  the same exposure). Mode `none` and a conflict keep their refusals. Recovery needs the repository too, so the WAL is replayed in a second one-off with the same variables (a temporary PostgreSQL, `archive-get`, promote, stop; the script is shared with the quadlet restore), and `db` is then recreated once, normally, with no read settings: the read key exists only in the two transient one-offs, never in `db`. A `--type=` without `--target-action` gets `promote`; `--target-action=pause|shutdown` and `--type=none` are refused. A failed replay does not start `db` and says what state the data is in. Not run against real S3 yet, nor on Podman. A project that has not opted in is unchanged, conf volumes included (slice
+  2b, deleting that code, is deferred to 2.x). For an opted-in project dk no longer rewrites
+  `postgres_conf/30-…archive.conf`, so `archive_command` comes from the image's entrypoint (Bero slice 6). A one-off
+  also gets the dc-backup TLS override (CA, `extra_hosts`) like `db` does, which the old restore never did. The `db`
+  service name (`stack.services.db`) is now used throughout `db restore` (stop, run, start, log wait, cleanup).
+  A compose config dk cannot read now prints a warning instead of silently meaning "not opted in". **Hand-tested on compose on 2026-12-03** (local Docker, a stub db image with the helper and a real Spaces bucket): write mode (`stanza-create`, `info`, `verify`, backup, `db restore`) and read mode (restore, WAL replay, one recreate of `db`), and the missing-helper and could-not-check messages. **Still untested:** a real Bero image with the helper (slice 6), Podman and the quadlet one-offs on a real host, a droplet, and a read-mode restore from a source with non-default `max_connections` (the replay's temporary PostgreSQL runs on defaults plus the restored config, as on quadlet). Hand-test plan in
+  `docs/M8_SECRETS_AS_FILES.md`.
 - **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
   secrets (#149, slice Q5).** If the compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
   `PGBR_S3_WRITE_SECRET` (the slice 1 opt-in) and lists them on `db`, the `db` unit mounts them (`type=mount`,
@@ -11,7 +36,8 @@
   declare them renders byte-identical. Rotation still finds and (with `--restart`) restarts `db`, as before.
   The mounts are `mode=0400` (a mode readable by everyone is refused). Needs an image whose entrypoint reads the
   files (Bero base, slice 6): the one-offs of `db restore` and `host create`'s restore check skip the entrypoint,
-  so for an opted-in env they are refused (use `host create --empty`). Also for every quadlet env: a failing
+  so Q5 refused them for an opted-in env; slice 2a (next entry) lifts that refusal and runs them through the image
+  helper. Also for every quadlet env: a failing
   repository lookup in `host create`'s restore check now stops instead of reading as "no backup yet".
   Untested on a real host.
 - **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is

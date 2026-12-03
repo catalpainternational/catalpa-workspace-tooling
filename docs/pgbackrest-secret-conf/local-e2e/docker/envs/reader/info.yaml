@@ -1,0 +1,8 @@
+name: reader
+docker_host: ""
+compose_file: compose.yml
+credentials_decrypt_optional: true
+site_origin: http://localdb-reader.localdev.temp.build
+restore_from: dev
+env:
+  compose_project_name: localdb_reader

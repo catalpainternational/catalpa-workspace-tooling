@@ -218,7 +218,14 @@ def test_new_compose_gets_variables_and_secret_sources() -> None:
 def test_new_compose_without_backups_defines_empty_sources_and_no_variables() -> None:
     env = {"POSTGRES_PASSWORD": "x"}
     assert apply_pgbackrest_env(NEW_CONFIG, env) is True
-    assert env == {"POSTGRES_PASSWORD": "x", "PGBR_S3_WRITE_KEY": "", "PGBR_S3_WRITE_SECRET": ""}
+    # The opt-in marker for dk's one-offs (#149 slice 2a) is the only addition: a flag, no targets
+    # (the secrets sit at the helper's default paths).
+    assert env == {
+        "POSTGRES_PASSWORD": "x",
+        "PGBR_S3_WRITE_KEY": "",
+        "PGBR_S3_WRITE_SECRET": "",
+        "DK_PGBACKREST_SECRETS_AS_FILES": "1",
+    }
 
 
 def test_one_declared_secret_is_enough_to_opt_in() -> None:

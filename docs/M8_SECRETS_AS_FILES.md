@@ -1,6 +1,6 @@
 # M8: secrets as files: status, and how to continue
 
-Status as of 2026-12-02. Part of [TOOLING_2.md](TOOLING_2.md) (rows M8 and M8q); issue
+Status as of 2026-12-03. Part of [TOOLING_2.md](TOOLING_2.md) (rows M8 and M8q); issue
 [#149](https://github.com/catalpainternational/catalpa-workspace-tooling/issues/149). This page is for
 whoever picks the work up next, human or agent: what is done, what is decided, what is open, and how
 the hand-tests were run. It does not repeat the designs; it points at them. Check the live state
@@ -26,7 +26,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | # | Slice | State |
 |---|---|---|
 | 1 | pgBackRest as `PGBACKREST_*` env, additive (dk) | merged (#275; follow-up #278 stopped empty `PGBR_S3_WRITE_*` defaults counting as credentials) |
-| 2 | Remove the pgBackRest conf volumes and their code (dk) | **split into three, planned 2026-12-03.** `pgbackrest_volume_config.py` (1,800 lines) mixes the conf-volume code (A, to delete), generic stack-volume helpers other modules import (B, to keep) and pgBackRest operations that read the volume (C, which need another source for credentials). **2-pre:** move B into its own module, no behaviour change (in progress, branch `chore/149-split-stack-volumes`). **2a (required):** for an opted-in project the group-C one-offs (`stanza-create --no-online`, the repository probe, `verify`, and `restore` via `compose run --entrypoint`) get credentials through the `pgbackrest-secret-conf` helper that the image provides: contract in [PGBACKREST_ENV.md](PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1), which also lets Q5's refused quadlet one-offs work; depends on Bero slice 6. **2b (deferred to 2.x, decided 2026-12-03; not part of 2.0.0):** delete group A and port about 51 test references once every compose project has migrated. Not needed for the security goal: the S3 key in the conf volume is a file, not an environment variable. Risks for 2b: `db restore`, a recreate of a real `db`, two sources of `archive_command`, a changed stanza name breaking the backup chain, stale volumes left on hosts |
+| 2 | Remove the pgBackRest conf volumes and their code (dk) | **split into three, planned 2026-12-03.** `pgbackrest_volume_config.py` (1,800 lines) mixes the conf-volume code (A, to delete), generic stack-volume helpers other modules import (B, to keep) and pgBackRest operations that read the volume (C, which need another source for credentials). **2-pre:** move B into its own module, no behaviour change (merged, #290). **2a (required): built** (PR "pgBackRest one-offs get credentials through pgbackrest-secret-conf", dk side only): for an opted-in project the group-C one-offs (`stanza-create --no-online`, the repository probe, `verify`, and `restore` via `compose run`) and Q5's quadlet one-offs (`db restore`, `restore`, `restorable()`) get credentials through the `pgbackrest-secret-conf` helper that the image provides ([contract](PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1); what changed per command: [PGBACKREST_ENV.md "What changes in dk"](PGBACKREST_ENV.md#what-changes-in-dk)); the conf volumes are not materialized for them. **Compose read mode (found by the maintainer's hand-test, fixed): the READ settings go to the one-off as variables, not a conf volume.** **Hand-tested by the maintainer on 2026-12-03 at b27cd42, local Docker with the local-e2e stub image and a real Spaces bucket (sgp1), real Postgres: WRITE mode through the helper with no conf volume (`db configure stanza-create`, `db info` with WAL archiving confirmed, `db configure verify`, `db backup full`, `db restore -- --type=immediate --target-action=promote`: marker table back, later table gone, promoted; repeated on the final build); READ mode (`restore_from`), compose, opted in: `dk reader db restore -- --type=immediate --target-action=promote` against the same bucket (restore one-off with the read settings as variables, 22.9MB, 971 files; the replay one-off's temporary Postgres, `archive-get`, promote, stop; `db` recreated once with no read settings; `dk_marker` present, `dk_after` absent, not in recovery; the final `db` has 0 files in /run/secrets, 0 in /etc/pgbackrest/conf.d, 0 `PGBACKREST_REPO1_S3` variables). The real CLI's messages: an image without the helper gives the missing-helper message (exit 1, nothing stopped); an unreachable Docker host gives "could not check", not the missing-helper text. Still untested: Podman and the quadlet one-offs on a real host; a real Bero `db` image with the helper and its entrypoint (slice 6, Bero draft PR #2055; the stub entrypoint stands in); a real droplet; a read-mode restore where the source database uses non-default `max_connections` or similar (the replay's temporary Postgres runs on PostgreSQL's defaults plus the restored config, as on quadlet: check Bero's db settings against this before relying on read-mode restores, e.g. prod into staging). See "Slice 2a hand-test plan" below.** **2b (deferred to 2.x, decided 2026-12-03; not part of 2.0.0):** delete group A and port about 51 test references once every compose project has migrated. Not needed for the security goal: the S3 key in the conf volume is a file, not an environment variable. Risks for 2b: `db restore`, a recreate of a real `db`, two sources of `archive_command`, a changed stanza name breaking the backup chain, stale volumes left on hosts |
 | 3 | Zabbix PSK as a file on compose hosts (dk) | not started (the quadlet one is Q3, below) |
 | 4 | restic secrets as files on compose hosts (dk) | not started (the quadlet one is Q4, below) |
 | 5 | `check` probe for declared secrets | merged (#276 for rendered compose hosts, #277 preflight on `dk <env> up` for plain compose) |
@@ -42,7 +42,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | Q2 | `check` and `secrets push` for compose secrets | merged (#283), hand-tested |
 | Q3 | Zabbix agent PSK as a mounted file | merged (#284), hand-tested together with Q4 |
 | Q4 | restic as files; `secrets push` composes the AWS credentials file | merged (#286), hand-tested |
-| Q5 | pgBackRest S3 key and secret as files | merged ([#289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289)); the `restorable()` change hand-tested on a droplet, the opt-in itself not (no image reads the files yet). dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; `db restore`, `restore` and `host create`'s restore check are refused for an opted-in env until the image gives the one-offs (which skip its entrypoint) a way to read the files. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-partly-hand-tested) |
+| Q5 | pgBackRest S3 key and secret as files | merged ([#289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289)); the `restorable()` change hand-tested on a droplet, the opt-in itself not (no image reads the files yet). dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`. `db restore`, `restore` and `host create`'s restore check were refused for an opted-in env until slice 2a (built, unproven): they now run through the image's `pgbackrest-secret-conf` helper and stop with a message when the image has none. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-partly-hand-tested) |
 
 ## Decisions already made
 
@@ -62,9 +62,50 @@ An entrypoint that exports a value it read from a file does not help: the export
 - The Zabbix server accepting the PSK and showing the host available (needs server-side host rules); a real Postgres or Django reading a mounted file under the quadlet ID-range map (Bero doesn't read files yet).
 - Read-mode restic restore (`restic_read_*`, `restore_from`) with the new units; migrating an existing host from the old unit (push the new secret before `apply`); a non-S3 restic repository.
 - Compose slices 2 to 4 (above), and the compose-hosted Zabbix PSK and restic secrets, which still travel in `*.secret.env` files that become container environment.
-- **Decisions on slice 2.** **Decided (2026-12-03):** 2b, deleting the conf-volume code, is not required for 2.0.0: 2-pre and 2a ship in 2.0, and the deletion waits for 2.x, once Bero and the other compose projects have migrated. **Decided (2026-12-03):** the one-offs get their credentials from the `pgbackrest-secret-conf` helper in the `db` image (contract and tested reference script in [PGBACKREST_ENV.md](PGBACKREST_ENV.md)), not from a dk wrapper that exports the files into the one-off's environment. **Not decided yet:** who writes the helper into the Bero image: it is part of Bero slice 6, which gates 2a hand-tests and the quadlet one-offs that Q5 refuses.
+- **Decisions on slice 2.** **Decided (2026-12-03):** 2b, deleting the conf-volume code, is not required for 2.0.0: 2-pre and 2a ship in 2.0, and the deletion waits for 2.x, once Bero and the other compose projects have migrated. **Decided (2026-12-03):** the one-offs get their credentials from the `pgbackrest-secret-conf` helper in the `db` image (contract and tested reference script in [PGBACKREST_ENV.md](PGBACKREST_ENV.md)), not from a dk wrapper that exports the files into the one-off's environment. **Not decided yet:** who writes the helper into the Bero image: it is part of Bero slice 6, which gates the 2a hand-tests (dk's side is built and stops with a clear message while an image has no helper).
 - #287 (restic region and repository needn't be credentials) is in the backlog, not for 2.0. #279 (stale text) is not scoped.
 - Tooling 2.0 scope is #144, #149, #241 and the #271 regression (its fix, #273, is merged; the issue is still open because PRs into `dev-2.0` don't auto-close issues); #210 is the draft PR of `dev-2.0` into `main` and conflicts with `main`: do it last.
+
+## Slice 2a hand-test plan
+
+dk's side is built. **Run locally on 2026-12-03** (compose, WRITE and READ mode, real S3, the local-e2e stub image: results in the slice 2 row above and in
+[`local-e2e/README.md`](pgbackrest-secret-conf/local-e2e/README.md), whose Parts B, C and D are that run). The plan below is what a real image and a
+real host still need (Bero slice 6: the entrypoint step and `/usr/local/bin/pgbackrest-secret-conf`, contract v1), and the quadlet half, which was not run. Both hosts are throwaways with a **new, never-used** Spaces
+bucket; the project's compose declares `pgbackrest_s3_key`/`_key_secret` from `PGBR_S3_WRITE_KEY`/`_SECRET` and lists
+them on `db`. One command at a time, from the project folder, never printing a value. Local, no image needed:
+`sh docs/pgbackrest-secret-conf/test-dk-one-offs.sh`.
+
+**Never on a real project: throwaway hosts and a new bucket only; `db restore` and `host destroy` below destroy data.**
+
+Compose (a `render: true` env or plain compose on a throwaway droplet):
+
+1. Before the image has the helper, on purpose: `dk <env> db configure stanza-create` stops with the message that names
+   `PGBACKREST_ENV.md#one-off-containers-…` and Bero slice 6, and runs no `stanza-create`.
+2. With the image: `dk <env>` (up) prints "volume config: not used"; no `*_pgbackrest_conf` volume is written or mounted
+   by dk (`docker volume inspect` shows the empty ones, if the compose still declares them).
+3. `dk <env> db configure stanza-create`: the probe says no stanza, `stanza-create` succeeds; `dk <env> db info` shows
+   status ok. `dk <env> db configure verify` passes; remove one secret source and it fails (helper exit 65).
+4. `dk <env> db backup full`, then `dk <env> db restore --dry-run` (prints the helper command, `Volume config: not used`),
+   then `dk <env> db restore`: the cluster recovers.
+5. `docker inspect` of the db container and of a one-off (`docker compose run -d …` by hand) shows no S3 key or secret in
+   `Config.Env`.
+6. Read mode on an opted-in project (`restore_from`, `PGBR_S3_READ_*`, compose still declaring the two secrets): `db restore`
+   passes the READ settings as variables of the one-off (bare `-e NAME`, no helper, no conf volume); `dk <env> db restore --dry-run`
+   prints names only and says the volume config is not used. **Run it for real: Part C of
+   [`docs/pgbackrest-secret-conf/local-e2e/README.md`](pgbackrest-secret-conf/local-e2e/README.md)** (a restore from Part B's bucket must
+   give `dk_marker||f`). Found by the hand-test that the first version of this slice ran pgBackRest with no config here. Recovery runs in a second one-off (temporary PostgreSQL, `archive-get`, promote, stop), then `db` is recreated once with no read settings: afterwards `docker exec <project>-db-1 sh -c 'ls /run/secrets; ls /etc/pgbackrest/conf.d; env | grep -c PGBACKREST_REPO1_S3'` must show no secret files, no `10-secret.conf` and 0. Real-Docker run with a POSIX repository, no S3: `sh docs/pgbackrest-secret-conf/test-dk-read-recovery.sh`.
+7. A `stack.services.db` that is not `db`: `db restore` stops, runs, restarts and waits on that service.
+
+Quadlet (a throwaway Fedora CoreOS host, as in "How the hand-tests were run"):
+
+1. `host create` on a new volume **without** `--empty` and an image without the helper: stops "pgbackrest-secret-conf"
+   (`restorable()`), before anything is stopped. With the image and an empty repository: starts (the lookup counts as empty).
+2. After a backup exists: `host destroy`/`host create` again on a fresh volume restores from it (`restorable()` finds the
+   backup, `db restore` runs the helper one-off). A deliberately wrong key still stops `host create` ("Not starting an empty
+   volume over backups that may exist").
+3. `dk <env> db restore --dry-run` prints `podman run … --user root --entrypoint /usr/local/bin/pgbackrest-secret-conf … --user postgres -- sh -c …`.
+4. Rootless Podman specifics this plan exists for: the `0400` secret mount is readable by in-container root under the
+   unit's ID map; the helper's chown to `postgres` works under that map; `Secret=` flags on a one-off start.
 
 ## How to work on it
 
