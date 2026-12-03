@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Several envs on one server, each in its own Linux account** (docs/MULTI_ENV_HOST.md,
+  docs/SHARED_HOST.md).
+  - A server is described by a `host.yaml` in a folder of its own, shared by every project
+    with an env on it.
+  - `dk host <folder> render|check|ignition` builds it, every account from its first boot
+    only, with a shared TLS edge and a loopback firewall between envs.
+  - An env says `host: <folder>` and takes its account, ID range and port from its slot.
+  - A blue/green site runs in three accounts (`site`, `blue`, `green`) at a version each,
+    from the units the project ships. `dk <env> deploy`, `rollback` and `colours` follow
+    Partisipa's own site deploy.
+  - Proved on a VM with a Nextgen-like env and a Partisipa-like site
+    (docs/examples/shared-host/EVIDENCE.md).
+- `dk <env> host ignition` and `dk host … ignition` run Butane without SELinux relabelling,
+  so they work on a Fedora workstation (the mount was unreadable there).
 - **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
   secrets (#149, slice Q5).** If the compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
   `PGBR_S3_WRITE_SECRET` (the slice 1 opt-in) and lists them on `db`, the `db` unit mounts them (`type=mount`,
