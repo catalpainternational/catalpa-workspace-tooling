@@ -1,0 +1,91 @@
+{
+  "hostname": "cwt-shared",
+  "edge": {
+    "user": "edge",
+    "uid": 1031,
+    "image": "docker.io/library/caddy:2.11.4-alpine"
+  },
+  "accounts": {
+    "catsite": {
+      "slot": 1,
+      "uid": 1001,
+      "subuid_start": 589824,
+      "ports": [
+        20010,
+        20019
+      ],
+      "project": "catalpa-site",
+      "env": "vmshared",
+      "role": "env"
+    },
+    "bero": {
+      "slot": 2,
+      "uid": 1002,
+      "subuid_start": 655360,
+      "ports": [
+        20020,
+        20029
+      ],
+      "project": "catalpa_bero",
+      "env": "vmshared",
+      "role": "env"
+    },
+    "notes": {
+      "slot": 3,
+      "uid": 1003,
+      "subuid_start": 720896,
+      "ports": [
+        20030,
+        20039
+      ],
+      "project": "notes",
+      "env": "staging",
+      "role": "env"
+    },
+    "site": {
+      "slot": 4,
+      "uid": 1004,
+      "subuid_start": 786432,
+      "ports": [
+        20040,
+        20049
+      ],
+      "project": "notes",
+      "env": "prod",
+      "role": "site"
+    },
+    "blue": {
+      "slot": 5,
+      "uid": 1005,
+      "subuid_start": 851968,
+      "ports": [
+        20050,
+        20059
+      ],
+      "project": "notes",
+      "env": "prod",
+      "role": "blue"
+    },
+    "green": {
+      "slot": 6,
+      "uid": 1006,
+      "subuid_start": 917504,
+      "ports": [
+        20060,
+        20069
+      ],
+      "project": "notes",
+      "env": "prod",
+      "role": "green"
+    }
+  },
+  "routes": {
+    "catalpa-site.vm.test": 20010,
+    "bero.vm.test": 20020,
+    "admin.bero.vm.test": 20020,
+    "stats.bero.vm.test": 20020,
+    "staging.notes.vm.test": 20030,
+    "notes.vm.test": 20040
+  },
+  "retired_slots": []
+}

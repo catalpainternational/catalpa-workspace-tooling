@@ -1,0 +1,12 @@
+# notes staging: a plain env in account notes (slot 3) on the cwt-shared VM, beside the same
+# project's blue/green prod. Test data only.
+name: staging
+site_origin: [https://staging.notes.vm.test]
+docker_host: ssh://notes@192.168.122.28/run/user/1003/podman/podman.sock
+image_registry: 192.168.122.1:5003/cwt-shared
+image_tag: spike
+runtime: quadlet
+host: ../cwt-shared
+env: {compose_project_name: notes_staging, env_label: notes-staging}
+fcos:
+  bind_volumes: [pgdata, caddy_data]

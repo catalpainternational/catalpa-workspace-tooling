@@ -1,0 +1,3 @@
+creation_rules:
+  - path_regex: docker/envs/.*/credentials\.yaml$
+    age: "age1qdh3h8xljsxefe3nz5mkjemhwqq0rlm8n7jew6rm52nnunmnfv6sw76g4g"   # throwaway: ~/sessions/cwt-shared/age.key on promax

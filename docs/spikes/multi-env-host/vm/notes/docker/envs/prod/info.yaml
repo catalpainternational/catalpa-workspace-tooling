@@ -1,0 +1,11 @@
+# notes prod: a blue/green site in accounts site, blue and green (slots 4-6) on the cwt-shared
+# VM, Partisipa's order (freeze, rollback), beside the plain staging env. Test data only.
+name: prod
+docker_host: ssh://site@192.168.122.28/run/user/1004/podman/podman.sock
+runtime: quadlet
+host: ../cwt-shared
+bluegreen:
+  units: .
+  site: {path: v1}
+  blue: {path: v1}
+  green: {path: v2}

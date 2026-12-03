@@ -1,0 +1,17 @@
+# The VM proof for vk-2492's stretch: catalpa-site and catalpa_bero on one throwaway libvirt
+# VM (cwt-vm-shared), each in its own account behind one edge; and, as Josh asked (3 Dec), one
+# project with a plain staging env beside its blue/green prod (the notes test app). No production data or keys:
+# the key below is the workstation agent's, and the VM is destroyed after the run.
+hostname: cwt-shared
+timezone: Asia/Dili
+admin_keys: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPBxecNmcZgjwNf4HPQvmf/dza6+H6e90/ELMG2zXdMs agent_promax"]
+ssh_authorized_keys: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPBxecNmcZgjwNf4HPQvmf/dza6+H6e90/ELMG2zXdMs agent_promax"]
+edge: {tls: internal}
+accounts:
+  - {name: catsite, slot: 1, project: catalpa-site, env: vmshared, names: [catalpa-site.vm.test]}
+  - {name: bero, slot: 2, project: catalpa_bero, env: vmshared, names: [bero.vm.test, admin.bero.vm.test, stats.bero.vm.test]}
+  - {name: notes, slot: 3, project: notes, env: staging, names: [staging.notes.vm.test]}
+  - {name: site, slot: 4, project: notes, env: prod, role: site, names: [notes.vm.test]}
+  - {name: blue, slot: 5, project: notes, env: prod, role: blue}
+  - {name: green, slot: 6, project: notes, env: prod, role: green}
+insecure_registries: [192.168.122.1:5003]   # the plain registry on promax (cw's caches)
