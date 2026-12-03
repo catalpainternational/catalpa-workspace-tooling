@@ -4,6 +4,9 @@ Several envs, of one project or of several, can share one Fedora CoreOS server. 
 in a Linux account of its own, and a blue/green site runs in three: one for what both colours
 share, and one per colour. One shared edge ends TLS for every name on the server.
 
+This page describes what dk does today. On 3 Dec Josh decided how accounts are to be
+divided from here on; that is [below](#decided-3-dec-not-built-yet), and isn't built yet.
+
 How to use it: [SHARED_HOST.md](SHARED_HOST.md). Proof on a VM: [examples/shared-host/EVIDENCE.md](examples/shared-host/EVIDENCE.md).
 How we got here: the spike's design note, its evidence, the blue/green-in-accounts trial and
 the literature review are in `docs/spikes/multi-env-host/` on the `docs/multi-env-host-evidence`
@@ -20,9 +23,11 @@ branch.
   project's `docker/hosts/<host>/`, or a hosts repo several projects check out beside them.
   An env says which server it is on with `host: <path to that folder>` in its info.yaml.
   `dk host <folder> render|check|ignition` needs no project.
-- **Every account exists from the server's first boot, and only then** (Josh, 28 Nov). No
-  dk command adds an account to a running server. A new env, or one taken away, means a new
-  server. This is Fedora CoreOS's own model: Ignition runs once.
+- **Every account exists from the server's first boot, and only then** (Josh, 28 Nov, and
+  again on 3 Dec, vk-2511). No dk command adds an account to a running server, and none is
+  planned. A new env, or one taken away, means a new server. This is Fedora CoreOS's own
+  model: Ignition runs once. Under the decided model a new non-prod copy needs no new account
+  (below).
 - **Slots, not numbers.** host.yaml gives each account a slot (1-30), never reused. The slot
   fixes the uid (1000 + slot), the subordinate IDs, and ten loopback ports
   (20000 + 10 × slot on).
@@ -41,12 +46,50 @@ branch.
 - **Settings travel as secrets per account,** from the env's credentials.yaml under
   `site:`, `blue:` and `green:`, as containerwharf does. dk creates them; the app's units
   mount them.
-- **Images come from a registry.** That is all dk does today. Josh decided on 3 Dec that
-  an env may instead build on the server; that is not built yet.
+- **Images come from a registry.** That is all dk does today; building on the server is
+  decided but not built (below).
 
 Names (Josh, 28 Nov): `core` is the admin account and runs no app; `deploy` is a plain env's
 account unless host.yaml says otherwise; a blue/green site's accounts are `site`, `blue` and
 `green`, prefixed with the site when a server holds several (`s37-site`).
+
+## Decided 3 Dec, not built yet
+
+Josh decided these on 3 Dec (vk-2508, vk-2511). Each is a card of its own; until they land,
+the design above is what dk does.
+
+- **One account per project and trust level,** not one per env. A project's production keeps
+  its own accounts: a blue/green production site stays three (`site`, `blue`, `green`),
+  because dk's units have plain names and two colours in one account collide (measured: the
+  spike's evidence, part 1b). All of a project's non-prod copies (staging, a release
+  candidate, a developer's copy) share one non-prod account as named copies, the way
+  containerwharf runs Partisipa staging today. Inside that account copies share a uid, so the
+  firewall can't keep one copy from another's database: separation is between accounts only.
+  How dk renders several copies in one account (template instances, a port per copy, the
+  host.yaml shape) is the joint note on vk-2515.
+- **Every account is made once, at provisioning.** Whatever Ignition can set up stays there:
+  accounts, firewall, edge routes, per-account settings. There is no add-account command
+  (vk-2516).
+- **A wildcard name per non-prod account,** so a new copy needs no new route. The edge gets
+  its certificates on demand, after a check that the copy exists. To keep Let's Encrypt from
+  issuing the same certificates again and again, the edge's certificates move to the data
+  disk so a rebuilt server can reuse them (inferred, not yet tried), and test servers use
+  internal TLS (vk-2516).
+  A central certificate store is for later.
+- **One SSH certificate login per account,** in place of today's one key list for every
+  account, so staging's deploy login can't log in as production. `core` keeps an emergency
+  key (vk-2517).
+- **Backups per account:** each database is backed up by the account that owns it (vk-2519).
+- **Staging and production switch differently.** Staging may flip the route between two
+  running colours, after the new colour's database is reset from production. Production must
+  stop the live colour, freeze the database, start the new colour and then switch, so
+  migrations run against a frozen database that a rollback can return to. dk's `deploy`
+  (above) is the production kind.
+- **Images are built on the server or pulled from GHCR,** chosen per env (vk-2508 decision 1).
+
+One earlier decision fell with this: Partisipa's two release-candidate sites (-36, -38) were
+to become one-colour sites with accounts of their own (vk-2508 decision 2). They become named
+copies in Partisipa's non-prod account instead, still running Partisipa's own units.
 
 ## What it fixes from a real several-app server
 
@@ -126,8 +169,8 @@ same shape in miniature.
 
 - `dk host <folder> create|destroy` on DigitalOcean: the server is made from the Ignition
   `dk host <folder> ignition` writes, by hand or by a later change.
-- Backups and monitoring on a shared server: one pgBackRest stanza and one restic repository
-  per env is the plan (literature review); one Zabbix agent needs a way into each account.
+- Backups and monitoring on a shared server: backups per account are decided (vk-2519); one
+  Zabbix agent needs a way into each account.
 - Several names per account work (host.yaml `names:` is a list), so Partisipa's
   `metabase.<name>` and `www.<name>` go to the site account with its own name.
 - `logs`, `ps` and `exec` for a blue/green site's accounts: use `ssh <account>@<server>`.
@@ -136,7 +179,8 @@ same shape in miniature.
 - A lock left by a dk that was killed (`~/.local/state/dk/<env>/lock` in the site account)
   isn't detected: remove it by hand.
 - Every account takes the same `ssh_authorized_keys`, so whoever holds dk's key can log in
-  to any env's account. The loopback firewall separates containers, not people.
+  to any env's account. The loopback firewall separates containers, not people. A
+  certificate login per account is decided (vk-2517).
 - app.toml is trusted: dk installs its units as root (their names can't leave the account's
   folder) and runs its hooks as the site account.
 - Keeping a dump per deploy: as in Partisipa today, a deploy that fails and puts itself

@@ -4,6 +4,11 @@ Why it works this way: [MULTI_ENV_HOST.md](MULTI_ENV_HOST.md). A complete exampl
 the VM proof, is in [examples/shared-host/](examples/shared-host/): the server `shared-1`, a
 plain env (`nextgen`) and a blue/green site (`partisipa`).
 
+This is how dk works today: one account per env. The model decided on 3 Dec (one account per
+project and trust level, non-prod copies sharing one account, a login per account) changes
+host.yaml and the steps below once it is built; see
+[MULTI_ENV_HOST.md](MULTI_ENV_HOST.md#decided-3-dec-not-built-yet).
+
 ## 1. Describe the server
 
 A folder with a `host.yaml`. Put it in the project (`docker/hosts/<host>/`) when one project
@@ -13,7 +18,7 @@ uses the server, or in a hosts repo checked out beside the projects when several
 hostname: shared-1
 timezone: Asia/Dili
 admin_keys: [ssh-ed25519 AAAA… admin]          # core: admins, root through sudo
-ssh_authorized_keys: [ssh-ed25519 AAAA… dk]    # every account: dk and CI, no sudo
+ssh_authorized_keys: [ssh-ed25519 AAAA… dk]    # every account: dk and CI, no sudo (to become a login per account)
 update_window: {days: [Sun], start: "02:00", minutes: 60}
 edge: {tls: acme, email: ops@example.org}       # tls: internal for a test server
 retired_slots: []                               # slots of accounts gone with an old server
@@ -144,7 +149,10 @@ $ dk staging rollback            # back one deploy: the colour and the database 
 To release: change the idle colour's `ref` in info.yaml, `dk staging render`, commit, then
 `dk staging deploy`.
 
-`deploy` follows Partisipa's site deploy:
+`deploy` follows Partisipa's site deploy, and is the kind production must use (stop, freeze,
+start, switch). A staging route flip between two running colours is decided but not built.
+
+`deploy` steps:
 1. Take a lock. Refuse if an earlier deploy left a mark.
 2. Clear the old rollback record (the idle colour is about to stop holding what it named),
    then install the site's files, and the idle colour's files and images, while the site
