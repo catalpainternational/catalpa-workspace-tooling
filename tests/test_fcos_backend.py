@@ -203,7 +203,10 @@ def test_files_commands(swlt) -> None:
     # The one-off container is the backup unit's: image, ID range, secrets, mounts.
     assert cmd[-2].startswith("docker.io/restic/restic:")
     assert "--uidmap" in cmd and "--secret" in cmd and "-v" in cmd
-    assert "restic_write_password,type=env,target=RESTIC_PASSWORD" in cmd
+    # The password is a file (#149), not an environment variable.
+    assert "restic_write_password,type=mount,target=/run/secrets/restic_password,mode=0400" in cmd
+    assert "RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in cmd
+    assert not any("type=env" in a and "restic_write_password" in a for a in cmd)
     assert not any(a.startswith("backup") for a in cmd)  # not the unit's Exec=
 
 
@@ -300,6 +303,8 @@ def test_db_restore_file_dispatches(swlt, tmp_path, monkeypatch) -> None:
 
     seen = []
     monkeypatch.setattr(db_archive, "restore_archive", lambda b, path, *a, **k: seen.append(path) or 0)
+    monkeypatch.setattr(db_archive, "stage_archive", lambda b, path: (0, "/tmp/staged.dump"))
+    monkeypatch.setattr(db_archive, "unstage_archive", lambda b, remote: None)
     dump = tmp_path / "x.dump"
     dump.write_bytes(b"PGDMP" + b"x" * 100)
     rc, r = run_sub(swlt, "db", "restore", archive_file=str(dump), yes=True)
@@ -311,19 +316,52 @@ def test_db_restore_file_dispatches(swlt, tmp_path, monkeypatch) -> None:
 def test_files_restore(swlt) -> None:
     rc, r = run_sub(swlt, "files", "restore", snapshot="latest", yes=True)
     assert rc == 0
-    lines = r.calls[-1][-1].splitlines()
-    cmd = shlex.split(lines[1])
-    assert cmd[:3] == ["podman", "run", "--rm"]
-    i = cmd.index("restore")
-    assert cmd[i:] == [
+    script = r.calls[-1][-1]
+    restores = [shlex.split(ln.strip().removeprefix("*'\"id\"'*) ").removesuffix(" ;;"))
+                for ln in script.splitlines() if " restore latest:/backup/django_media" in ln]
+    host_cmd, path_cmd = restores[:2]
+    assert host_cmd[:3] == ["podman", "run", "--rm"]
+    i = host_cmd.index("restore")
+    assert host_cmd[i:] == [
         "restore", "latest:/backup/django_media", "--target", "/backup/django_media",
         "--delete", "--host", "swlt-shape-staging", "--exclude-xattr", "security.selinux",
     ]  # fmt: skip
+    assert path_cmd[path_cmd.index("--delete"):][:3] == ["--delete", "--path", "/backup/django_media"]
     # The media mount is writable for the restore (the backup unit mounts it read-only).
-    media = [a for a in cmd if a.endswith(":/backup/django_media") or ":/backup/django_media:" in a]
+    media = [a for a in host_cmd if a.endswith(":/backup/django_media") or ":/backup/django_media:" in a]
     assert media and not any(",ro" in m or ":ro" in m for m in media)
     rc, r = run_sub(swlt, "files", "restore", snapshot="abc123", yes=True)
     assert "--host" not in r.calls[-1][-1]
+
+
+@pytest.mark.parametrize(
+    ("snapshots_json", "expect"),
+    [('[{"id":"abc"}]', "--host swlt-shape-staging"), ("[]", "--path /backup/django_media")],
+)
+def test_files_restore_latest_by_host_else_by_path(swlt, tmp_path, monkeypatch, snapshots_json, expect) -> None:
+    """The host's own snapshots win; a repository a compose host wrote (random hostnames) has none
+    with this host's name, so `latest` falls back to the path, and says so (#245). Runs the script
+    with a fake podman."""
+    import subprocess
+
+    rc, r = run_sub(swlt, "files", "restore", snapshot="latest", yes=True)
+    assert rc == 0
+    log = tmp_path / "podman.log"
+    fake = tmp_path / "bin" / "podman"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "case \"$*\" in *' snapshots '*) echo '%s' ;; esac\n" % snapshots_json
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
+    done = subprocess.run(["sh", "-c", r.calls[-1][-1]], capture_output=True, text=True, check=True)
+    restores = [ln for ln in log.read_text().splitlines() if " restore latest:" in ln]
+    assert len(restores) == 2  # one per backed-up directory
+    assert all(expect.split()[0] in ln and "--delete" in ln for ln in restores)
+    assert expect in next(ln for ln in restores if "latest:/backup/django_media" in ln)
+    assert ("No snapshot from" in done.stderr) == (expect.startswith("--path"))
 
 
 def test_read_write_drops_only_ro() -> None:
@@ -365,20 +403,22 @@ def test_restore_archive_sequence(swlt, tmp_path) -> None:
     rc = restore_archive(b, dump, stop_app=True)
     assert rc == 0
     cmds = [c[-1] for c in r.calls]
-    assert cmds[0].startswith("systemctl --user stop ") and "db.service" not in cmds[0]
-    assert "django.service" in cmds[0]
-    assert cmds[1] == "systemctl --user start db.service"  # db is up before anything is copied
-    if b._proxy_socket():  # the edge's socket stops first and starts last
-        assert cmds[0].split()[3] == b._proxy_socket()[0]
-        assert cmds[6].endswith(b._proxy_socket()[0])
+    assert cmds[0] == "systemctl --user start db.service"  # db is up before anything is copied
     (up_argv, up_path), = uploads
     assert up_path == dump and "podman exec -i -u root db sh -c" in up_argv[-1]
     remote = up_argv[-1].split("cat > ")[1].split("'")[0]
-    assert hashlib.sha256(dump.read_bytes()).hexdigest() in cmds[2] and remote in cmds[2]
-    assert "dropdb" in cmds[3] and "createdb" in cmds[3]
-    assert "pg_restore" in cmds[4] and remote in cmds[4]
-    assert cmds[5] == f"podman exec -u root -i db sh -c 'rm -f {remote}'"
-    assert cmds[6].startswith("systemctl --user start ") and "django.service" in cmds[6]
+    assert hashlib.sha256(dump.read_bytes()).hexdigest() in cmds[1] and remote in cmds[1]
+    # The archive is checked in db before the app stops or anything is dropped.
+    assert cmds[2] == f"podman exec -i db sh -c 'pg_restore -f /dev/null {remote}'"
+    assert cmds[3].startswith("systemctl --user stop ") and "db.service" not in cmds[3]
+    assert "django.service" in cmds[3]
+    if b._proxy_socket():  # the edge's socket stops first and starts last
+        assert cmds[3].split()[3] == b._proxy_socket()[0]
+        assert cmds[7].endswith(b._proxy_socket()[0])
+    assert "dropdb" in cmds[4] and "createdb" in cmds[4]
+    assert "pg_restore" in cmds[5] and remote in cmds[5]
+    assert cmds[6] == f"podman exec -u root -i db sh -c 'rm -f {remote}'"
+    assert cmds[7].startswith("systemctl --user start ") and "django.service" in cmds[7]
 
 
 def test_restore_archive_refuses_a_non_archive_and_cleans_up_on_failure(swlt, tmp_path) -> None:
@@ -397,7 +437,27 @@ def test_restore_archive_refuses_a_non_archive_and_cleans_up_on_failure(swlt, tm
             self.calls.append(argv)
             return subprocess.CompletedProcess(argv, 1 if "pg_restore" in argv[-1] else 0, b"", b"")
 
-    r = FailRestore()
+    class FailList(FailRestore):
+        def __call__(self, argv, *, input=None, tty=False):
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1 if "pg_restore -f /dev/null" in argv[-1] else 0, b"", b"")
+
+    # Headed but corrupt: refused before the app stops or anything is dropped.
+    r = FailList()
+    b = _backend(swlt, r)
+    b.uploader = lambda a, p: 0
+    assert restore_archive(b, good, stop_app=True) == 1
+    cmds = [c[-1] for c in r.calls]
+    assert not any("systemctl --user stop" in c or "dropdb" in c for c in cmds)
+    assert cmds[-1].startswith("podman exec -u root -i db sh -c 'rm -f ")  # the copy is removed
+
+    class FailRestoreOnly(FailRestore):
+        def __call__(self, argv, *, input=None, tty=False):
+            self.calls.append(argv)
+            bad = "pg_restore" in argv[-1] and "-f /dev/null" not in argv[-1]
+            return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")
+
+    r = FailRestoreOnly()
     b = _backend(swlt, r)
     b.uploader = lambda a, p: 0
     assert restore_archive(b, good, stop_app=True) == 1
@@ -813,3 +873,89 @@ def test_dry_run_prints_the_plan_and_reports_that_a_real_run_would_be_refused(sw
     assert "dry-run: on " in capsys.readouterr().err  # the plan still printed
     # With the unit present a dry run is still clean.
     assert stack_commands.restore_dumps(_backend(_with_hooks(swlt), Recorder()), [("app", dump)], yes=True, dry_run=True) == 0
+
+
+# --- the dump is listed in db before anything is stopped or dropped (#243) ------------------
+
+
+class _ListFails(Recorder):
+    """Fails ``pg_restore -f /dev/null`` (or, with ``restore=True``, the real ``pg_restore``)."""
+
+    def __init__(self, *, restore: bool = False) -> None:
+        super().__init__()
+        self.restore = restore
+
+    def __call__(self, argv, *, input=None, tty=False):
+        self.calls.append(argv)
+        last = argv[-1]
+        if self.restore:
+            bad = "pg_restore" in last and "-f /dev/null" not in last
+        else:
+            bad = "pg_restore -f /dev/null" in last
+        return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")
+
+
+def _headed_dump(tmp_path, name="app.dump"):
+    path = tmp_path / name
+    path.write_bytes(b"PGDMP" + b"junk")  # the magic, nothing else
+    return path
+
+
+def test_dump_restore_refuses_a_corrupt_headed_dump_before_stopping_or_dropping(swlt, tmp_path, capsys) -> None:
+    r = _ListFails()
+    b = _backend(swlt, r)
+    b.uploader = lambda a, p: 0
+    assert stack_commands.restore_dumps(b, [("app", _headed_dump(tmp_path))], yes=True, dry_run=False) == 1
+    cmds = [c[-1] for c in r.calls]
+    assert any("pg_restore -f /dev/null" in c for c in cmds)
+    assert not any("systemctl --user stop" in c or "dropdb" in c for c in cmds)
+    assert cmds[-1].startswith("podman exec -u root -i db sh -c 'rm -f ")  # the copy is removed
+    err = capsys.readouterr().err
+    assert "Nothing was dropped" in err
+    assert "left stopped" not in err
+
+
+def test_dumps_with_a_corrupt_second_archive_touch_neither_database(swlt, tmp_path, capsys) -> None:
+    good = tmp_path / "app.dump"
+    good.write_bytes(b"PGDMP" + b"x" * 100)
+
+    class SecondListFails(Recorder):
+        lists = 0
+
+        def __call__(self, argv, *, input=None, tty=False):
+            self.calls.append(argv)
+            bad = False
+            if "pg_restore -f /dev/null" in argv[-1]:
+                self.lists += 1
+                bad = self.lists == 2
+            return subprocess.CompletedProcess(argv, 1 if bad else 0, b"", b"")
+
+    r = SecondListFails()
+    b = _backend(swlt, r)
+    b.uploader = lambda a, p: 0
+    dumps = [("app", good), ("metabase", _headed_dump(tmp_path, "mb.dump"))]
+    assert stack_commands.restore_dumps(b, dumps, yes=True, dry_run=False) == 1
+    cmds = [c[-1] for c in r.calls]
+    assert not any("systemctl --user stop" in c or "dropdb" in c for c in cmds)
+    assert sum("rm -f" in c for c in cmds) == 2  # both copies removed
+
+
+def test_a_failed_pg_restore_says_the_database_is_empty_and_the_app_stays_stopped(swlt, tmp_path, capsys) -> None:
+    r = _ListFails(restore=True)
+    b = _backend(swlt, r)
+    b.uploader = lambda a, p: 0
+    assert stack_commands.restore_dumps(b, [("app", _headed_dump(tmp_path))], yes=True, dry_run=False) == 1
+    err = capsys.readouterr().err
+    assert "now EMPTY" in err
+    assert "replaced with an empty one" in err and "app is left stopped" in err
+    assert "pgBackRest restore" in err and "dk staging start" in err
+    assert not any(c[-1].startswith("systemctl --user start django") for c in r.calls[-1:])  # not restarted
+
+
+def test_dump_restore_dry_run_does_nothing_remote(swlt, tmp_path, capsys) -> None:
+    r = _ListFails()
+    b = _backend(swlt, r)
+    b.uploader = lambda a, p: pytest.fail("uploaded during --dry-run")
+    assert stack_commands.restore_dumps(b, [("app", _headed_dump(tmp_path))], yes=True, dry_run=True) == 0
+    assert r.calls == []
+    assert "dry-run: would replace" in capsys.readouterr().err

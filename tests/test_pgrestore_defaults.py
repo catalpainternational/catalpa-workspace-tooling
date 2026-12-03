@@ -108,7 +108,7 @@ def test_db_restore_file_restores_that_archive_and_runs_hooks(minimal_project, m
         rc = db_restore(_b(minimal_project), archive=archive, yes=True)
 
     assert rc == 0
-    assert calls == ["ensure", ("copy", archive), "drop_create", "pg_restore", "rm", "hooks:app"]
+    assert calls == ["ensure", ("copy", archive), "check", "drop_create", "pg_restore", "rm", "hooks:app"]
     # pgBackRest is never consulted, even if its credentials were complete.
     offline.assert_not_called()
 

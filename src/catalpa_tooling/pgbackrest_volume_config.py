@@ -422,16 +422,47 @@ def _compose_volume_create_label_args(
     ]
 
 
+def _extra_data_volume_keys(config: ProjectConfig | None) -> tuple[str, ...]:
+    """``ops.restic.data_volumes`` after the primary media volume (issue #185)."""
+    if config is None or config.ops_optional is None:
+        return ()
+    primary = config.ops.restic.data_volume
+    return tuple(k for k in config.ops.restic.extra_volumes if k != primary)
+
+
+def _extra_data_volumes_with_compose_keys(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[tuple[str, str], ...]:
+    """``(docker_volume_name, compose_volume_key)`` for each non-primary ``data_volumes`` entry."""
+    project = _compose_project_name(env, config)
+    return tuple((f"{project}_{key}", key) for key in _extra_data_volume_keys(config))
+
+
+def _seed_volume_names(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[str, ...]:
+    """Docker names of the ``worktree.seed_volumes`` (issue #185)."""
+    if config is None:
+        return ()
+    project = _compose_project_name(env, config)
+    return tuple(f"{project}_{key}" for key in config.worktree.seed_volumes)
+
+
 def _stack_volumes_with_compose_keys(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> tuple[tuple[str, str], ...]:
-    """``(docker_volume_name, compose_volume_key)`` pairs for stack volume ensure."""
+    """``(docker_volume_name, compose_volume_key)`` pairs for stack volume ensure.
+
+    Every ``ops.restic.data_volumes`` entry is listed, not only the primary media volume
+    (issue #185): a project may mark each of them ``external: true``.
+    """
     pg_conf, pgb_conf = volume_names(env, config=config)
     pg_data_key = _postgres_data_volume_key(config)
     media_key = config.ops.restic.data_volume if config else "django_media"
     return (
         (postgres_data_volume_name(env, config=config), pg_data_key),
         (django_media_volume_name(env, config=config), media_key),
+        *_extra_data_volumes_with_compose_keys(env, config=config),
         (caddy_data_volume_name(env, config=config), CADDY_DATA_VOLUME_KEY),
         (pg_conf, "postgres_conf"),
         (pgb_conf, "pgbackrest_conf"),
@@ -614,6 +645,8 @@ def render_pgbackrest_ini(
     lines.append(f"repo1-bundle={_env_yn(env, 'PGBR_REPO1_BUNDLE', default=True)}")
     lines.append(f"repo1-block={_env_yn(env, 'PGBR_REPO1_BLOCK', default=True)}")
     lines.append(f"process-max={_env_str(env, 'PGBR_PROCESS_MAX', '2')}")
+    if _env_yn(env, "PGBR_START_FAST", default=False) == "y":  # only when asked for (#250)
+        lines.append("start-fast=y")
     lines.append(f"archive-async={_env_yn(env, 'PGBR_ARCHIVE_ASYNC', default=True)}")
     lines.append(
         f"repo1-retention-full-type={_env_str(env, 'PGBR_REPO1_RETENTION_FULL_TYPE', 'time')}"
@@ -825,14 +858,36 @@ def _ensure_volume(
 def external_stack_volume_names(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> tuple[str, ...]:
-    """Named volumes declared ``external: true`` in compose.yml (must exist before ``compose up``)."""
+    """Named volumes of the stack's namespace, for removing the whole of it.
+
+    The five stack volumes, then every other ``ops.restic.data_volumes`` entry and every
+    ``worktree.seed_volumes`` entry (issue #185), without duplicates. Absent volumes are
+    harmless to the callers (removal skips them).
+    """
     pg, pgb = volume_names(env, config=config)
+    return tuple(
+        dict.fromkeys(
+            (
+                postgres_data_volume_name(env, config=config),
+                django_media_volume_name(env, config=config),
+                caddy_data_volume_name(env, config=config),
+                pg,
+                pgb,
+                *(n for n, _k in _extra_data_volumes_with_compose_keys(env, config=config)),
+                *_seed_volume_names(env, config=config),
+            )
+        )
+    )
+
+
+def wipe_data_volume_names(
+    env: dict[str, str], *, config: ProjectConfig | None = None
+) -> tuple[str, ...]:
+    """Volumes ``dk <env> wipe`` removes: PGDATA and every ``ops.restic.data_volumes`` entry."""
     return (
         postgres_data_volume_name(env, config=config),
         django_media_volume_name(env, config=config),
-        caddy_data_volume_name(env, config=config),
-        pg,
-        pgb,
+        *(n for n, _k in _extra_data_volumes_with_compose_keys(env, config=config)),
     )
 
 
@@ -963,7 +1018,7 @@ def ensure_postgres_data_volume(
 ) -> int:
     """Create the stack PGDATA named volume if missing (``docker volume create``). Idempotent.
 
-    Used by ``bkp_db restore`` so ``docker compose run db`` has a mount target for PGDATA.
+    Used by ``db restore`` so ``docker compose run db`` has a mount target for PGDATA.
     Uses the same ``DOCKER_HOST`` as ``ensure_volumes`` and other deploy volume ops.
     """
     volume_hosts = volume_hosts or {}
@@ -1036,10 +1091,11 @@ def _remove_volumes(
 
 
 def remove_wipe_data_volumes(env: dict[str, str], *, config: ProjectConfig | None = None) -> int:
-    """Remove external PGDATA and ``django_media`` volumes after ``compose down -v``.
+    """Remove external PGDATA and every ``ops.restic.data_volumes`` volume after ``compose down -v``.
 
     Compose does not delete ``external:`` volumes; this finishes a destructive wipe of database
-    PGDATA and Django/Wagtail uploads. Uses the same ``DOCKER_HOST`` as other deploy volume ops.
+    PGDATA and Django/Wagtail uploads (the primary media volume and the other data volumes,
+    issue #185). Uses the same ``DOCKER_HOST`` as other deploy volume ops.
 
     The conf volumes are deliberately kept: the env is reusable, and ``db configure`` rewrites
     them on the next ``up``. To destroy the whole namespace instead (an env that will never be
@@ -1047,13 +1103,7 @@ def remove_wipe_data_volumes(env: dict[str, str], *, config: ProjectConfig | Non
 
     Missing volumes (e.g. already removed) are treated as success.
     """
-    return _remove_volumes(
-        (
-            postgres_data_volume_name(env, config=config),
-            django_media_volume_name(env, config=config),
-        ),
-        env,
-    )
+    return _remove_volumes(wipe_data_volume_names(env, config=config), env)
 
 
 def remove_all_external_stack_volumes(
@@ -1063,6 +1113,7 @@ def remove_all_external_stack_volumes(
 
     For a stack whose ``COMPOSE_PROJECT_NAME`` is being retired, the conf volumes
     ``remove_wipe_data_volumes`` keeps are orphans too — nothing will ever mount them again.
+    ``worktree.seed_volumes`` go too (issue #185).
 
     Missing volumes (e.g. already removed) are treated as success.
     """
@@ -1150,6 +1201,18 @@ def _docker_run_volume_work_args(image: str, docker_env: dict[str, str]) -> list
         "--user",
         "0",
     ]
+
+
+def _docker_run_pgbackrest_user_args() -> list[str]:
+    """Run a one-off ``pgbackrest`` as ``postgres``, not as the image's default user.
+
+    pgBackRest refuses to run as root (``ERROR: [031]: the 'stanza-create' command must not be run
+    as the root user``). An image that sets ``USER postgres`` is already fine, but one built from
+    the stock ``postgres`` image has no ``USER`` line and runs as root unless told otherwise
+    (its compose ``db`` service sets ``user: postgres`` instead). Naming the user here works for
+    both (#269).
+    """
+    return ["--user", "postgres"]
 
 
 def _docker_run_cp(
@@ -1273,7 +1336,7 @@ def stanza_create_allowed(env: dict[str, str]) -> bool:
 
 
 def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
-    """Preflight for ``bkp_db configure verify``: ``pgbackrest version`` against the conf volume.
+    """Preflight for ``db configure verify``: ``pgbackrest version`` against the conf volume.
 
     Online ``pgbackrest check`` requires a running PostgreSQL and must run in the ``db`` container
     (see ``run_configure_verify_online_check`` in ``pgbackrest_db``); a throwaway ``docker run``
@@ -1373,6 +1436,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "pgbackrest",
@@ -1405,6 +1469,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             "--entrypoint",
             "pgbackrest",
             "-v",
@@ -1459,7 +1524,7 @@ def run_pgbackrest_stanza_create(
         log(
             "pgBackRest stanza-create: PostgreSQL PGDATA is missing or not initialized "
             f"(no global/pg_control in Docker volume {vol_data!r}). "
-            "Run `dk <env> bkp_db init` or `dk <env> bkp_db configure stanza-create` "
+            "Run `dk <env> db init` or `dk <env> db configure stanza-create` "
             "(starts `db` automatically), or `dk <env> compose up -d db` then retry."
         )
         return 1
@@ -1471,6 +1536,7 @@ def run_pgbackrest_stanza_create(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "/bin/sh",

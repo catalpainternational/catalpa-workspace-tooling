@@ -27,6 +27,7 @@ from catalpa_tooling.pgbackrest_volume_config import (
     materialize_configs,
     postgres_image_from_env,
     remove_wipe_data_volumes,
+    wipe_data_volume_names,
     set_db_image_from_compose,
     should_materialize_for_compose,
 )
@@ -56,7 +57,7 @@ from catalpa_tooling.cli.dk_argv import RUNNING_APP_VERBS, implicit_compose_refu
 from catalpa_tooling.systemd_remote_install import (
     parse_docker_host_to_ssh_target,
 )
-from catalpa_tooling.host_storage import ensure_host_storage
+from catalpa_tooling.host_storage import ensure_do_block_volumes_for_specs, ensure_host_storage
 from catalpa_tooling.dc_backup.hosts import (
     dc_backup_tls_extra_compose_files,
     merge_extra_compose_files,
@@ -175,7 +176,7 @@ def _ensure_stack_volumes(
     dry_run: bool = False,
 ) -> int:
     if storage_volumes:
-        return ensure_host_storage(
+        rc = ensure_host_storage(
             config,
             env_name,
             info,
@@ -183,7 +184,30 @@ def _ensure_stack_volumes(
             env_add=env_add,
             dry_run=dry_run,
         )
+        if rc != 0 and info.get("render") is True:
+            print(
+                f"dk {env_name}: `render: true`: `dk {env_name} apply` creates the storage "
+                "directories (run it first on a new host).",
+                file=sys.stderr,
+            )
+        return rc
     return ensure_external_stack_volumes(env_add, dry_run=dry_run, config=config)
+
+
+def _storage_ensure_rendered(
+    config: ProjectConfig, env_name: str, info: dict, storage_volumes: dict, *, dry_run: bool
+) -> int:
+    """``storage ensure`` on a ``render: true`` env: the render owns the directories (``apply``
+    makes them), so what is left is attaching and mounting a DigitalOcean volume, which a new host
+    gets from ``host create``."""
+    do_specs = {k: v for k, v in storage_volumes.items() if v.digitalocean is not None}
+    print(
+        f"dk {env_name}: this env has `render: true`: `apply` makes its directories and "
+        "`ensure_volumes` the Docker volumes. `storage ensure` only attaches and mounts "
+        "DigitalOcean volumes here.",
+        file=sys.stderr,
+    )
+    return ensure_do_block_volumes_for_specs(config, env_name, info, do_specs, dry_run=dry_run)
 
 
 def _compose_args_may_build(compose_args: list[str]) -> bool:
@@ -263,7 +287,12 @@ def _run_compose_path(
                     file=sys.stderr,
                 )
                 return 1
-            if not _confirm_deploy_wipe(env_name, site_origin, docker_host):
+            if not _confirm_deploy_wipe(
+                env_name,
+                site_origin,
+                docker_host,
+                wipe_data_volume_names(env_add, config=config),
+            ):
                 print("Wipe cancelled.", file=sys.stderr)
                 return 1
 
@@ -404,6 +433,28 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     except FcosConfigError as exc:
         print(f"{info_path}: {exc}", file=sys.stderr)
         return 1
+    from catalpa_tooling.compose_render.settings import RenderSettingError, render_enabled
+
+    try:
+        compose_rendered = render_enabled(info)
+    except RenderSettingError as exc:
+        print(f"{info_path}: {exc}", file=sys.stderr)
+        return 1
+    if compose_rendered:
+        from catalpa_tooling.compose_render.cli import handle as handle_compose_render
+        from catalpa_tooling.compose_render.cli import is_compose_render_command
+
+        if is_compose_render_command(ns):
+            return handle_compose_render(ns, config, env_name)
+    if compose_rendered and env_command == "zabbix" and getattr(ns, "zabbix_command", None) == "install":
+        print(
+            f"dk {env_name}: `zabbix install` is refused: this env has `render: true`, so the "
+            f"agent's unit, userparameters and env file are committed files. Set `monitoring: "
+            f"zabbix`, run `dk {env_name} render`, commit, then `dk {env_name} apply` and "
+            f"`dk {env_name} secrets push`.",
+            file=sys.stderr,
+        )
+        return 2
     from catalpa_tooling.fcos.cli import route as route_rendered_host
 
     rc = route_rendered_host(ns, config, env_name, runtime)
@@ -552,6 +603,14 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     # Name the db image the way compose does, once, so every later step runs the same image.
     if compose_file:
         set_db_image_from_compose(config, compose_file, env_add)
+        # Before anything below can start a container: an unset secret source makes `up` exit 1
+        # with the container created and not started (#149). Only `up`: it is the verb that
+        # creates containers for a stack (bare `dk <env>`, `dk dev` and `up -d` all land here).
+        if env_command in (None, "compose") and compose_args and compose_args[0] == "up":
+            from catalpa_tooling.compose_secrets import compose_secret_preflight
+
+            if compose_secret_preflight(config, compose_file, env_add) != 0:
+                return 1
 
     # False unless the central hook below both ran and left the stack images in a known-good
     # state. Defaulting to False means every path that does not reach the hook — a pinned
@@ -655,6 +714,10 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         if getattr(ns, "storage_command", None) != "ensure":
             print("usage: dk <env> storage ensure", file=sys.stderr)
             return 1
+        if compose_rendered:
+            return _storage_ensure_rendered(
+                config, env_name, info, ctx.storage_volumes, dry_run=dry_run
+            )
         return _ensure_stack_volumes(
             config,
             env_name,

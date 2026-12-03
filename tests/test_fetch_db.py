@@ -197,7 +197,7 @@ def test_unified_restore_auto_fetch_then_restore(
 
     rc = stack_commands.db_restore(_backend(cfg), yes=True)
     assert rc == 0
-    assert calls == ["ensure", ("copy", cfg.fetch_db_dump_path), "drop_create", "pg_restore", "rm", "hooks:app"]
+    assert calls == ["ensure", ("copy", cfg.fetch_db_dump_path), "check", "drop_create", "pg_restore", "rm", "hooks:app"]
 
 
 def test_unified_restore_auto_fetch_invokes_fetch(
@@ -249,7 +249,7 @@ def test_metabase_dump_restore_runs_hooks_after_pgrestore(
 
     rc = restore_archive(_backend(cfg), cfg.fetch_metabase_db_dump_path, target="metabase")
     assert rc == 0
-    assert calls == ["ensure", ("copy", cfg.fetch_metabase_db_dump_path), "drop_create", "pg_restore", "rm", "hooks:metabase"]
+    assert calls == ["ensure", ("copy", cfg.fetch_metabase_db_dump_path), "check", "drop_create", "pg_restore", "rm", "hooks:metabase"]
 
 
 def test_restore_refuses_before_drop_when_metabase_dump_is_bad(

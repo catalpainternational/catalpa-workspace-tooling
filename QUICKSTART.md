@@ -220,6 +220,7 @@ Rules that bite newcomers:
 
 - **`site_origin`** (hostname, URL, or list) is the source of truth. Tooling derives `SITE_ORIGIN`, `DOMAIN`, and (unless you override them) `CADDY_*_SITE_ADDRESS`. Prefer this over a deprecated top-level `domain`.
 - **`redirect_origins`** are TLS-terminating redirects only — not app hosts. Do not list the same host in both fields.
+- **`dns_origins`** lists extra names dk keeps DNS A records for (served through the stack's own env origins); DNS only, nothing is added to `DOMAIN` or Caddy. See README.
 - **`image_tag` + `image_registry`**: when both are set, `dk` pulls pre-built images and sets `Django_IMAGE` / `Caddy_IMAGE` / `Postgres_IMAGE`. For local `dev`/`full`, leave registry empty so you build from Dockerfiles.
 - **`env.compose_project_name`**: set it on **remote** envs so containers/volumes stay `{project}-db-1` / `{project}_pgdata` regardless of the checkout directory name. If Compose also uses `name: ${PROJECT_NAME}`, set **`PROJECT_NAME`** to the same value.
 - **`digitalocean.disabled: true`**: datacenter / TIC hosts with a hand-maintained `docker_host` (no droplet or DO DNS API).
@@ -433,7 +434,7 @@ digitalocean:
 
 ### Provision
 
-7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins`):
+7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins` / `dns_origins`; `--no-dns` leaves DNS alone (an IP `docker_host` still follows the droplet)):
 
 ```bash
 uv run dk staging --dry-run host create

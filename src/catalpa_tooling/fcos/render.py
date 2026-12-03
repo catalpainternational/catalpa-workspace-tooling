@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -148,6 +148,7 @@ def compose_env(
         apply_worktree=False,
         credentials=markers,
         register_host_key=False,
+        pgbackrest_env=False,
     )
     if ctx is None:
         raise RenderError(f"could not build {env_name}'s settings (the message is above)")
@@ -240,7 +241,7 @@ def render_env(
     )
     if plan.problems:
         raise RenderError("backups:\n" + "\n".join(f"  - {p}" for p in plan.problems))
-    restic_container = (restic_unit_name(config) or "") if plan.restic else ""
+    restic_container = (restic_unit_name(config) or "") if plan.restic_on else ""
     inputs = RenderInputs(
         env_name=env_name,
         project=project,
@@ -254,6 +255,8 @@ def render_env(
         extra_lines={db_service: plan.db_lines} if plan.db_lines else {},
         extra_volume_users={v: (restic_container,) for v in plan.restic_volumes} if restic_container else {},
         volume_owners=_volume_owners(config, settings),
+        credentials=frozenset(keys),
+        compose_env=env,
     )
     try:
         q = quadlets_from_compose(resolved, inputs)
@@ -287,7 +290,7 @@ def render_env(
             f"{env_name}: monitoring: zabbix, but tooling.yaml has no ops.zabbix (the agent's unit "
             "and userparams file names)"
         )
-    backups_on = bool(plan.pgbackrest or plan.restic)
+    backups_on = bool(plan.pgbackrest or plan.restic_on)
     mon_dir = monitor_dir(project) if (monitoring_on and backups_on) else None
     try:
         b = backup_files(
@@ -336,7 +339,7 @@ def render_env(
                 userparams_file=config.ops.zabbix.userparams_file,
                 zbx_env=zbx_env,
                 hostname=site_host or hostname,
-                backups=tuple(k for k in ("pgbackrest", "restic") if getattr(plan, k)),
+                backups=tuple(k for k, on in (("pgbackrest", plan.pgbackrest), ("restic", plan.restic_on)) if on),
             )
         except ValueError as exc:
             raise RenderError(f"zabbix: {exc}") from exc
@@ -407,6 +410,8 @@ def render_env(
     if shared:
         manifest["host"] = settings.shared_host
         manifest["links"] = links
+    if plan.composed:
+        manifest["composed_secrets"] = dict(sorted(plan.composed.items()))
     if restore:
         manifest["restore"] = restore
     files[MANIFEST] = json.dumps(manifest, indent=2) + "\n"
@@ -513,6 +518,56 @@ def required_secret_problems(
         problems.append(
             f"{key}: compose resolves without it; write it as ${{{key}:?{key} must be set}} "
             "so plain `docker compose up` refuses to start without the secret"
+        )
+    return problems
+
+
+def declared_secret_problems(
+    config: ProjectConfig,
+    compose_file: str,
+    env: dict[str, str],
+    *,
+    resolver: Resolver = resolve_compose,
+    exempt: Collection[str] | None = None,
+    allow_file: bool = True,
+) -> list[str]:
+    """Each compose ``secrets:`` entry sourced from ``environment: NAME`` needs ``NAME`` defined
+    (empty is fine: that is how an optional secret is off) in the env dk gives compose.
+
+    ``required_secret_problems``'s rule can't see these: ``docker compose config`` doesn't refuse
+    for a missing secret source, only ``up`` does (#149 spike, docs/COMPOSE_SECRETS.md). The
+    config is resolved with interpolation, as ``dk <env>`` runs it, because a source named
+    ``${X}`` is only known once resolved. ``file:`` sources aren't variables and are ignored.
+
+    ``PGBR_S3_WRITE_KEY`` / ``_SECRET`` are exempt: dk defines them (empty when the env has no
+    write credentials) wherever it runs compose, but not in the marker env `check` resolves with.
+    ``exempt`` replaces that list: the ``up`` preflight passes ``()``, because by then dk has really
+    defined them in ``env`` and a missing one is a bug worth reporting.
+
+    ``allow_file=False`` (a quadlet host, #149 slice Q2) also reports a ``file:`` source: a rendered
+    host keeps credentials in ``credentials.yaml``, not in files of the repository, and the render
+    refuses it too.
+    """
+    from catalpa_tooling.pgbackrest_env import SECRET_SOURCES
+
+    if exempt is None:
+        exempt = SECRET_SOURCES
+    secrets = resolver(config.repo_root, compose_file, env).get("secrets") or {}
+    problems = []
+    for name, spec in sorted(secrets.items()):
+        if not allow_file and isinstance(spec, dict) and spec.get("file"):
+            problems.append(
+                f"secret {name}: it is read from a file in the repository; a rendered host keeps "
+                "credentials in credentials.yaml, so source it from `environment: NAME` instead"
+            )
+            continue
+        source = spec.get("environment") if isinstance(spec, dict) else None
+        if not source or source in exempt or source in env:
+            continue
+        problems.append(
+            f"secret {name}: its source variable {source} is not defined, so `docker compose up` "
+            f"refuses to start; define {source} (add it to credentials.yaml, or the env's settings; "
+            "empty is allowed for an optional secret), or let dk define it"
         )
     return problems
 

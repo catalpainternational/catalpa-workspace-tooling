@@ -125,7 +125,7 @@ hand along the lines of section 3.
   Existing droplets aren't touched. If the project's Zabbix items are **passive** ("Zabbix agent",
   not "Zabbix agent (active)"), the server can't reach port 10050 through it: check before
   creating a compose host, or set `digitalocean.firewall` in `info.yaml` (`false`, or
-  `{out_tcp: [...]}` for more outbound ports).
+  `{out_tcp: [...]}` for more outbound ports). Every rule and what it is for: [FIREWALL.md](FIREWALL.md).
 - **The Spaces write key dk creates is `<bucket>-<env>-write`** (was `<bucket>-write`). Existing
   keys and credentials are left alone.
 - **`docker/credentials.yaml`** (project level, beside `envs/`) is new and optional. Rendered hosts
@@ -138,7 +138,62 @@ hand along the lines of section 3.
   the feature. See [FCOS.md](FCOS.md) (Principles).
 - **`dk <env> restore`** restores the database and the media together, with one confirmation.
 
-## 6. Check
+## 6. Optional: commit a compose host's files (`render: true`)
+
+A compose env can keep its host files (backup units and timers, the Zabbix agent, storage
+directories) in the repository, as a quadlet env does. It is opt-in per env; an env without the key
+works as before.
+
+```yaml
+# docker/envs/prod/info.yaml
+render: true
+monitoring: zabbix                  # only if the host runs the Zabbix agent
+env:
+  zabbix_docker_group_gid: "988"    # with monitoring, on a host `host create` did not build:
+                                    # `getent group docker` on the host
+```
+
+A host `dk <env> host create` builds from now on has docker group **900** (recorded as
+`docker_group_gid` in `info.yaml`), and the render uses that when `zabbix_docker_group_gid` is not set. An
+existing host keeps the ID it has, so keep `zabbix_docker_group_gid` for it
+([ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)).
+
+```bash
+uv run dk prod render        # writes docker/envs/prod/generated/compose/; commit it
+uv run dk prod check         # the committed files match a fresh render
+uv run dk prod diff          # read-only: what differs on the host (secret lines are redacted)
+uv run dk prod secrets push  # writes the root-only *.secret.env files from credentials.yaml
+uv run dk prod apply         # installs what differs; restarts only the agent and changed timers
+```
+
+What to know before the first `apply` on a host that already runs backups or the agent:
+
+- **Run `diff` first.** The first `apply` replaces what `install-systemd` and `zabbix install` wrote. Expect
+  every backup unit to differ (they read a second, pushed env file), the env files to lose their
+  credentials (those move to `*.secret.env`), and the bundled backup script, and with it the restic
+  image default, to be the current one. The Zabbix env file is replaced whole: a key
+  only the host has shows in `diff` as a line to be removed. Move any you need into `info.yaml` under
+  `env:` as `ZBX_*` keys before the first `apply`.
+- **The Zabbix agent changes on the first `apply`, and restarts.** The old unit ran it `--privileged` as root
+  with the Docker socket and a floating image. The rendered one runs it as the zabbix user with no
+  capabilities and no socket, from `zabbix/zabbix-agent2:alpine-7.0.32`, beside a read-only Docker API
+  proxy and an hourly backup-status timer ([ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)). `apply` installs
+  the new unit, starts the proxy, enables the timer and restarts the agent once (a few seconds without
+  checks; active checks catch up). Expect: `pgbackrest.info` / `restic.snapshots` values up to an hour
+  old, and empty until the timer's first run (about 30 seconds after `apply`); a Zabbix agent version
+  moving from `alpine-latest` to 7.0.32; items that used `/proc` or `/sys` mounted at `/host/*` changing
+  nothing under `--pid=host`. If a custom item of the project ran `chroot /host/root docker …`, it
+  stops working (no root, no socket): move it to the status timer or keep that env off `render`.
+- **Push the secrets before `apply`.** `apply` replaces the old env files, which hold the stanza and the
+  restic credentials today. `secrets push` doesn't change a running unit.
+- **Refused on such an env:** `install-systemd`, `db init --install-systemd`, `db init`, `zabbix install`.
+  The message names what to run instead (`render`, `apply`, `secrets push`; for a new host, then `dk <env>`
+  and `db configure stanza-create`). `storage ensure` only attaches and mounts DigitalOcean volumes.
+- **`apply` never touches the application's containers.** Deploying is still a bare `dk <env>`.
+- **No dk on the host side:** the render directory has an `install.sh` and a README, so a host can be
+  set up without dk ([HANDOVER.md](HANDOVER.md)).
+
+## 7. Check
 
 ```bash
 uv run dk dev                          # starts as before

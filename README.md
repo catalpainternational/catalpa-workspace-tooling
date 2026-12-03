@@ -208,11 +208,11 @@ Create a [personal access token](https://docs.digitalocean.com/reference/api/cre
 | `dk digoc droplets create`, `dk <env> host create`                        | above, plus `droplet:create`, **`project:update`** (assign droplet to project after create; doctl `--project-id` uses a second API call), **`ssh_key:read`** (lists keys via `GET /v2/account/keys` — not `account:read`) |
 | `dk <env> host create` with `storage.volumes.*.digitalocean` in info.yaml (compose) | above, plus `block_storage:read`, `block_storage:create` (create volume), **`block_storage_action:create`** (attach/detach; not `block_storage:update`)                                                                   |
 | `dk <env> host create` for a rendered host (`runtime: quadlet`; its `storage.data_volume`) | above, plus `block_storage:read` (find a kept volume), `block_storage:create` (a new one), `project:update` (assign the new volume to the project too). The volume is attached by `droplet create` itself, not a separate attach action: a 403 there names the scope it wants |
-| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins`)       | above, plus `domain:read`                                                                                                                                                                                                 |
+| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins` / `dns_origins`) | above, plus `domain:read`                                                                                                                                                                                                 |
 | `dk <env> host create` (DNS sync after droplet create)                    | above, plus `domain:write` (or granular domain record create/update)                                                                                                                                                      |
 | `dk <env> host create` (the droplet's cloud firewall `dk-<droplet>`)  | above, plus `firewall:read`, `firewall:create`, `firewall:update` (add a droplet to an existing one); none with `digitalocean.firewall: false` |
 | `dk <env> host destroy`                                                   | above, plus `droplet:delete`, `droplet:update` (the shutdown action before the delete), `block_storage:delete`, `block_storage_action:create` (detach), domain record delete (`domain:write`, or the granular delete scope), and `firewall:read` + `firewall:delete` for the droplet's `dk-<droplet>` firewall (without them it's left, with a note) |
-| `dk <env> bkp_db` / `bkp_files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
+| `dk <env> db` / `files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
 
 `droplet:read`, `droplet:create`, and domain/spaces scopes require companion read scopes (`regions:read`, `sizes:read`, `actions:read`, `image:read`, etc.); the [custom scopes picker](https://cloud.digitalocean.com/account/api/tokens) adds these when you select those scopes. See [Scopes for API tokens](https://docs.digitalocean.com/reference/api/scopes/) for the full list.
 
@@ -280,7 +280,7 @@ Topic guides (run `dk <env> …` from the application repo root):
 
 | Topic                                  | Guide                                        |
 | -------------------------------------- | -------------------------------------------- |
-| pgBackRest (S3, `bkp_db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
+| pgBackRest (S3, `db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
 | Restic (media files, `bkp_files`)      | [README_RESTIC.md](README_RESTIC.md)         |
 | Closed-DC Garage backup (`dc-backup`)  | [README_DC_BACKUP.md](README_DC_BACKUP.md)   |
 | Systemd timers on deploy hosts         | [README_SYSTEMD.md](README_SYSTEMD.md)       |
@@ -316,6 +316,15 @@ redirect_origins:
 ```
 
 Nested `env.redirect_origins` is used only when the top-level field is empty.
+
+### `dns_origins` in `info.yaml`
+
+Optional **`dns_origins`** (hostname, URL, YAML list, or a comma/space-separated string) lists extra names dk keeps DigitalOcean A records for, when the stack serves them through its own env origins rather than `site_origin` (an admin or dashboard origin, say). They are created by `host create` / `dk <env> host --sync-dns`, verified by `dk <env> host`, and removed by `host destroy`, together with `site_origin` and `redirect_origins`. The key is **only about DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses. Nested `env.dns_origins` is used only when the top-level field is empty.
+
+```yaml
+site_origin: https://example.org
+dns_origins: [admin.example.org, stats.example.org]
+```
 
 ### Local dev HTTPS proxy (`local_proxy` in `info.yaml`)
 
@@ -367,13 +376,15 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                           | Onboard a **consumer** repo: install, `tooling.yaml`, first local run, first droplet and deploy |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md)                 | Config map, env precedence, partial `host create` / DNS                                         |
+| [docs/FIREWALL.md](docs/FIREWALL.md)                     | The droplet firewall `host create` adds: each rule, what it is for, how to change it            |
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |
 | [docs/TYPER_MIGRATION.md](docs/TYPER_MIGRATION.md)       | Typer migration audit and low-risk refactor targets                                             |
-| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `bkp_db`                                           |
+| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `db`                                           |
 | [README_RESTIC.md](README_RESTIC.md)                     | `restic_*` credentials, `bkp_files`                                                             |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)               | `DOCKER_ADD_HOST` / `DC_BACKUP_CA_FILE`, `dc_backup_docker_host`, `dk dc-backup`                |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                   | `ops.systemd_units`, `install-systemd` on deploy hosts                                          |
+| [docs/HANDOVER.md](docs/HANDOVER.md)                     | What works without dk when a project is handed over; `render: true` host files and `install.sh` |
 | [ZABBIX_README.md](ZABBIX_README.md)                     | `dk <env> zabbix`, UserParameters                                                               |
 
 New application repos: start with [QUICKSTART.md](QUICKSTART.md). Fixtures under `tests/fixtures/` remain the machine-checked examples. A full `CONFIG_REFERENCE.md` is still planned. Add [Cursor agent guardrails](docs/AGENTS_AND_SECRETS.md) when onboarding a new repo.

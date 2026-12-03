@@ -15,6 +15,7 @@ from catalpa_tooling.fcos.render import (
     Render,
     RenderError,
     compare_render,
+    declared_secret_problems,
     generated_dir,
     render_env,
     required_secret_problems,
@@ -204,8 +205,19 @@ def _check(config: ProjectConfig, env_name: str, render: Render, *, strict: bool
             print(f"  - {p}", file=sys.stderr)
         if strict:
             rc = 1
+    if Path(render.compose_file).is_file():
+        declared = declared_secret_problems(config, render.compose_file, render.env, allow_file=False)
+        if declared:
+            print("compose secrets without a usable source:", file=sys.stderr)
+            for p in declared:
+                print(f"  - {p}", file=sys.stderr)
+            rc = 1
     if rc == 0 and strict:
-        print(f"{rel}: matches a fresh render; every credential is required.", file=sys.stderr)
+        print(
+            f"{rel}: matches a fresh render; every credential is required and every declared "
+            "secret has a source.",
+            file=sys.stderr,
+        )
     return rc
 
 
@@ -574,7 +586,7 @@ def _provision(ns, config, env_name, c, target, *, dry_run: bool) -> int:
         user_units, system_units = h.stack_units(c)
         print(
             f"dry-run: on {target.address}: check the files match, push "
-            f"{len(c.manifest.get('secrets') or {})} secrets and "
+            f"{len(c.manifest.get('secrets') or {}) + len(c.manifest.get('composed_secrets') or {})} secrets and "
             f"{len(c.manifest.get('system_secrets') or {})} system secrets, pull the images"
             + (
                 f" ({'stored login' if c.manifest.get('auto_update') else 'a login for this pull only'}: "

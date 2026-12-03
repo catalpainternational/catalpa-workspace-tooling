@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -1025,13 +1026,36 @@ def cmd_env_host(
     if sync_dns:
         from catalpa_tooling.doctl_domains import sync_host_dns
 
-        return sync_host_dns(
+        rc = sync_host_dns(
             config,
             info,
             droplet_ip=ip,
             context=context,
             dry_run=dry_run,
         )
+        if rc == 0 and rendered:
+            # The other half of what `host create --no-dns` left for later.
+            from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+            _docker_host_ip_replaced(info_path, ip, dry_run=dry_run)
+            from catalpa_tooling.ssh_known_hosts import alias_known_host, ssh_host_from_docker_host
+
+            name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
+            if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+                if dry_run:
+                    print(f"dry-run: would give {name!r} the SSH host key of {ip}", file=sys.stderr)
+                else:
+                    # The name now reaches this droplet: it gets the droplet's keys (a no-op when
+                    # `host create` already registered them; skipped when docker_host names an IP).
+                    from catalpa_tooling.fcos.host import Host
+
+                    if alias_known_host(name, ip, port=Host(ip).port) != 0:
+                        print(
+                            f"couldn't copy {ip}'s host key to {name!r}; if ssh to {name} reports a "
+                            f"changed key, check it's {ip}'s and run `ssh-keygen -R {name}`.",
+                            file=sys.stderr,
+                        )
+        return rc
 
     if verify_dns and not write:
         dns_rc = _run_host_dns_checks(
@@ -1247,6 +1271,10 @@ def cmd_env_host_create(
     )
     if rc != 0 or dry_run:
         return rc
+    if not existed:
+        # Only a droplet this run built has the bundled cloud-config's docker group: one it reused
+        # keeps whatever ID it has, so an older host never gets the marker.
+        record_docker_group_gid(config.deploy_envs_dir / env_name / "info.yaml")
     return _finish_host_provisioning(
         overridden,
         env_name,
@@ -1254,6 +1282,24 @@ def cmd_env_host_create(
         dry_run=False,
         new_droplet=not existed,
     )
+
+
+def record_docker_group_gid(info_path: Path, gid: int | None = None) -> None:
+    """Set ``docker_group_gid`` in ``info.yaml`` (the ID the cloud-config gave the new host's
+    ``docker`` group), keeping the file's comments. A compose render reads it instead of
+    ``env.zabbix_docker_group_gid``, which still wins when set."""
+    import re
+
+    from catalpa_tooling.cloud_config.render import DOCKER_GROUP_GID
+
+    line = f"docker_group_gid: {DOCKER_GROUP_GID if gid is None else gid}"
+    text = info_path.read_text(encoding="utf-8")
+    new, n = re.subn(r"(?m)^docker_group_gid:.*$", line, text, count=1)
+    if n == 0:
+        new = text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+    if new != text:
+        info_path.write_text(new, encoding="utf-8")
+    print(f"Recorded {line} in {info_path}: a compose render uses it as the host's docker group.", file=sys.stderr)
 
 
 def _with_do_overrides(

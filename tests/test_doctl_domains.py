@@ -405,6 +405,73 @@ def test_sync_host_dns_dry_run(
     assert str(DEFAULT_DNS_TTL) in err
 
 
+def test_sync_host_dns_and_verify_include_dns_origins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    upserts: list[str] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains._upsert_a_record",
+        lambda target, ip, *, context, dry_run, ttl: upserts.append(target.hostname),
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda *a, **k: None)
+    info = {"site_origin": "https://example.org", "dns_origins": ["admin.example.org", "stats.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert upserts == ["example.org", "admin.example.org", "stats.example.org"]
+    # verify reports an extra name that points elsewhere
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.resolve_project_id", lambda *_a, **_k: "proj-uuid"
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.list_project_domain_urns", lambda *_a, **_k: {"example.org"})
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.find_a_record",
+        lambda zone, name, *, context: {"id": 1, "type": "A", "name": name,
+                                         "data": "198.51.100.9" if name == "admin" else "203.0.113.5"},
+    )
+    capsys.readouterr()
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert "admin.example.org" in capsys.readouterr().err
+
+
+def test_sync_host_dns_says_what_changes_before_changing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    existing = {"app": {"id": 1, "data": "198.51.100.1", "ttl": 300}, "ok": {"id": 2, "data": "203.0.113.5", "ttl": 300}}
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda zone, name, *, context: existing.get(name))
+    seen_plan_before_upsert: list[bool] = []
+
+    def fake_upsert(target: Any, ip: str, *, context: str | None, dry_run: bool, ttl: int) -> None:
+        seen_plan_before_upsert.append("change A 198.51.100.1 -> 203.0.113.5" in capsys.readouterr().err)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", fake_upsert)
+    info = {"site_origin": ["app.example.org", "ok.example.org", "new.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert seen_plan_before_upsert[0] is True
+
+
+def test_sync_host_dns_plan_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    existing = {"app": {"id": 1, "data": "198.51.100.1"}, "ok": {"id": 2, "data": "203.0.113.5"}}
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda zone, name, *, context: existing.get(name))
+    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", lambda *a, **k: None)
+    info = {"site_origin": ["app.example.org", "ok.example.org", "new.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None, dry_run=True) == 0
+    err = capsys.readouterr().err
+    assert "would be pointed at 203.0.113.5" in err
+    assert "app.example.org: change A 198.51.100.1 -> 203.0.113.5" in err
+    assert "ok.example.org: already -> 203.0.113.5" in err
+    assert "new.example.org: create A -> 203.0.113.5" in err
+
+
 def test_sync_host_dns_includes_redirect_origins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
@@ -419,6 +486,8 @@ def test_sync_host_dns_includes_redirect_origins(
         dry_msgs.append(f"{target.hostname}->{ip}")
 
     monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", fake_upsert)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda *a, **k: None)
     info = {
         "site_origin": "https://example.org",
         "redirect_origins": ["www.example.org", "example.com"],

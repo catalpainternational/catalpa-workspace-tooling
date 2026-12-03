@@ -56,9 +56,29 @@ def ensure_backup_credentials(
     )  # fmt: skip
 
 
+def _render_on(b: ComposeBackend) -> bool:
+    import yaml
+
+    from catalpa_tooling.compose_render.settings import RenderSettingError, render_enabled
+
+    path = b.config.deploy_envs_dir / b.env_name / "info.yaml"
+    try:
+        return render_enabled(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    except (OSError, RenderSettingError):
+        return False
+
+
 def _install_systemd(b: ComposeBackend, ns: argparse.Namespace, *, dry_run: bool, only: str) -> int:
     from catalpa_tooling.systemd_remote_install import cmd_install_systemd_backups
 
+    if _render_on(b):
+        print(
+            f"dk {b.env_name}: `install-systemd` is refused: this env has `render: true`, so the "
+            f"backup units are committed files. Run `dk {b.env_name} render`, commit, then "
+            f"`dk {b.env_name} apply` and `dk {b.env_name} secrets push`.",
+            file=sys.stderr,
+        )
+        return 2
     tail = [flag for flag, on in (("--dry-run", getattr(ns, "dry_run", False)), ("--enable", getattr(ns, "enable", False))) if on]
     return cmd_install_systemd_backups(
         b.config, b.env, str(b.ctx.docker_host), b.env_name, tail,
@@ -85,6 +105,16 @@ def pgbackrest(b: ComposeBackend, sub: str, ns: argparse.Namespace, *, dry_run: 
     )
 
     config, env, compose_file = b.config, b.env, b.ctx.compose_file
+    if sub == "init" and _render_on(b):
+        n = b.env_name
+        print(
+            f"dk {n}: `db init` is refused: this env has `render: true`. A deploy (`dk {n}`) already "
+            "creates the volumes and writes the pgBackRest config on every `up`, so on a new host "
+            f"run, in order: `dk {n} apply`, `dk {n} secrets push`, `dk {n}`, "
+            f"`dk {n} db configure stanza-create`.",
+            file=sys.stderr,
+        )
+        return 2
     if sub in ("init", "configure"):
         img = postgres_image_from_env(env, config=config)
         print(f"Postgres image (volume ops / pgBackRest): {img}", file=sys.stderr)

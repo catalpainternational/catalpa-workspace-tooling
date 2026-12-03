@@ -8,6 +8,7 @@ Golden renders of three synthetic projects shaped like catalpa-site, the Bero fa
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -24,8 +25,10 @@ from catalpa_tooling.fcos.quadlets import (
     qualify_image,
 )
 from catalpa_tooling.fcos.render import (
+    Render,
     RenderError,
     compare_render,
+    declared_secret_problems,
     render_env,
     required_secret_problems,
     write_render,
@@ -102,6 +105,26 @@ def test_render_holds_no_secret_value_and_names_secrets() -> None:
     assert "Secret=django_secret_key,type=env,target=DJANGO_SECRET_KEY" in django
     # Credentials never reach a settings file, which `podman inspect` shows.
     assert "DJANGO_SECRET_KEY" not in render.files["envfiles/django.env"]
+
+
+@needs_compose
+def test_pgbr_start_fast_is_written_only_when_asked_for(monkeypatch) -> None:
+    """`PGBR_START_FAST=y` adds `start-fast=y` to the pgBackRest drop-in (#250); unset, the golden
+    renders (which don't have it) stay byte for byte."""
+    from catalpa_tooling.fcos import render as render_mod
+
+    _config, plain = _render("bero")
+    assert "start-fast" not in plain.files["backup/pgbackrest.conf"]
+    real = render_mod._read_info
+
+    def with_start_fast(config, env_name):
+        info = real(config, env_name)
+        info.setdefault("env", {})["PGBR_START_FAST"] = "y"
+        return info
+
+    monkeypatch.setattr(render_mod, "_read_info", with_start_fast)
+    _config, fast = _render("bero")
+    assert "\nstart-fast=y\n" in fast.files["backup/pgbackrest.conf"]
 
 
 @needs_compose
@@ -379,9 +402,90 @@ def test_backup_repository_settings_are_secrets_not_files() -> None:
     assert not [o for o in options if o.startswith(("repo1-s3-", "repo1-path", "stanza"))]
     assert "archive_command = 'pgbackrest archive-push %p'" in render.files["backup/postgres-archive.conf"]
     restic = render.files["quadlets/bero_shape-restic-files-backup.container"]
-    assert "Secret=restic_write_repository,type=env,target=RESTIC_REPOSITORY" in restic
+    assert "Secret=restic_write_repository,type=mount,target=/run/secrets/restic_repository,mode=0400" in restic
     # restic runs in the range of the services that write the media.
     assert "UIDMap=0:10000:5000" in restic
+
+
+@needs_compose
+def test_restic_secrets_are_files_not_environment() -> None:
+    """#149 Q4: no restic credential reaches the unit's environment, only the files' paths and
+    the (non-secret) region; the manifest lists every secret, the S3 keys as one composed one."""
+    _config, render = _render("bero")
+    unit = render.files["quadlets/bero_shape-restic-files-backup.container"]
+    lines = unit.splitlines()
+    assert "Secret=restic_write_password,type=mount,target=/run/secrets/restic_password,mode=0400" in lines
+    assert "Environment=RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in lines
+    assert "Secret=restic_write_repository,type=mount,target=/run/secrets/restic_repository,mode=0400" in lines
+    assert "Environment=RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository" in lines
+    assert "Secret=restic_write_aws_credentials,type=mount,target=/run/secrets/aws_credentials,mode=0400" in lines
+    assert "Environment=AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws_credentials" in lines
+    env_secrets = [ln for ln in lines if ln.startswith("Secret=") and "type=env" in ln]
+    assert env_secrets == ["Secret=restic_write_s3_default_region,type=env,target=AWS_DEFAULT_REGION"]
+    assert not any("target=RESTIC_" in ln or "AWS_ACCESS_KEY_ID" in ln or "AWS_SECRET_ACCESS_KEY" in ln for ln in lines)
+    manifest = json.loads(render.files["manifest.json"])
+    assert {"restic_write_password", "restic_write_repository", "restic_write_s3_default_region"} <= set(manifest["secrets"])
+    assert "restic_write_s3_access_key_id" not in manifest["secrets"]
+    assert manifest["composed_secrets"] == {
+        "restic_write_aws_credentials": {
+            "format": "aws-credentials",
+            "from": {
+                "aws_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID",
+                "aws_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY",
+            },
+        }
+    }
+    status = render.files["backup/backup-status.sh"]
+    assert "--secret restic_write_aws_credentials,type=mount" in status
+    assert "restic_write_password,type=env" not in status
+
+
+@needs_compose
+def test_restic_without_s3_keys_has_no_composed_secret() -> None:
+    """swlt's restic has a repository and a password and no S3 keys: two files, no credentials file."""
+    _config, render = _render("swlt")
+    unit = render.files["quadlets/swlt-restic-files-backup.container"]
+    assert "type=env" not in unit
+    assert "AWS_SHARED_CREDENTIALS_FILE" not in unit
+    assert "composed_secrets" not in json.loads(render.files["manifest.json"])
+
+
+@needs_compose
+def test_restic_one_s3_key_without_the_other_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    creds = root / "docker" / "envs" / "staging" / "credentials.yaml"
+    creds.write_text("\n".join(ln for ln in creds.read_text().splitlines() if not ln.startswith("restic_write_s3_secret")) + "\n")
+    with pytest.raises(RenderError, match="the S3 keys are one credentials file and need both"):
+        render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+
+
+@needs_compose
+@pytest.mark.parametrize("backups", ["[db, files]", "[files]"])
+def test_restic_monitoring_does_not_depend_on_the_region_credential(tmp_path: Path, backups: str) -> None:
+    """With monitoring on and no `restic_write_s3_default_region` (nothing left in `plan.restic`
+    that is a type=env secret), restic is still monitored: UserParameter and alias, the monitor
+    directory mount and its tmpfiles entry, next to the status script that writes there."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    env_dir = root / "docker" / "envs" / "staging"
+    creds = env_dir / "credentials.yaml"
+    lines = [ln for ln in creds.read_text().splitlines() if not ln.startswith("restic_write_s3_default_region")]
+    if backups == "[files]":
+        lines = [ln for ln in lines if not ln.startswith("pgbr_s3_write")]
+    creds.write_text("\n".join(lines) + "\n")
+    info = env_dir / "info.yaml"
+    info.write_text(info.read_text().replace("backups: [db, files]", f"backups: {backups}"))
+    render = render_env(load_project_config(root), "staging", adapter=_fake_adapter())
+    files = render.files
+    params = files["monitoring/zabbix-userparams.conf"]
+    assert "restic.snapshots" in params
+    assert "Alias=backup.status.restic.mtime:vfs.file.time[/var/lib/bero_shape-monitor/restic-snapshots.json,modify]" in params
+    assert ("pgbackrest.info" in params) == (backups == "[db, files]")
+    assert "Volume=/var/lib/bero_shape-monitor:/var/lib/bero_shape-monitor:ro" in files["quadlets/zabbix-agent2.container"]
+    assert "/var/lib/bero_shape-monitor" in files["monitoring/tmpfiles.conf"]
+    assert "backup/backup-status.sh" in files
+    assert "type=env" not in files["quadlets/bero_shape-restic-files-backup.container"]
 
 
 @needs_compose
@@ -394,7 +498,19 @@ def test_restic_makes_a_private_label_shared() -> None:
 def test_zabbix_psk_becomes_system_secrets_and_metadata_tokens() -> None:
     _config, render = _render("bero")
     agent = render.files["quadlets/zabbix-agent2.container"]
-    assert "Secret=zbx_tlspsk,type=env,target=ZBX_TLSPSK" in agent
+    # The PSK is a mounted file for uid 1997, never an env variable (#149, Q3).
+    assert (
+        "Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400\n" in agent
+    )
+    assert "Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk\n" in agent
+    assert "target=ZBX_TLSPSK\n" not in agent and "target=ZBX_TLSPSK," not in agent
+    assert not [ln for ln in agent.splitlines() if ln.startswith("Secret=zbx_tlspsk,type=env")]
+    # The identity isn't the PSK; it stays an env secret (its value is encrypted at render time).
+    assert "Secret=zbx_tlspskidentity,type=env,target=ZBX_TLSPSKIDENTITY" in agent
+    import json
+
+    manifest = json.loads(render.files["manifest.json"])
+    assert manifest["system_secrets"]["zbx_tlspsk"] == "ZBX_TLSPSK"
     assert "Environment=ZBX_TLSCONNECT=psk" in agent
     assert "Environment=ZBX_HOSTNAME=bero-staging.example" in agent
     assert "Environment=ZBX_METADATA=docker app" in agent
@@ -418,6 +534,21 @@ def test_status_file_age_keys_only_for_configured_backups() -> None:
     only_db = userparams(("pgbackrest",))
     assert "restic" not in only_db and "pgbackrest.info" in only_db
     assert userparams(()) == ""
+
+
+def test_a_user_set_tlspskfile_next_to_a_credential_psk_is_refused() -> None:
+    import pytest
+
+    from catalpa_tooling.fcos.monitoring import monitoring_files
+    from catalpa_tooling.fcos.settings import FcosSettings
+
+    kw = dict(settings=FcosSettings(), header="", project="p", config_dir="/etc/p",
+              userparams_file="99-p.conf", hostname="h", backups=())  # fmt: skip
+    psk = {"ZBX_TLSPSK": "@@dk-secret:zbx_tlspsk@@", "ZBX_TLSPSKIDENTITY": "@@dk-secret:zbx_tlspskidentity@@"}
+    with pytest.raises(ValueError, match="ZBX_TLSPSKFILE"):
+        monitoring_files(zbx_env={**psk, "ZBX_TLSPSKFILE": "/x"}, **kw)
+    ok = monitoring_files(zbx_env=psk, **kw).files["quadlets/zabbix-agent2.container"]
+    assert ok.count("ZBX_TLSPSKFILE") == 1 and "gid=1995,mode=0400" in ok
 
 
 def test_zabbix_template_keys_match_the_rendered_aliases() -> None:
@@ -600,3 +731,204 @@ def test_runtime_decides_how_a_host_is_set_up() -> None:
             runtime_of({"runtime": "quadlet", key: "x"})
     with pytest.raises(FcosConfigError, match="add `runtime: quadlet`"):
         runtime_of({"fcos": {"user": "deploy"}})
+
+
+# --- declared compose secrets (#149 slice 5) ---------------------------------------------------
+
+
+def _declared(secrets: dict, env: dict[str, str]) -> list[str]:
+    config = load_project_config(FIXTURES / "site")
+    return declared_secret_problems(
+        config, "compose.yml", env, resolver=lambda _root, _file, _env: {"secrets": secrets}
+    )
+
+
+def test_declared_secret_unset_is_refused_with_what_to_do() -> None:
+    (problem,) = _declared({"tok": {"environment": "TOK_SRC"}}, {"OTHER": "x"})
+    assert problem.startswith("secret tok: its source variable TOK_SRC is not defined")
+    assert "define TOK_SRC" in problem and "let dk define it" in problem
+
+
+def test_declared_secret_empty_or_defined_is_accepted() -> None:
+    secrets = {"a": {"environment": "A_SRC"}, "b": {"environment": "B_SRC"}}
+    assert _declared(secrets, {"A_SRC": "", "B_SRC": SECRET_MARK.format(key="B_SRC")}) == []
+
+
+def test_file_sourced_secret_is_ignored() -> None:
+    assert _declared({"f": {"file": "./nowhere"}}, {}) == []
+
+
+def test_file_sourced_secret_is_refused_on_a_rendered_host() -> None:
+    config = load_project_config(FIXTURES / "site")
+    (problem,) = declared_secret_problems(
+        config,
+        "compose.yml",
+        {},
+        resolver=lambda *_a: {"secrets": {"f": {"file": "./nowhere"}}},
+        allow_file=False,
+    )
+    assert problem.startswith("secret f: it is read from a file in the repository")
+    assert "environment: NAME" in problem
+
+
+def test_check_reports_an_unset_declared_secret(monkeypatch, capsys) -> None:
+    from catalpa_tooling.fcos import cli
+
+    config = load_project_config(FIXTURES / "site")
+    compose = FIXTURES / "site" / "compose.yml"
+    render = Render(files={}, compose_file=str(compose), env={"A": SECRET_MARK.format(key="A"), "OFF": ""})
+    secrets = {
+        "ok": {"environment": "A"},
+        "off": {"environment": "OFF"},
+        "missing": {"environment": "NOPE"},
+        "filed": {"file": "./x"},
+    }
+    real = cli.declared_secret_problems
+    monkeypatch.setattr(
+        cli,
+        "declared_secret_problems",
+        lambda cfg, f, e, **kw: real(cfg, f, e, resolver=lambda *_a: {"secrets": secrets}, **kw),
+    )
+    monkeypatch.setattr(cli, "compare_render", lambda *a: [])
+    monkeypatch.setattr(cli, "required_secret_problems", lambda *a, **k: [])
+    assert cli._check(config, "staging", render, strict=True) == 1
+    err = capsys.readouterr().err
+    assert "secret missing: its source variable NOPE is not defined" in err
+    assert "secret filed: it is read from a file" in err
+    assert "secret ok" not in err and "secret off" not in err
+
+
+def test_no_secrets_declared_adds_no_problems() -> None:
+    config = load_project_config(FIXTURES / "site")
+    assert declared_secret_problems(config, "compose.yml", {}, resolver=lambda *a: {"services": {}}) == []
+
+
+def test_pgbackrest_sources_are_dks_to_define() -> None:
+    secrets = {"k": {"environment": "PGBR_S3_WRITE_KEY"}, "s": {"environment": "PGBR_S3_WRITE_SECRET"}}
+    assert _declared(secrets, {}) == []
+
+
+@needs_compose
+def test_old_style_check_still_works_next_to_declared_secrets(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    shutil.copytree(FIXTURES / "site", root, ignore=shutil.ignore_patterns("expected"))
+    compose = root / "compose.yml"
+    text = compose.read_text(encoding="utf-8").replace(
+        "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}", "${POSTGRES_PASSWORD:-}"
+    )
+    compose.write_text(text, encoding="utf-8")
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter(_ENTRYPOINTS["site"]))
+    assert [p.split(":", 1)[0] for p in required_secret_problems(config, render)] == ["POSTGRES_PASSWORD"]
+    assert declared_secret_problems(config, render.compose_file, render.env) == []
+
+
+# --- compose secrets as mounts (#149 slice Q1) -------------------------------------------------
+
+
+def _with_secrets(svc_secrets: list, top: dict, **kw):
+    resolved = _resolved({"web": {"image": "ghcr.io/x/web:1", "secrets": svc_secrets}})
+    resolved["secrets"] = top
+    return quadlets_from_compose(resolved, _inputs(**kw))
+
+
+def _web_unit(q) -> str:
+    return q.files["quadlets/web.container"]
+
+
+def test_short_form_secret_is_a_mount_named_after_the_credential() -> None:
+    q = _with_secrets(
+        [{"source": "db_password", "target": "/run/secrets/db_password"}],
+        {"db_password": {"name": "p_db_password", "environment": "DB_PASSWORD"}},
+        credentials=frozenset({"DB_PASSWORD"}),
+    )
+    assert "Secret=db_password,type=mount,target=/run/secrets/db_password\n" in _web_unit(q)
+    assert q.manifest["secrets"] == {"db_password": "DB_PASSWORD"}
+    assert "type=env" not in _web_unit(q)
+
+
+def test_long_form_options_and_relative_target() -> None:
+    q = _with_secrets(
+        [{"source": "k", "target": "key_file", "uid": "999", "gid": "999", "mode": "0400"}],
+        {"k": {"name": "p_k", "environment": "API_KEY"}},
+        credentials=frozenset({"API_KEY"}),
+    )
+    assert "Secret=api_key,type=mount,target=/run/secrets/key_file,uid=999,gid=999,mode=0400\n" in _web_unit(q)
+
+
+def test_mode_given_as_a_number_is_written_in_octal() -> None:
+    q = _with_secrets(
+        [{"source": "k", "target": "/x/k", "mode": 0o440}],
+        {"k": {"environment": "API_KEY"}},
+        credentials=frozenset({"API_KEY"}),
+    )
+    assert "target=/x/k,mode=0440" in _web_unit(q)
+
+
+def test_credential_as_env_and_mount_is_one_podman_secret() -> None:
+    resolved = _resolved(
+        {
+            "web": {
+                "image": "ghcr.io/x/web:1",
+                "environment": {"API_KEY": SECRET_MARK.format(key="API_KEY")},
+                "secrets": [{"source": "k", "target": "/run/secrets/k"}],
+            }
+        }
+    )
+    resolved["secrets"] = {"k": {"environment": "API_KEY"}}
+    q = quadlets_from_compose(resolved, _inputs(credentials=frozenset({"API_KEY"})))
+    unit = _web_unit(q)
+    assert "Secret=api_key,type=env,target=API_KEY" in unit
+    assert "Secret=api_key,type=mount,target=/run/secrets/k" in unit
+    assert unit.index("type=env") < unit.index("type=mount")
+    assert q.manifest["secrets"] == {"api_key": "API_KEY"}
+
+
+def test_task_unit_gets_the_mounts_too() -> None:
+    resolved = _resolved({"web": {"image": "ghcr.io/x/web:1", "secrets": [{"source": "k", "target": "/run/secrets/k"}]}})
+    resolved["secrets"] = {"k": {"environment": "API_KEY"}}
+    q = quadlets_from_compose(resolved, _inputs(web="web", credentials=frozenset({"API_KEY"})))
+    assert "type=mount,target=/run/secrets/k" in q.files["quadlets/web-task.container"]
+
+
+def test_optional_secret_defined_empty_is_not_mounted() -> None:
+    q = _with_secrets(
+        [{"source": "o", "target": "/run/secrets/o"}],
+        {"o": {"environment": "OPT_SRC"}},
+        compose_env={"OPT_SRC": ""},
+    )
+    assert "type=mount" not in _web_unit(q)
+    assert q.manifest["secrets"] == {}
+
+
+@pytest.mark.parametrize(
+    ("top", "env", "message"),
+    [
+        ({"f": {"file": "/repo/secret.txt"}}, {}, "read from a file in the repository"),
+        ({"f": {"environment": "NOPE"}}, {}, "neither a credential"),
+        ({"f": {"environment": "VALUED"}}, {"VALUED": "x"}, "has a value in info.yaml"),
+        ({"f": {"external": True}}, {}, "no `environment:` source"),
+    ],
+)
+def test_secret_sources_that_are_refused(top: dict, env: dict, message: str) -> None:
+    with pytest.raises(ComposeNotSupported, match=message):
+        _with_secrets([{"source": "f", "target": "/run/secrets/f"}], top, compose_env=env)
+
+
+def test_two_secrets_at_one_target_are_refused() -> None:
+    with pytest.raises(ComposeNotSupported, match="two secrets are mounted at /run/secrets/x"):
+        _with_secrets(
+            [{"source": "a", "target": "x"}, {"source": "b", "target": "/run/secrets/x"}],
+            {"a": {"environment": "A"}, "b": {"environment": "B"}},
+            credentials=frozenset({"A", "B"}),
+        )
+
+
+def test_no_secrets_leaves_the_units_as_they_were() -> None:
+    plain = quadlets_from_compose(_resolved({"web": {"image": "ghcr.io/x/web:1"}}), _inputs())
+    with_keys = quadlets_from_compose(
+        _resolved({"web": {"image": "ghcr.io/x/web:1"}}),
+        _inputs(credentials=frozenset({"A"}), compose_env={"A": "m"}),
+    )
+    assert plain.files == with_keys.files
+    assert "Secret=" not in _web_unit(plain)

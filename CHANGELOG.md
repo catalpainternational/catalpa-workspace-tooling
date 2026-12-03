@@ -16,6 +16,191 @@
     (docs/examples/shared-host/EVIDENCE.md).
 - `dk <env> host ignition` and `dk host … ignition` run Butane without SELinux relabelling,
   so they work on a Fedora workstation (the mount was unreadable there).
+- **Quadlet Zabbix agent reads its PSK from a file (#149, slice Q3).** The `zbx_tlspsk` system secret is
+  mounted as `/run/secrets/zbx_tlspsk` (`uid=1997,gid=1995,mode=0400`) and the unit sets
+  `ZBX_TLSPSKFILE`, instead of a `type=env` secret that `/proc/<pid>/environ` showed (for the credential form; a literal `ZBX_TLSPSK` in `info.yaml` `env:` is still an `Environment=` line, so keep the PSK in `credentials.yaml`). Setting `ZBX_TLSPSKFILE` yourself next to a credential PSK fails the render. The identity stays an
+  env secret; `system_secrets` is unchanged. Hosts running the old unit: `apply` rewrites it and restarts the
+  agent, no secret change needed. Untested on a real host.
+- **restic on quadlet (Fedora CoreOS) hosts gets its secrets as files, not environment variables (#149, slice
+  Q4).** The backup unit, `backup-status.sh` and read mode's restore container mount the repository password
+  and repository (`RESTIC_PASSWORD_FILE`, `RESTIC_REPOSITORY_FILE`) and an AWS credentials file for the S3 keys
+  (`AWS_SHARED_CREDENTIALS_FILE`), `mode=0400`; only the region stays a variable. The credentials file is a
+  *derived* secret: the manifest's new `composed_secrets` entry says `secrets push` builds it from
+  `restic_write_s3_access_key_id` and `restic_write_s3_secret_access_key`, so rotating either one and pushing
+  refreshes it (the two keys are no longer Podman secrets of their own). Renders without restic are
+  byte-identical. An existing host: `render`, commit, `secrets push`, then `apply`; remove the old
+  `restic_write_s3_*` Podman secrets by hand (`diff` lists them as extra). Untested on a real host.
+- **Every host `dk <env> host create` builds has the same docker group ID, so `zabbix_docker_group_gid` is no longer a per-host value (#272; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).**
+  The bundled cloud-config now runs `groupadd --system --gid 900 docker` before it installs Docker, whose
+  package keeps a `docker` group that already exists (its postinst only creates one when `getent group
+  docker` finds none). Before, the ID was whatever the installer took (987, 988 and 999 on fresh Ubuntu
+  24.04 droplets), and every new host needed `ssh … getent group docker`, an edit and a re-render. When
+  `host create` builds a new droplet it records `docker_group_gid: 900` in `info.yaml`; a compose render
+  with `monitoring: zabbix` uses it when `env.zabbix_docker_group_gid` is not set, so that key becomes
+  optional for such a host. A host `host create` did not build (an older droplet, one it reused, one made by
+  hand) has no `docker_group_gid` and still needs `zabbix_docker_group_gid`; the missing-ID error says which.
+  Nothing changes for an env that sets it: it always wins, and its render is byte-identical. `dk <env> diff`
+  and `apply` on such an env now also ask the host for its `docker` group and print a warning (never a
+  failure) when it isn't the ID the render gives the Docker proxy. Existing droplets keep their ID.
+- **`dk <env> check` on a quadlet env checks compose secrets; `secrets push` explains an empty credential
+  (#149, slice Q2).** `check` runs the compose-host rule (`declared_secret_problems`): a compose secret whose
+  source is neither a credential nor defined in `info.yaml` `env:` (empty is fine), or that reads a `file:`,
+  fails with what to do. `secrets push` on a credential that is present but empty now says to remove it from
+  `credentials.yaml` and define it empty in `info.yaml` `env:` if it is an optional secret that is off.
+  Untested on a real host.
+- **Quadlet (Fedora CoreOS) renders accept compose `secrets:` as file mounts (#149, slice Q1).** A top-level
+  and per-service `secrets: x: {environment: NAME}` becomes `Secret=<name>,type=mount,target=<path>` in the
+  service's unit (and its `-task` one-off), so the app reads the file instead of `/proc/<pid>/environ`.
+  Root-owned 0444 by default; long-form `uid`/`gid`/`mode` are passed through. `file:` sources, and sources
+  that are neither a credential nor defined empty in `info.yaml` `env:`, stop the render; an empty-defined
+  optional secret is not mounted. Credentials that aren't compose secrets stay `type=env`, and renders
+  without `secrets:` are byte-identical. Untested on a real host; see docs/COMPOSE_SECRETS.md.
+
+- **An opted-in project's env without `backups:` is no longer refused (part of #149, slice 1 fix).**
+  Slice 1 defines `PGBR_S3_WRITE_KEY` / `_SECRET` as empty strings for every env of a project that declares
+  the pgBackRest secrets, and the "write credentials but doesn't back up db" check matched them by name, so
+  a dev env sharing the compose file stopped every command. The check now ignores credentials with an empty
+  value; real write credentials without `backups:` are still refused.
+- **`dk <env> up` refuses when a compose `secrets:` source is undefined, on every compose env (part of #149).**
+  The slice 5 probe only reached `check`, which a plain compose env (no `render: true`, like Bero prod)
+  doesn't have. Now `dk <env>`, `dk dev` and `dk <env> up [-d]` run it first, with the env dk really gives
+  compose (decrypted credentials, the pgBackRest defaults, your shell): a `secrets: x: {environment: NAME}`
+  a service uses, with `NAME` unset, stops with exit 1 and the `check` message before any volume, build or
+  container is touched (a real `up` exits 1 too, but leaves the container created and not started). Empty
+  counts as defined, `file:` sources are ignored, and a project with no secrets, or a compose file that
+  doesn't resolve, sees no change. One extra `docker compose config`. Other verbs (`run`, `restart`, `db ...`)
+  aren't checked.
+- **`dk <env> check` verifies compose `secrets:` sources (part of #149, slice 5).**
+  A rendered compose env (`render: true`) whose compose file declares `secrets: x: {environment: NAME}`
+  now fails `check` when `NAME` isn't defined in the settings dk gives compose (the env's credentials, as
+  markers, plus its settings), and says to define it or let dk define it. The existing `${KEY:?}` rule
+  can't see these, because `docker compose config` doesn't refuse for a missing secret source, only `up`
+  does. Empty counts as defined (optional secrets), `file:` sources are ignored, and
+  `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt because dk defines them. A plain Python check of
+  `config --format json`: no daemon, no pulls. A tree with no compose file is skipped.
+- **pgBackRest settings as `PGBACKREST_*` variables on compose, secrets as compose secrets (part of #149, slice 1; [docs/PGBACKREST_ENV.md](docs/PGBACKREST_ENV.md)).**
+  Additive: a project whose compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and
+  `PGBR_S3_WRITE_SECRET` now gets, in the environment `dk <env>` gives compose, the non-secret settings
+  (bucket, region, endpoint, path, stanza, tuning from `info.yaml`, with the defaults the conf volume uses
+  today) as `PGBACKREST_*` for `db` to list as pass-through names. The two S3 credentials are never
+  variables: they are the secrets' source variables (defined empty when the env has no write credentials),
+  so they reach the container only under `/run/secrets`. A setting with no value is left out, because
+  pgBackRest rejects an empty one and a bare pass-through name stays unset. A project that doesn't declare
+  those secrets behaves exactly as before, and `up` still materializes the conf volumes (removed in
+  a later slice). `PGBACKREST_PG1_PATH` is left to the project's compose; `restore_from` is unchanged.
+- **`fetch media` no longer decrypts the environment's credentials just to find the server (#271).**
+  Since 2.0.0b4 a compose env's `dk fetch media` / `native fetch media` (and the deprecated
+  `pull_media`) ran `sops -d` on `credentials.yaml`, so a developer with SSH access but no SOPS key for
+  that env stopped at `<env>: no deploy context`. It now builds the env's settings with a marker per
+  credential key (the key names are plaintext in a SOPS file, as `dk <env> render` already does), which is
+  all it needs to find the host and the media volume. The SSH host key is still registered and a worktree
+  overlay still applies. Commands that need the secrets (`db restore`, `transfer`, ...) still decrypt. If
+  `no deploy context` still happens for `fetch media`, the error now names `--host USER@HOST
+  --compose-project NAME`.
+- **`db configure stanza-create` no longer fails as root on a Postgres image with no `USER postgres` (#269).**
+  pgBackRest refuses to run as root, and the one-off container that ran `stanza-create` (and the two
+  `pgbackrest info` probes that check the stanza's health) took the image's default user, which is root for
+  an image built from the stock `postgres` one. They now run `--user postgres`. Found hand-testing
+  `dev-2.0` on a throwaway host; before this, the manual workaround was the same command with `--user postgres`.
+- **dk no longer assumes a Django project in four places (part of #241, found setting up a Laravel app).**
+  `dk --version` prints the version outside a project instead of a traceback. `dk <env> db restore`
+  starts and runs in the service named by `stack.services.db` (also for `ops.post_db_restore`
+  `db_psql` hooks), not a service literally called `db`. The build-label override only stamps services
+  that have a `build:`, so a role that pulls a public image no longer gets an empty build section.
+  A `pg_restore` that exits 1 only because it ignored errors ("errors ignored on restore") counts as a
+  finished restore, with a warning, so `ops.post_db_restore` runs; any other failure still stops. Still
+  open: `dk <env>` creating volumes the stack doesn't declare (`django_media`, `caddy_data`,
+  `postgres_conf`, `pgbackrest_conf`), and the pgBackRest, `worktree` and `transfer` paths that still use
+  `db` as the service name.
+- **`render: true` on a compose env (tooling 2.0, M7 slice 1; [docs/M7_COMPOSE_RENDER.md](docs/M7_COMPOSE_RENDER.md)).** The
+  env's host-side files are rendered to `docker/envs/<env>/generated/compose/` and compared with
+  `dk <env> check`. So far the render holds only a manifest and the `storage.volumes` section;
+  `diff` and `apply` answer that they aren't built yet, and nothing touches a host. Refused on a
+  `runtime: quadlet` env, whose host is always rendered.
+- **Backup units as committed files on a `render: true` compose env (M7 slice 2).** `render`
+  writes the pgBackRest and restic units, timers, scripts and env files from `backups:` and
+  `ops.systemd_units`; `diff` compares them with the host, `apply` installs what differs
+  (reloads systemd, enables timers, restarts changed timers, never touches app containers), and
+  `secrets push` writes the stanza and restic credentials to root-only `*.secret.env` files the
+  units read. `install-systemd` and `db init --install-systemd` are refused on such an env.
+- **The Zabbix agent as committed files on a `render: true` compose env (M7 slice 3).** With
+  `monitoring: zabbix`, `render` writes the agent's unit, userparameters and the env keys dk
+  owns; `apply` replaces the host's env file with it (a key only the host has is removed, and `diff`
+  shows it; extra `ZBX_*` settings go under `env:`), enables the unit and restarts it when what it
+  reads changed; the TLS PSK goes through `secrets push` into a
+  second env file. Needs `zabbix_docker_group_gid` under `env:` in `info.yaml`. `zabbix install`
+  is refused on such an env. `diff` also redacts `*PSK*` lines of env files.
+- **The Zabbix agent of a rendered compose host is no longer root (#144; [docs/ZABBIX_PRIVILEGES.md](docs/ZABBIX_PRIVILEGES.md)).** On a
+  `render: true` env with `monitoring: zabbix`, the agent runs as the image's zabbix user with
+  `--cap-drop=ALL`, `no-new-privileges`, no Docker socket, no `--privileged`, and a pinned image
+  (`alpine-7.0.32`; no `docker pull` on restart). Docker items go through a read-only HAProxy in front
+  of the socket (GET only, the endpoints the plugin uses); `pgbackrest.info` and `restic.snapshots` keep
+  their keys but read JSON that a root timer writes hourly, with `backup.status.*.mtime` items for the
+  age. On `apply` the agent restarts once, a proxy unit is started and the timer enabled; values of the
+  two backup items are up to an hour old. `zabbix install` on an env without `render` still installs the
+  old privileged unit. See [docs/UPGRADING_2.md](docs/UPGRADING_2.md).
+- **Storage directories on a `render: true` compose env (M7 slice 4a).** `diff` checks each
+  `storage.volumes` path; `apply` creates a missing path-only directory and reports a
+  DigitalOcean-backed path that isn't mounted, without creating it. `storage ensure` then only
+  attaches and mounts DigitalOcean volumes. `db init` is refused with the order to run instead
+  (`apply`, `secrets push`, `dk <env>`, `db configure stanza-create`): a deploy already creates
+  the volumes and writes the pgBackRest config. A failed storage check on `dk <env>` now says to
+  run `apply`.
+- **`secrets push --restart` on a `render: true` compose env (M7).** It restarts the services that read a pushed
+  file (the Zabbix agent; the backup timers read their files on every run). Without it, a rotated PSK
+  reaches the host file but the running agent keeps the old one until `dk <env> zabbix restart`. A
+  rendered `diff` labels an enabled unit `(enable)`, not `(enable timer)`, and the generated README says a
+  unit that reads a missing secret file retries until the file exists.
+- **`apply` removes what a dropped feature leaves (M7).** When a render stops listing a file, including a
+  pushed `*.secret.env` credential file, `apply` removes it (a dropped service is stopped first).
+- **A render can be installed without dk (M7 slice 5).** Beside a `render: true` env's files, `render` writes
+  `install.sh` (installs the units, scripts and directories, installs the Zabbix env file whole, enables the
+  timers and services and restarts the ones whose files changed; `DESTDIR` to look first), a `README.md`
+  listing every file, and a `secrets/*.example` for each secret file. The generated headers no longer
+  refer to dk's internals. New docs: `docs/HANDOVER.md` (what works without dk) and `UPGRADING_2.md`
+  section 6 (turning `render: true` on).
+
+## 2.0.0b6
+
+- **`db restore --file` / `--dumps` refuse a truncated or corrupt dump before dropping anything**
+  (#243). The magic-byte check let a dump with a valid header through, and the restore then
+  emptied the database before `pg_restore` failed. Each archive is now copied into `db` and
+  read through by `pg_restore -f /dev/null` there first (a full read: `--list` reads only the table of contents and misses a dump cut near its end), on compose and rendered hosts alike (and for `dk transfer`);
+  if that fails nothing is dropped. A `pg_restore` failure after the
+  drop now says the database is empty and what to do (restore again, or the pgBackRest restore).
+- **`dns_origins` in `info.yaml`** (#246): extra hostnames dk manages DNS A records for, besides
+  `site_origin` and `redirect_origins`: created by `host create` and `host --sync-dns`, verified by
+  `dk <env> host`, removed by `host destroy`. DNS only: nothing reaches `DOMAIN` or Caddy.
+- **`host create --no-dns`** (#248): everything except the DNS records (an IP `docker_host` still
+  follows the new droplet, a hostname one stays), for pre-building a host without moving live names. `dk <env> host --sync-dns` is the
+  flip: it now lists each record it will create or change before doing so, and for a rendered
+  host also rewrites an IP `docker_host` and gives that name the droplet's host key.
+- **Every `ops.restic.data_volumes` entry is a stack volume on compose hosts** (#185). Before,
+  only the first (primary media) volume was: a project that marked its other file volumes
+  `external: true` failed its first `up` on a new host (Compose refuses a missing external
+  volume), and `dk <env> wipe` left them holding the previous deployment's uploads under a fresh
+  database. `ensure_volumes` now creates all of them, `wipe` removes all of them, and the wipe
+  confirmation lists the volumes it removes. `dk worktree remove --wipe` also removes the
+  `worktree.seed_volumes`. Rendered (quadlet) hosts are unchanged. `fetch media` and `transfer`
+  still carry only the first entry.
+- **`files restore` finds a compose host's snapshots** (#245). On a rendered env with its own
+  `backups:`, `latest` filtered by the new host's fixed name, so a repository a compose host
+  wrote (random container hostnames) matched nothing and `host create` failed after building the
+  host. It now restores this host's latest snapshot, or the latest by path when none carries its
+  name yet, and says so. This is the path of a compose prod moving to a rendered host.
+- **`PGBR_START_FAST=y`** (#250) writes pgBackRest's `start-fast=y`, so a backup forces its
+  checkpoint instead of waiting for the next one (minutes on a quiet database; a host move's
+  final backup is taken with the app stopped). Unset writes nothing: existing renders are
+  unchanged.
+- **`dk <env>` refuses stray options** (#161). An option that belongs nowhere, such as a mistyped
+  `--dryrun` before a passthrough, was silently forwarded to it since #155 instead of exiting 2;
+  it exits 2 again. Options directly after a passthrough's name are still forwarded.
+- **Default S3 bucket names are valid** (#166). A project name with an underscore gave
+  `birth_registration-backups`, which S3, Spaces and Garage reject. Derived defaults are
+  lowercased with `_` as `-` (dots kept, so `foo.bar` still gives `foo.bar-backups`); an explicit
+  `--bucket` or `digitalocean.spaces.bucket` is validated and rejected, never rewritten.
+- **Docs say `db`, not `bkp_db`** (#152), and a runbook for moving a compose prod to a rendered
+  host: `docs/CUTOVER_COMPOSE_TO_FCOS.md`, from a rehearsal on a copy of a real prod's backups.
 
 ## 2.0.0b5
 

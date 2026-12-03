@@ -232,6 +232,48 @@ def test_no_provision_stops_after_dns(site, do) -> None:
     assert names(do["calls"])[-1] == "dns"
 
 
+def test_no_dns_leaves_dns_and_the_known_hosts_name_alone_but_an_ip_docker_host_follows(site, do, capsys) -> None:
+    """The records and a hostname's key alias are the live name's business; an IP docker_host is
+    the env's own address, so its later commands (restore, db check) must reach the new host."""
+    config, info = site
+    info.write_text(info.read_text().replace("deploy@staging.site.example", "deploy@198.51.100.4"))
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    calls = do["calls"]
+    assert "dns" not in names(calls) and "alias" not in names(calls)
+    assert names(calls)[-1] == "provision" and calls[-1] == ("provision", IP, True)
+    assert f"docker_host: ssh://deploy@{IP}/run/user/1001/podman/podman.sock" in info.read_text()
+    err = capsys.readouterr().err
+    assert "--no-dns" in err and "host --sync-dns" in err and IP in err
+
+
+def test_no_dns_keeps_a_hostname_docker_host(site, do) -> None:
+    config, info = site
+    before = info.read_text()
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    assert "dns" not in names(do["calls"]) and "alias" not in names(do["calls"])
+    assert info.read_text() == before
+
+
+def test_no_dns_with_no_provision_stops_after_the_firewall(site, do) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--no-provision", "--no-dns"]) == 0
+    assert names(do["calls"])[-1] == "firewall"
+
+
+def test_dry_run_with_no_dns_says_so_and_changes_nothing(site, do, capsys) -> None:
+    config, info = site
+    before = info.read_text()
+    assert cmd_env_host_create(config, "staging", ["--dry-run", "--no-dns"]) == 0
+    assert names(do["calls"]) == ["create_droplet"] and info.read_text() == before
+    assert "leave the DNS records alone (--no-dns)" in capsys.readouterr().err
+
+
+def test_dry_run_without_no_dns_says_it_would_point_the_records(site, do, capsys) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--dry-run"]) == 0
+    assert "point the DNS records at the new IP" in capsys.readouterr().err
+
+
 def test_docker_host_by_ip_follows_the_new_droplet(site, do) -> None:
     config, info = site
     text = info.read_text().replace("deploy@staging.site.example", "deploy@198.51.100.4")

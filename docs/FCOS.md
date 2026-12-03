@@ -179,8 +179,11 @@ deploys have the same exposure unless the db service sets `init: true`.
 A render never decrypts, so the repository settings can't go into pgBackRest's config as they
 do on compose hosts. Instead, every `pgbr_s3_write_*` key reaches `db` as a Podman secret in
 the variable pgBackRest reads: `PGBACKREST_REPO1_S3_BUCKET`, `PGBACKREST_REPO1_PATH`,
-`PGBACKREST_STANZA`, and so on. Every `restic_write_*` key reaches the restic container as
-`RESTIC_REPOSITORY`, `AWS_ACCESS_KEY_ID`, and so on.
+`PGBACKREST_STANZA`, and so on. restic's secrets are files, not variables (#149 Q4): the password and the
+repository are mounted (`RESTIC_PASSWORD_FILE`, `RESTIC_REPOSITORY_FILE`), and the two S3 keys are
+built by `secrets push` into one AWS credentials file (the Podman secret `restic_write_aws_credentials`,
+`AWS_SHARED_CREDENTIALS_FILE`), so rotating either key is a `secrets push`. Only the region stays a
+variable. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q4-status-built-hand-test-pending).
 
 The generated files therefore hold only tuning:
 
@@ -189,6 +192,17 @@ The generated files therefore hold only tuning:
 - the timers.
 
 No credential is in a file, a volume or `podman inspect`.
+
+That is as far as `type=env` goes: `podman inspect` masks the value, but it is in the container's
+`/proc/<pid>/environ` and in `podman exec … env` (tested on Fedora CoreOS 44, Podman 6.1.4). The way
+out is compose `secrets:` sourced from `environment: NAME`, which the render turns into
+`Secret=<name>,type=mount,target=<path>` lines: the app reads the file (`/run/secrets/<key>`, root-owned
+0444 unless the long form gives `uid`/`gid`/`mode`) and the value is not in its environment. The
+same credential used as a variable and as a file is one Podman secret. An optional secret is absent
+from `credentials.yaml` and defined empty in `info.yaml` `env:`: it is not mounted. A `file:` source,
+or any source that is neither a credential nor defined empty, stops the render. Credentials that
+aren't compose secrets stay `type=env`, as do dk's own (pgBackRest, Zabbix) until slices Q3 and Q5; restic's are files (Q4).
+Status, what is untested on a real host and the plan: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#quadlet-hosts-fedora-coreos) (#149).
 
 - **pgBackRest** runs inside `db`. `<stem>@.service` runs `podman exec … pgbackrest backup
   --type=%i`, started by the listed `-full`/`-incr`/`-diff` timers.
@@ -242,7 +256,9 @@ With `monitoring: zabbix`, the render adds these parts:
 
 The settings use the keys `dk <env> zabbix install` reads (`zbx_*`, `ZBX_*`). `zbx_tlspsk` and
 `zbx_tlspskidentity` become secrets of the system's Podman, listed under `system_secrets` in
-the manifest.
+the manifest. The PSK is mounted into the agent as a file (`/run/secrets/zbx_tlspsk`, uid 1997,
+mode 0400, `ZBX_TLSPSKFILE`), so it isn't in the agent's process environment; the identity stays an
+env secret.
 
 ## The host: host.bu
 
@@ -338,8 +354,8 @@ Backups (`files` is the media backup; #43 renames it `media`):
 | `dk <env> files snapshots \| check \| stats \| init` | a one-off restic container built from that unit's quadlet: same image, ID range, secrets and mounts |
 | `dk <env> db restore [--dry-run] [pgbackrest args]` | as on compose envs: stops the app and `db`, runs `pgbackrest restore --delta` in a one-off container like `db` (its image, ID range, settings, secrets and mounts), then starts the app again if it was running (`db` alone if only `db` was). `db` is healthy only once WAL replay ends, so the app waits for recovery, up to `db`'s start timeout (15 min). On a host provisioned with `--no-start` both stay stopped, so the media can be restored before the app serves anything; `host provision` starts them. Then the `ops.post_db_restore` hooks run, then `ops.post_metabase_db_restore` (its manage commands, then a restart of its `restart_services`: the restore brought back the whole cluster, Metabase's database too), as on compose; a stack left stopped prints the commands to run once it's up. **In read mode** (`restore_from`) the one-off has the read key instead, and replays the source's WAL itself (no connections, no archiving), promotes and stops, because `db`'s own pgBackRest can't reach the source's repository; `--type=…` restores get `--target-action=promote` |
 | `dk <env> restore [--snapshot S] [-- pgBackRest args]` | both of the below in one go: stops the app and `db`, restores the database, then the media, starts them again as found, then runs the `ops.post_db_restore` and `ops.post_metabase_db_restore` hooks. One confirmation. Restores what the env backs up or restores (`backups:` / `restore_from`) |
-| `dk <env> files restore [SNAPSHOT]` | `restic restore SNAPSHOT:/backup/<vol> --target /backup/<vol> --delete` in the backup unit's ID range, so each media directory ends up exactly as in the snapshot, with the right owner. `latest` means the latest from this host (`--host`); in read mode, the latest of the source's snapshots with that path (`--path`), since compose snapshots carry random hostnames. A restored volume the edge also mounts (the media, for Caddy in its own ID range) then gets `chmod -R o+rX`, as this host's app writes its own files: prod on compose writes `2750`/`640`, readable there only because its Caddy is root |
-| `dk <env> db restore --file PATH` / `--dumps` | replaces the app database with a local `pg_dump -Fc` archive (`--dumps`: `paths.fetch_db_dump`): stops the app (not `db`), copies the archive into `db` over SSH and checks its SHA-256, drops and recreates the database and runs `pg_restore` with the compose scripts, starts the app, then runs the `ops.post_db_restore` hooks. `--dumps` restores the Metabase dump too when configured, then runs `post_metabase_db_restore`. The app stops once around all the dumps; if a restore fails it stays stopped (fix the database, then `dk <env> start`), and if it doesn't start again afterwards the command fails. Asks for the env name (as on compose). A plain `db restore` on an env that neither backs up nor restores its database does the same with the configured dumps, fetching them first when missing; with `backups: [db]` or `restore_from` it uses pgBackRest, and refuses when the render has none |
+| `dk <env> files restore [SNAPSHOT]` | `restic restore SNAPSHOT:/backup/<vol> --target /backup/<vol> --delete` in the backup unit's ID range, so each media directory ends up exactly as in the snapshot, with the right owner. `latest` means the latest from this host (`--host`), or by path when the repository has none from this host yet (a compose host wrote it, as when a prod moves here: its snapshots carry random hostnames), which it says; in read mode, the latest of the source's snapshots with that path (`--path`), since compose snapshots carry random hostnames. A restored volume the edge also mounts (the media, for Caddy in its own ID range) then gets `chmod -R o+rX`, as this host's app writes its own files: prod on compose writes `2750`/`640`, readable there only because its Caddy is root |
+| `dk <env> db restore --file PATH` / `--dumps` | replaces the app database with a local `pg_dump -Fc` archive (`--dumps`: `paths.fetch_db_dump`): copies the archive into `db` over SSH and checks its SHA-256, reads all of it there with `pg_restore -f /dev/null` (a truncated or corrupt archive with a valid header is refused here, with nothing dropped; `--list` would read only the table of contents and miss a cut near the end; with `--dumps` every archive is checked before any is restored), then stops the app (not `db`), drops and recreates the database and runs `pg_restore` with the compose scripts, starts the app, then runs the `ops.post_db_restore` hooks. `--dumps` restores the Metabase dump too when configured, then runs `post_metabase_db_restore`. The app stops once around all the dumps; if a restore fails after the drop it stays stopped and the message says the database is now empty (restore again, or run the pgBackRest restore, then `dk <env> start`), and if it doesn't start again afterwards the command fails. Asks for the env name (as on compose). A plain `db restore` on an env that neither backs up nor restores its database does the same with the configured dumps, fetching them first when missing; with `backups: [db]` or `restore_from` it uses pgBackRest, and refuses when the render has none |
 | `dk <env> pull_media [--target DIR]` | deprecated: runs `fetch media` (into `native.fetch_media.dest` unless `--target`) |
 
 The restores ask you to type the env name first, unless you pass dk's `--yes`. Unlike compose's
@@ -430,9 +446,19 @@ dk <env> host create             # then provisions it; on a new volume, restores
    or mounts it) and the Ignition as its user data, without DigitalOcean's metrics agent;
    then puts it behind a cloud firewall, `dk-<droplet>`: SSH, HTTP, HTTPS, HTTP/3 and ping in;
    out, only DNS, HTTP(S), NTP, mail, git over SSH and Zabbix (active checks, all a rendered
-   host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more;
+   host's agent makes). `digitalocean.firewall: false` for none, `{out_tcp: [5432]}` for more (each rule: [FIREWALL.md](FIREWALL.md));
 5. points the env's DNS A records at it, and `docker_host` too when it names an IP (a hostname
-   stays);
+   stays). The records are one per hostname in `site_origin`, `redirect_origins` and
+   `dns_origins` (below). **`--no-dns` skips the records**, so a live name keeps pointing at
+   the old host while the new one is pre-built (`host create --no-start --no-dns`); an IP
+   `docker_host` still follows the droplet (it is this env's own address, no live name), so
+   `restore` and the other commands reach the new host, and a hostname one stays. dk says what it
+   left. The deliberate flip is
+   `dk <env> host --sync-dns`: it prints each record it will create or change (`A old -> new`),
+   then does it (add `--dry-run` to only look), and for a rendered host also points an IP
+   `docker_host` at the droplet and gives that name the droplet's SSH host key. Until then dk's
+   other commands for the env reach the host `docker_host` names; `host provision --host IP`
+   works on the new one by address;
 6. runs `host provision` against the new IP; `--no-provision` stops before it.
 7. **on a new data volume, restores before starting**: from `restore_from`'s backups, or the
    env's own (`backups:`), whatever the repositories hold (a repository with no backup yet is
@@ -442,6 +468,22 @@ dk <env> host create             # then provisions it; on a new volume, restores
    empty would make a cluster its own repository refuses. A reused volume keeps its data and
    gets no restore; `--empty` starts with no data on purpose; `--no-start` restores and stops
    there.
+
+**Names that need records (`dns_origins`).** dk manages A records only for the hostnames in
+`site_origin`, `redirect_origins` and `dns_origins`. A stack that serves more names through its
+own env origins (an admin or a dashboard origin set under `env:`) lists them in `info.yaml`:
+
+```yaml
+dns_origins: [admin.example.test, stats.example.test]   # or "a.example.test, b.example.test"
+```
+
+Hostnames or origin URLs, a YAML list or a comma/space-separated string (nested
+`env.dns_origins` is read only when the top-level key is empty). They are created by
+`host create` and `--sync-dns`, verified by `dk <env> host` (which reports one pointing
+elsewhere), and removed by `host destroy` when they point at the droplet. The key is **only about
+DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses, which come from the stack's own
+origins. Without a record Caddy's certificate request for a name fails (`NXDOMAIN`) and backs
+off; once the record exists, `dk <env> restart caddy` makes it ask again.
 
 `host ignition -o FILE` still compiles the Ignition on its own, for another provider.
 

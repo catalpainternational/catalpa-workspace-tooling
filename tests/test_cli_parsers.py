@@ -373,3 +373,25 @@ def test_dk_unknown_option_without_passthrough_is_still_refused(
         dk_cli._parse_dk(config, ["staging", "info", "--bogus"], build_dk_parser(config))
     assert exc.value.code == 2
     assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["staging", "--bogus", "docker", "ps"],
+        ["staging", "--dryrun", "compose", "up"],
+        ["staging", "host", "--bogus", "create", "--ssh-key", "aa"],
+    ],
+)
+def test_dk_option_not_after_passthrough_name_is_refused(
+    tooling_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, argv: list[str]
+) -> None:
+    """#161: an option that belongs to no level of the line was forwarded to the passthrough."""
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    with pytest.raises(SystemExit) as exc:
+        dk_cli._parse_dk(config, argv, build_dk_parser(config))
+    assert exc.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err

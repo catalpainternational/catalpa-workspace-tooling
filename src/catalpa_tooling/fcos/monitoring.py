@@ -4,8 +4,9 @@ Three parts, tested on fcos-rootless (catalpa-site#1006):
 
 1. **Host metrics.** Zabbix Agent 2 is a root-owned *system* quadlet, so the account can't stop
    its own monitoring. The agent itself runs as the image's zabbix user (uid 1997) with no
-   capabilities and active checks only. The Ubuntu install runs it ``--privileged`` as root
-   with the Docker socket.
+   capabilities and active checks only. A compose host's ``zabbix install`` runs it ``--privileged``
+   as root with the Docker socket; a rendered one (``render: true``) doesn't, see
+   docs/ZABBIX_PRIVILEGES.md.
 2. **Containers.** ``podman-ro-proxy`` (HAProxy) holds the account's Podman socket and passes on
    only read requests to the endpoints the Docker plugin uses.
 3. **Backups.** The agent reads the status files ``backup-status.sh`` writes, with the same item
@@ -13,7 +14,9 @@ Three parts, tested on fcos-rootless (catalpa-site#1006):
 
 Settings come from the same keys as ``dk <env> zabbix install``: ``zbx_*`` at the top of
 info.yaml and ``ZBX_*`` in ``env:``. ``zbx_tlspsk`` / ``zbx_tlspskidentity`` in credentials.yaml
-become secrets of the system (root's) Podman.
+become secrets of the system (root's) Podman. The PSK is mounted as a file (``ZBX_TLSPSKFILE``), so
+it isn't in the agent's process environment; the identity isn't secret in the agent's sense but
+dk can't read it at render time (it is encrypted in credentials.yaml), so it stays an env secret.
 """
 
 from __future__ import annotations
@@ -27,6 +30,10 @@ from catalpa_tooling.fcos.settings import FcosSettings
 #: The zabbix group in the agent image: the only group allowed into the read-only socket's and
 #: status files' directories.
 ZABBIX_GID = 1995
+#: The agent image's zabbix user, which the PSK file is owned by.
+ZABBIX_UID = 1997
+#: Where the PSK is mounted in the agent container (the Podman secret is named after the credential).
+PSK_TARGET = "/run/secrets/zbx_tlspsk"
 PROXY_IMAGE = "docker.io/library/haproxy:3.0-alpine"
 _SECRET_RE = r"@@dk-secret:([A-Za-z_][A-Za-z0-9_]*)@@"
 
@@ -85,10 +92,24 @@ def monitoring_files(
     if keys.get("ZBX_TLSPSK") and keys.get("ZBX_TLSPSKIDENTITY") and not keys.get("ZBX_TLSCONNECT"):
         keys["ZBX_TLSCONNECT"] = "psk"
     ensure_zbx_metadata_tokens(keys, target="app")
+    if "ZBX_TLSPSKFILE" in keys and re.fullmatch(_SECRET_RE, keys.get("ZBX_TLSPSK", "")):
+        raise ValueError(
+            "ZBX_TLSPSKFILE is set, but dk mounts the PSK credential at "
+            f"{PSK_TARGET} and sets it itself: remove ZBX_TLSPSKFILE"
+        )
     env_lines = []
     for key, value in sorted(keys.items()):
         m = re.fullmatch(_SECRET_RE, value)
-        if m:
+        if m and key == "ZBX_TLSPSK":
+            # A file, not an env variable: /proc/<pid>/environ and `podman inspect` can't show it.
+            # The agent runs as uid 1997, so the file is that user's and 0400.
+            name = secret_name(m.group(1))
+            out.system_secrets[name] = m.group(1)
+            env_lines.append(
+                f"Secret={name},type=mount,target={PSK_TARGET},uid={ZABBIX_UID},gid={ZABBIX_GID},mode=0400"
+            )
+            env_lines.append(f"Environment=ZBX_TLSPSKFILE={PSK_TARGET}")
+        elif m:
             out.system_secrets[secret_name(m.group(1))] = m.group(1)
             env_lines.append(f"Secret={secret_name(m.group(1))},type=env,target={key}")
         elif has_secret(value):

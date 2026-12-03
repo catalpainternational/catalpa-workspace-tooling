@@ -127,7 +127,7 @@ uv run dk <env> db restore --file docker/dumps/app.custom   # app DB only
 uv run dk <env> db restore --dumps
 ```
 
-`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#bkp_db-subcommands).
+`db` must already be a **healthy Docker-initialized** volume (wipe/recreate `postgres_data` if a Debian pgBackRest restore already landed). See [README_PGBACKREST.md](README_PGBACKREST.md#db-subcommands).
 
 **Media.** Ansible restic snapshots store host paths (e.g. `/var/www/app/public/media`). `files restore` filters `--path /backup/<volume>` (or `ops.restic.backup_path`), so those snapshots miss, extract under the old prefix, and need a second full-size staging volume — a metadata failure then discards the extract. Copy the live tree instead:
 
@@ -191,7 +191,7 @@ After `host create` or `host --write`, tooling registers the deploy host’s SSH
 | Resume all post-create steps                  | `dk <env> host create`                     | Reuses existing droplet by default.                                             |
 | Droplet in default DO project (e.g. Internal) | Fix token (`project:update`), then create. | Or `doctl projects resources assign <project-uuid> --resource=do:droplet:<id>`. |
 
-**What `dk <env> host` checks (DigitalOcean):** with doctl, the droplet exists, status is `active`, and public IPv4 is available. Lookup is scoped to `digitalocean.project_name` / `project_id` in `tooling.yaml` when set. When `site_origin` and/or `redirect_origins` are set, it verifies (1) DigitalOcean DNS API — A records (or CNAMEs that chain to an apex A) on DO-managed zones must point at the droplet IP; zones must be in the project; hostnames not on DO DNS are skipped with a warning — and (2) **public DNS** via the system resolver (Python stdlib, no `dig`): each hostname must resolve to that IP. `host create` syncs DO A records then runs both checks. `host --write` does not sync or verify DNS.
+**What `dk <env> host` checks (DigitalOcean):** with doctl, the droplet exists, status is `active`, and public IPv4 is available. Lookup is scoped to `digitalocean.project_name` / `project_id` in `tooling.yaml` when set. When `site_origin`, `redirect_origins` and/or `dns_origins` are set, it verifies (1) DigitalOcean DNS API — A records (or CNAMEs that chain to an apex A) on DO-managed zones must point at the droplet IP; zones must be in the project; hostnames not on DO DNS are skipped with a warning — and (2) **public DNS** via the system resolver (Python stdlib, no `dig`): each hostname must resolve to that IP. `host create` syncs DO A records then runs both checks (`host create --no-dns` skips the sync; `dk <env> host --sync-dns` does it later and lists what it changes first). `host --write` does not sync or verify DNS.
 
 **Non-DO or manual host:** `digitalocean.disabled: true` in `info.yaml`; maintain `docker_host` (+ optional `dc_backup_docker_host`) and `site_origin`. `dk <env> host` skips droplet lookup and the DO DNS API; it prints configured hosts and checks public DNS only. `host create` and `host --write` are not available.
 
@@ -236,7 +236,7 @@ Manual check on the host: `docker info --format '{{.LoggingDriver}}'`, `cat /etc
 | ------------------------------------------------------------------------------------------ | -------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                                                             | First local run, droplet create, first deploy      |
 | [README.md](README.md)                                                                     | Completion, DO/GHCR scopes, `site_origin`, storage |
-| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db` / `bkp_db`, S3 keys, `pg1_path`, stanza       |
+| [README_PGBACKREST.md](README_PGBACKREST.md)                                               | `db`, S3 keys, `pg1_path`, stanza       |
 | [README_RESTIC.md](README_RESTIC.md)                                                       | Media file backups                                 |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                                                     | Timers and host env files                          |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)                                                 | Private Garage / CA / `DOCKER_ADD_HOST`            |

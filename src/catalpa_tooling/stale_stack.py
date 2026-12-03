@@ -151,8 +151,9 @@ def label_target_services(
 ) -> tuple[str, ...]:
     """Every service that builds a stack image, derived from the resolved compose config.
 
-    The three stack roles are always included, so a project whose compose cannot be resolved —
+    The three stack roles are the starting point, so a project whose compose cannot be resolved —
     or whose docker is unavailable — gets exactly the previous behaviour rather than an error.
+    When the compose file does resolve, a role without a ``build:`` is left out.
     Anything else that builds the same tag is added, because compose builds that tag once per
     service and the last build owns it: a co-builder without the override silently strips the
     labels off an image dk just stamped (#99).
@@ -167,6 +168,11 @@ def label_target_services(
         return tuple(names)
 
     resolved = _compose_config(config, compose_file, env_add or {})
+    if resolved.get("services"):
+        # A role that only pulls a public image (Laravel's `db: postgres:16`) has no `build:`.
+        # Stamping labels onto it would add a build section with no context, which fails (#241).
+        built = {n for n, spec in resolved["services"].items() if isinstance(spec, dict) and spec.get("build")}
+        names = [n for n in names if n in built]
     shared = _co_builders(resolved, stack_build_services(config))
     for image, builders in shared.items():
         _warn_multiple_builders(image, builders)

@@ -1,0 +1,495 @@
+# Sensitive values off `Config.Env` on compose hosts (design draft)
+
+Status: a design, partly built: which slices are merged, what is decided and how to continue are in
+[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md). The "to confirm" items were run as a spike on
+2026-12-02 (results below; what could not be tested is marked). Tracks catalpa-workspace-tooling#149 (pass secrets to
+containers as files, not environment variables). The goal is that no credential on a compose host
+can be read from a container's environment: not from `docker inspect`, and not from
+`/proc/<pid>/environ`. It starts from [PGBACKREST_ENV.md](PGBACKREST_ENV.md), which needs the pattern,
+and applies to every project, since all of them put credentials in `environment:`.
+
+## Problem
+
+Whatever is in a service's `environment:` is in the container's `Config.Env`, which
+`docker inspect` prints to anyone with docker access (root and the `docker` group), and in the
+`/proc/<pid>/environ` of every process that inherits it. #149 records why this matters: the
+2026-10-26 staging compromise ran an infostealer that collected process environments (the incident
+write-up is not in the repo and #149's only comment cites it without a link, so I haven't read it). Compose hosts do this for every credential. In tvi's Bero base (`bero/docker/compose.yaml` and
+`compose.secrets.required.yaml`, the only project I read):
+
+| Value | Where it is a variable today |
+|---|---|
+| `POSTGRES_PASSWORD` | `db` |
+| `DJANGO_SECRET_KEY` | `django`, `migrate`, `collectstatic`, `rq_worker`, `rq_worker_transcoding` |
+| `DJANGO_DB_PASSWORD`, `METABASE_DB_PASSWORD` | the `django` services and `db` |
+| `MB_DB_PASS`, `MB_EMAIL_SMTP_PASSWORD` | `metabase` |
+| `VAPID_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET` | the `django` services |
+| `SENTRY_DSN` (semi-secret) | the `django` services |
+| `ZABBIX_PASSWORD` | `db`, default `zabbix` |
+
+Outside compose, dk's own containers do the same: the Zabbix agent's `--env-file` puts the TLS PSK in its
+`Config.Env` for as long as it runs, and the restic backup and the `restic.snapshots` item pass the
+repository password and S3 keys with `docker run -e/--env-file` (a transient container, removed with
+`--rm`). I haven't inventoried other projects, dk's restore one-offs, or the quadlet side
+(`docs/FCOS.md` says `podman inspect` shows settings-file values, which is why quadlet uses Podman
+secrets; tested later: it masks `type=env` secrets, but their value is in `/proc/<pid>/environ`,
+see [Quadlet hosts](#quadlet-hosts-fedora-coreos)).
+
+## What I tested
+
+A throwaway stack with dummy values, Docker Compose 5.6.0 and Docker 29.8.2 on this Mac:
+
+| Case | Result |
+|---|---|
+| Variable in `environment:` | value in `docker inspect` `Config.Env` |
+| Secret from an environment variable (`secrets: x: {environment: VAR}`) | value **not** in `docker inspect`; a file at `/run/secrets/x`, root-owned, mode 0444 |
+| Secret from a file (`file: ./s`) | same; mode 0644; readable by a non-root user (uid 999) |
+| Pass-through name with no value, variable undefined | listed bare in `Config.Env`; absent from the process environment |
+| A secret exported into the process environment by an entrypoint (`export S=$(cat /run/secrets/s)`) | not in `docker inspect`, **but in `/proc/1/environ`**, read from inside the container and from the host through the container's pid |
+| A secret the process only reads as a file (never exported) | in neither |
+| Secret's source variable **unset** | `docker compose up` refuses (`required by secret … is not set`); `docker compose config -q` doesn't |
+| Secret's source variable set but **empty** | container starts; the secret isn't mounted (no `/run/secrets`) |
+
+The 2026-12-02 spike added the rows below. Versions: Docker Engine 29.8.2, Compose v5.6.0 (the
+current release is v5.8.1), Docker Desktop on macOS, all containers with dummy values, a unique
+project name per experiment, `down -v` afterwards.
+
+| Case | Result |
+|---|---|
+| `docker compose up --dry-run`, secret source variable **unset** | refuses, exit 1 (`environment variable "X" required by secret "…" is not set`), starts nothing. A real `up` in the same state exits 1 too, but leaves the container **created, not started** |
+| `up --dry-run`, source variable set but **empty** | exit 0: does not refuse |
+| `docker compose config` output | does not contain the secret's value |
+| Stock `postgres:17-alpine` (17.12), `POSTGRES_PASSWORD_FILE=/run/secrets/pgpw` from an `environment:` secret | role created with the password; the value is in no process's `/proc/<pid>/environ` (read as the `postgres` user) and not in `docker inspect`. The entrypoint also unsets `POSTGRES_PASSWORD_FILE`, so the server's environment carries neither. `swlt-postgres:v0.18` (PG 18.6) did the same |
+| `/proc/<pid>/environ` of another uid | `docker exec` runs as root **without `CAP_SYS_PTRACE`**, so it can't read the environment of a process that runs as another uid. Check as the container's own user (`docker exec -u`) |
+| Zabbix agent 2 `alpine-7.0.32`, `ZBX_TLSPSKFILE=/run/secrets/psk` | the entrypoint writes `TLSPSKFile=/run/secrets/psk` into the agent's config and the agent starts (uid 1997 reads the 0444 file); a wrong path stops it (`invalid TLSPSKFile … no such file`). PSK value in neither `docker inspect` nor any process environment |
+| restic 0.18.1, `RESTIC_PASSWORD_FILE` and `RESTIC_REPOSITORY_FILE` | both work (`init`, local repository) |
+| restic 0.18.1, S3 keys from `AWS_SHARED_CREDENTIALS_FILE` (an INI file, `[default]` with `aws_access_key_id` and `aws_secret_access_key`) | works: a local fake S3 endpoint saw requests signed with the access key from the file. restic has no `_FILE` form for the keys themselves; the credentials file is how |
+| Helper `secret(NAME)` (`<NAME>_FILE` else `<NAME>`, error if both) in Python 3.12 | doesn't change `os.environ` |
+| `dj-database-url` 3.1.2 | `config()` reads only `os.environ["DATABASE_URL"]` (with only `DATABASE_URL_FILE` set it returns `{}`); `parse(url)` takes a string, so `parse(secret("DATABASE_URL"))` works |
+| `django-environ` 0.14.0 | `env("X")` with only `X_FILE` set raises `ImproperlyConfigured`: no `_FILE` support; read the file with the helper and pass the string to `env.db_url_config(...)` or equivalent |
+| A secret an app writes into `os.environ` after reading it | **not** in `/proc/self/environ` (that is the initial block) but inherited by every child process and in process memory. So the rule stands: don't write it to `os.environ` |
+| `docker compose up` on Compose releases before 5.6.0 | not run. The release notes list "support for setting secret from env variable" in **v2.6.1** (2022) and a uid/gid fix for it in v2.14.1; the Ubuntu 24.04 hosts install `docker-compose-plugin` from Docker's apt repo (`droplet-bootstrap.yaml`), which tracks the current release. Not checked: what an older host that was built earlier has installed now |
+
+Not tested: Metabase and Caddy reading files; a secret's value in logs; any of it on a real host. (`podman inspect` for `type=env` secrets was
+tested later the same day: [Quadlet hosts](#quadlet-hosts-fedora-coreos).)
+
+## Design
+
+**Secrets are Compose secrets, and the app reads the file.** Each credential is declared under
+top-level `secrets:` (source: an environment variable, or a file) and listed on the services that
+need it. The service gets a non-secret `<NAME>_FILE=/run/secrets/<name>` and **reads the file
+itself, without putting the value back into its environment**. That is what #149 asks for ("the app
+has to read `*_FILE` variants"), and the tests above show why it must be the app: a shim that
+exports the value from the file leaves it in `/proc/<pid>/environ`, which is how the incident read
+credentials, and closes only `docker inspect`.
+
+By consumer:
+
+- **Django and its workers** (`DJANGO_SECRET_KEY`, DB passwords, OAuth, SMTP, VAPID): the settings
+  read the file through one helper (`secret("DJANGO_SECRET_KEY")`: `<NAME>_FILE` if set, else
+  `<NAME>`) and don't write it to `os.environ`. Libraries that read the environment themselves are
+  the catch: `dj-database-url`'s `config()` and `django-environ`'s `env()` do (tested), so the
+  settings read the file and hand the string to `parse(...)`. Name the helper module something
+  other than `secrets.py`, which shadows the standard library. This lives in the Bero base and in each project's settings.
+- **Postgres**: the official image supports `POSTGRES_PASSWORD_FILE`, and after initialisation the
+  password is in no process's environment (tested, above). No shim needed. The Bero base's own
+  `01-init.sh` (which creates the app and Metabase roles from `DJANGO_DB_PASSWORD` and
+  `METABASE_DB_PASSWORD`) is project-side and wasn't tested: it must read files too.
+- **pgBackRest**: a config file written into the container at start from the secret files
+  ([PGBACKREST_ENV.md](PGBACKREST_ENV.md)), so it never enters an environment.
+- **Metabase, Caddy and other images we don't build**: unverified whether they read `_FILE`
+  (Metabase) or a file placeholder (Caddy's `{file./run/secrets/x}`). Until they do, their
+  credentials stay in the environment, and it is recorded as an open exposure rather than hidden
+  by a shim.
+
+**A shim is the fallback, and weaker.** For software that can only read an environment variable, an
+entrypoint can export the value from the file. That removes it from `docker inspect` and not from
+`/proc/<pid>/environ`; use it only where nothing better exists, and say so for each credential.
+A value an entrypoint exports is also not inherited by `docker exec`, which starts from the
+container's configured environment, so a tool started by `exec` needs the file itself (the backup
+units' `pgbackrest`).
+
+**What it does and doesn't stop.** Someone with root on the host can still read `/run/secrets` through
+the container's pid (`/proc/<pid>/root`) or the daemon's files. The change stops what the incident
+did, collecting environments from `docker inspect` and `/proc`, and what a stealer that doesn't
+search the filesystem for specific files will find. It doesn't make a compromised host safe.
+
+**Required and optional.** A required credential keeps the project's principle that plain compose
+refuses without it: an unset source variable stops `up` (tested). An optional one
+(`GOOGLE_CLIENT_SECRET`, `SMTP_PASS`) needs its variable *defined*, empty when the feature is off:
+it isn't mounted, the app finds no file, and the feature stays off. dk supplies the empty value;
+a partner lists them in `.env` (a `.env.example` goes with the project).
+
+**dk's part.** dk already puts the decrypted credentials in the process environment it runs compose
+with, on the machine dk runs on. That stays: they are now the *source variables* of the secrets,
+not container variables. Two things change: it must define every declared secret source (empty
+when off), and `check`'s rule ("resolve without this credential and expect compose to refuse",
+`required_secret_problems`) no longer works, because `config` doesn't refuse for a missing
+secret source (tested). Slice 5 adds `declared_secret_problems` next to it (`fcos/render.py`),
+run by `dk <env> check` on compose envs with `render: true` and, as a preflight, by `dk <env> up`
+on every compose env (below): it parses `docker compose config --format json`
+(interpolated, so a source named `${X}` is known; a `file:` source is ignored) and requires every
+`secrets.*.environment` name to be defined in the environment dk gives compose, empty allowed (how an
+optional secret is off). It needs no daemon and no image pulls, so `up --dry-run` isn't used. Two
+things the build found: `config` drops a top-level secret that no service uses, so only used secrets
+are checked; and in `check`, `PGBR_S3_WRITE_KEY` / `_SECRET` are exempt, because dk defines them
+(empty when off) only when it runs compose, not in the marker env `check` resolves with.
+
+**The `up` preflight (plain compose envs).** Bero prod is plain compose: no `render: true`, so no
+`check`. `dk <env> up` (also bare `dk <env>`, `dk dev`, `up -d`) therefore runs the same probe first,
+before volumes, builds or `docker compose up`, with the real env: decrypted credentials, slice 1's
+defaults for the pgBackRest sources (so no exemption is needed there), over the operator's own
+environment, which compose also reads. An unset source exits 1 with the `check` message and starts
+nothing; a real `up` would exit 1 too, but with the container created and not started. Only `up` is
+covered (it is what creates a stack's containers); `run`, `restart` and the `db`/`files` commands that
+start the db are not. A project with no secrets, or a compose file that doesn't resolve, sees nothing.
+The old rule stays for projects that still use `${KEY:?}`. Quadlet renders reject `secrets:` altogether
+today; see [Quadlet hosts](#quadlet-hosts-fedora-coreos) for the plan. `required_secret_problems` lives in `fcos/render.py`, where rendered hosts use it too.
+
+**Zabbix and restic on rendered compose hosts (M7, catalpa-workspace-tooling#260 and #261).** The
+agent's `--env-file` puts the PSK in its `Config.Env` and process environment. The agent image takes
+a PSK file (`ZBX_TLSPSKFILE`, tested: the agent starts and uses it), so the pushed `zabbix-agent2.secret.env` could become a
+pushed `zabbix-agent2.psk` mounted read-only, with only the non-secret identity in the env file.
+Restic reads `RESTIC_PASSWORD_FILE` and `RESTIC_REPOSITORY_FILE` (tested), and the S3 keys come from a
+credentials file named by `AWS_SHARED_CREDENTIALS_FILE` (tested), so all of restic's secrets can be
+files. On a rendered host they are files pushed root-only (`secrets push` already pushes `*.secret.env`
+this way: root, 0600, mode checked by `check`) and bind-mounted read-only into the `docker run`.
+The Zabbix agent runs as uid 1997, and the restic units as whatever user the image runs; a bind-mounted
+0600 root file isn't readable by them, so the pushed file's owner or group (or mode 0640 with the
+agent's gid) is part of the slice. The container is transient, so I'd do restic after the others.
+
+**Partner.** Plain Docker secrets: leave the sources in `.env`, or point each secret at a file
+with an override. Nothing in it needs dk.
+
+## Quadlet hosts (Fedora CoreOS)
+
+Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
+the quadlet render compose secrets, so one compose file and one app helper work on both runtimes).
+**Q1 (the render), Q2 (`check`, `secrets push`), Q3 (the Zabbix PSK as a file, `fcos/monitoring.py`) and Q4 (restic, `fcos/backups.py`, `_restic_secrets`) are built** (`fcos/quadlets.py`, `_compose_secret_mounts`; `fcos/cli.py`, `_check`); Q5 is not.
+
+**Q3 (#149).** The agent's unit mounts the system secret `zbx_tlspsk` as `Secret=zbx_tlspsk,type=mount,target=/run/secrets/zbx_tlspsk,uid=1997,gid=1995,mode=0400` (the agent image's zabbix user and group) and sets `Environment=ZBX_TLSPSKFILE=/run/secrets/zbx_tlspsk`; the PSK, as a credential, is no longer in any env line or the process environment (a literal `ZBX_TLSPSK` in `info.yaml` `env:` would still be an `Environment=` line, but that is committed and `secrets push`/`dk zabbix` refuse it in credentials-only setups; use `zbx_tlspsk` in credentials.yaml). Setting `ZBX_TLSPSKFILE` yourself alongside a credential PSK fails the render. `system_secrets` still lists it, so `secrets push` creates it. The identity (`zbx_tlspskidentity`) stays a `type=env` secret: it is not secret in the agent's sense, but it is encrypted in `credentials.yaml`, so the render can't write its value into the unit. The compose-rendered agent still takes both in `zabbix-agent2.secret.env` (see the M7 note above); not changed here. **Hand-tested** (2026-12-02, together with Q4, on a Fedora CoreOS droplet; results on #284): the agent is `active`; `/run/secrets/zbx_tlspsk` is `1997:1995`, mode `0400`; `podman exec zabbix-agent2 env` lists `ZBX_TLSCONNECT`, `ZBX_TLSPSKFILE` and `ZBX_TLSPSKIDENTITY` and no `ZBX_TLSPSK`; the agent's log has no PSK-file error; all of it survives a reboot (the system secret store too). **Not proven:** the Zabbix server accepting the PSK and showing the host available (it needs server-side rules for the host; the agent connects and the server closes the connection for a host it doesn't know), and the `/proc/<pid>/environ` check: inside the container it is unreadable for the exec user, and from the host the agent process has no `ZBX_*` variables at all (the image's entrypoint starts the agent with a scrubbed environment), so it cannot tell this from the old behaviour; `podman exec … env` is the check that can. A host that already runs the old unit: `apply` rewrites the unit and restarts the agent; the existing `zbx_tlspsk` system secret needs no change (same value, same name), and no rotation is required, though the old value was exposed in the agent's environment, so rotate it if that matters.
+Before Q1 the render rejected `secrets:` ("top-level `secrets` is not supported"), and
+every credential reaches a container as `Secret=<name>,type=env,target=<VAR>` (`_environment`,
+and the same line in `backups.py` and `monitoring.py`).
+
+### What I tested
+
+Environment: a throwaway `podman machine` (applehv, Apple silicon, created for this and removed after)
+running **Fedora CoreOS 44.20260928.3.2**: Podman 6.1.4, crun 1.30, systemd 259, SELinux
+**enforcing**, the rootless account `core` (subuid `100000:1000000`; the real host's account is
+`deploy`, subuid base 589824). ID ranges as dk renders them (`UIDMap=0:10000:5000`,
+`GIDMap=0:10000:5000`, relative to the account's namespace), real quadlet units under
+`systemctl --user` (the generator output passes `Secret=` lines through verbatim) and a root
+system quadlet. Image `alpine:3.20`, dummy values, unique `spk149-` names, everything removed
+afterwards. No droplet, no dk, none of the maintainer's machines or containers touched.
+
+| Case | Result |
+|---|---|
+| `type=mount`, no options, root in an ID-range container | `/run/secrets/<secret name>`, owner 0:0, mode **0444** (the same as compose's `environment:` source). A non-root container user (999:999) reads it |
+| `type=mount,uid=999,gid=999,mode=0400,target=/run/secrets/pw` | file owned 999:999, mode 0400, inside the container, under `UIDMap`; user 999 reads it, user 1000 gets `Permission denied`. The ids are container-side. From the host (through the container's pid) it shows as the mapped ids (`110998` for 999 in the range starting at 10000: `109999 + 999`) |
+| `uid=0,gid=999,mode=0440` | owner root, group 999: user 999 reads it through the group |
+| Same options without any `UIDMap` | works too |
+| `mode=0640` and `mode=640` | both give 0640 (octal) |
+| Target forms | omitted: `/run/secrets/<secret name>`. Relative (`rel_name`): `/run/secrets/rel_name`. Absolute: used as given. The same secret can be mounted twice (two targets) |
+| `podman inspect` of a `type=env` secret | **masked**: `Config.Env` shows `APP_KEY=*******`. The value appears nowhere in the inspect JSON (0 matches for it), `Mounts` is empty for a mounted secret, and the unit's `Environment` has no value. Its `CreateCommand` shows only the `--secret …` flags |
+| `/proc/1/environ` of a `type=env` secret (read as the container's user) | **the value is there**, and `podman exec … env` shows it too (a child of `exec` starts from the configured environment). This is the exposure #149 is about, and it is on quadlet hosts today |
+| `/proc/1/environ` of a `type=mount` secret | absent. The value is only in the file |
+| The same secret as `type=env` and `type=mount` in one container | works: a service with both gets both |
+| A service with `Environment=`, a `type=env` and a `type=mount` secret in one unit | works (`podman run` flags as expected) |
+| `podman secret inspect` | no value; `--showsecret` prints it to the account that owns the secret. The store is `~/.local/share/containers/storage/secrets/`, 0600/0700, owned by the account; a grep for the plain value finds nothing there (encoded; not decoded further). Same exposure as before: whoever is the account |
+| Rotation: `podman secret create --replace` while a container runs | the running container keeps the **old** value, file and environment alike. After `systemctl --user restart` it sees the new one. That is what `secrets push --restart` does |
+| A unit whose secret doesn't exist | `podman run` fails (`no secret with name or id …`), the unit exits 125. Already gated by `apply`/`provision` (every secret must exist first) |
+| `podman secret create` with an empty value | refused (`secret data must be larger than 0`); dk's `secret_values` already says so |
+| Secret in `podman logs` | not present (the container never printed it; no more than that was checked) |
+| System (root) secret, as for the Zabbix PSK | root and the account have separate stores (`sudo podman secret ls` doesn't list the account's, and a system unit naming an account secret fails with `no such secret`). A system quadlet with `User=1997`, `Secret=…,type=mount,uid=1997,gid=1997,mode=0400` reads it; with no options it is 0444 root and 1997 also reads it |
+| `/run/secrets` | a tmpfs in the container (mode 700); the secret file is a bind mount from the account's storage. On every container of this host image there is also a `/run/secrets/rhsm` directory (from the FCOS image); apps must not assume `/run/secrets` holds only their files |
+
+Compose side (Compose 5.6.0, `config` only, nothing started):
+
+| Compose form | `docker compose config --format json` |
+|---|---|
+| `secrets: [db_password]` with `db_password: {environment: DB_PASSWORD}` | service entry `{source: db_password, target: /run/secrets/db_password}` |
+| long form `{source: api_key, target: api_key_renamed, uid: "999", gid: "999", mode: 0400}` | kept as is: a **relative** target stays relative (compose mounts it under `/run/secrets/`), `uid`/`gid` strings, `mode` a string (`"0400"`). Compose on Docker **ignores** uid, gid and mode and warns ("not supported outside Swarm mode"), so they don't change a compose host |
+| absolute `target: /custom/abs/path` | kept |
+| top-level entry | `{name: <project>_<key>, environment: X}` or `{name: …, file: <absolute path>}`. The `name` is project-prefixed; it is not the Podman name |
+| a top-level secret no service uses | dropped from the output (as noted for slice 5) |
+| an `environment:` source that is empty | no `Config`-visible difference from a set one in `config` |
+
+**Not tested by the spike** (the first three were hand-tested on real droplets afterwards: see the
+Q1, Q3 and Q4 status below): a real droplet (`host create`) and the `deploy` account (different subuid
+base; the `UIDMap` arithmetic is the same); a reboot (the account's secret store is on disk and should
+persist); other Podman versions (the real host had 5.8.4, the spike 6.1.4); Postgres, Django or Zabbix
+reading a mounted file under a quadlet `UIDMap` (the file mechanism was shown with alpine; the consumers
+were shown on compose above; still not done); the `-task` and `db restore` one-offs with mount lines
+(`podman_run_args` passes `Secret=` to `--secret` verbatim, by reading the code; restic's one-offs were
+since run, see Q4); a secret's value in the journal.
+
+### Q1 status: built, hand-tested on a real droplet
+
+Built as designed below, with these specifics: the render gets `RenderInputs.credentials` (the names
+in `credentials.yaml`) and `compose_env`; a source that is a credential is mounted; empty in
+`compose_env` and not a credential is off (no line, not in the manifest's `secrets`); each refusal
+above is a render error naming the service and secret. Targets: absolute as given, relative under
+`/run/secrets/`; two secrets at one target in a service are refused. `mode` is written as compose
+gives it (a number is written in octal). Mount lines follow the env lines, sorted by target, and
+the `<web>-task` unit gets them too. An env without `secrets:` renders byte-identical (golden tests
+pass unchanged). A `PGBR_S3_WRITE_*` source that is a credential is mounted like any other, in
+addition to the `type=env` line `backups.py` gives `db` (until Q5); if it isn't a credential and
+is defined empty it is off.
+
+**Hand-tested** (2026-12-02, a throwaway env in a Bero checkout on a Fedora CoreOS droplet, Podman
+5.8.4, the `deploy` account; results on #283). An override file added three compose secrets to
+`django`: a default one, a long form (`uid`/`gid` 999, `mode: 0400`, a renamed target) and an optional
+one defined empty. Render: the mounts are in `django` and its `-task` unit, none elsewhere, the optional
+secret has no mount and is not in the manifest, and a credential used as both env and file is both. On
+the droplet: `/run/secrets/dj_key` is `0:0` `0444` and `db_pw_long` is `999:999` `0400`, with no file for
+the optional one; the mounted-only secret is absent from `/proc/1/environ` (the env-and-file one is
+there once, by design); the file equals the env value of the same credential; `secrets push --restart
+django_secret_key` restarted the units that use it and the file's hash changed; after a reboot the
+stack is back with the same modes and the rotated value; `diff` matched the render.
+**Not tested:** Postgres or Django reading a mounted file under the ID-range map (Bero doesn't read
+these yet: only owner, mode and hash were checked); the `-task` and `db restore` one-offs with mount lines
+(rendered, not run); a secret's value in the journal. Note: the spike saw `/run/secrets/rhsm` in every
+container; the `django` container on this host had none.
+
+### Q2 status: built, hand-tested
+
+`dk <env> check` on a quadlet env also runs `declared_secret_problems` (with `allow_file=False`) on
+the resolved compose file and the env the render used (credentials as markers, `info.yaml` `env:`):
+a compose secret whose source is neither a credential nor defined (empty is fine) in `info.yaml`
+`env:` is reported, and so is a `file:` source; either fails `check` (and `apply`/`up`, which run it).
+The render itself already refuses both (Q1), so `check` reports them from the render error first;
+the preflight is the same rule as on compose hosts, kept so the two runtimes can't drift.
+`secrets push` on a credential that is present but empty in `credentials.yaml` (Podman refuses an
+empty secret) now says what to do: remove it from `credentials.yaml`, define it empty in
+`info.yaml` `env:`, render and commit. **Hand-tested** (2026-12-02, the same env as Q1; results on
+#283): a clean env gives no secret complaint; a compose secret pointed at an undefined variable fails
+`check` with exit 1 and a message naming the service, secret and variable; defining that variable empty
+in `info.yaml` makes `check` stop reporting it (and the mount disappears from the render); an empty
+credential makes `secrets push --dry-run` exit 1 with the message above.
+
+### Q4 status: built, hand-tested on a real droplet
+
+restic's secrets on a quadlet host are files (`fcos/backups.py`). In the backup unit, the status
+script and read mode's one-off restore container:
+
+| Credential | Podman secret | Mounted at | Variable (non-secret `Environment=`) |
+|---|---|---|---|
+| `restic_write_password` | `restic_write_password` | `/run/secrets/restic_password` | `RESTIC_PASSWORD_FILE` |
+| `restic_write_repository` | `restic_write_repository` | `/run/secrets/restic_repository` | `RESTIC_REPOSITORY_FILE` |
+| `restic_write_s3_access_key_id` + `restic_write_s3_secret_access_key` (+ `restic_write_s3_session_token`) | `restic_write_aws_credentials` (derived) | `/run/secrets/aws_credentials` | `AWS_SHARED_CREDENTIALS_FILE` |
+| `restic_write_s3_default_region` | `restic_write_s3_default_region` | stays `type=env` (`AWS_DEFAULT_REGION`): a region is not secret | |
+
+The same for `restic_read_*` (read mode, `restore_from`). Every mount is `mode=0400`: restic runs as
+root in its container (the image's user; under the unit's `UIDMap=0:…` that is the range's root), the
+only reader there is. Unit, status script and `podman_run_args` one-offs all carry the lines.
+
+**Decision on question 5: `secrets push` composes the credentials file.** Why: the alternative
+(S3 keys stay `type=env`) would leave the one part of restic that can spend money and read the
+bucket in `/proc`, for the one reason that restic has no `_FILE` form for them; the composition is 15 lines,
+and the keys are already two credentials in `credentials.yaml`, so nothing is stored twice. How:
+the manifest gets `composed_secrets: {name: {format: "aws-credentials", from: {aws_access_key_id:
+<credential key>, …}}}` (only when restic is on; renders without it are byte-identical). The credentials
+file itself is `[default]` plus `aws_access_key_id = …` and `aws_secret_access_key = …` lines
+(`backups.aws_credentials_file`), built by `host.secret_values` from `credentials.yaml` at push time; a
+value with a line break is refused. A composed secret is a Podman secret like any other for `diff`
+(missing if not on the host), `secrets push [name]`, `provision` and `restarts_for` (which finds units by
+`Secret=<name>,`; the restic unit is a one-shot, so nothing is restarted and its next run reads the new
+file). **Rotation of either key refreshes it**: both source credentials are read each push, and
+`ensure_backup_credentials` pushes the composed secret when either changed. The two source credentials
+are no longer Podman secrets of their own. The `from` map is fixed when the unit is rendered: adding
+`restic_write_s3_session_token` later needs a `render` (and commit) before `secrets push` includes it. One half-set pair (access key without the secret key) is a
+render error. Cost: the exposure of the old way is gone but the value is one more secret to know about
+(`restic_write_aws_credentials` is not a credential key; you name it, not the keys, in `secrets push`).
+
+**Hand-tested** (2026-12-02, together with Q3, on a Fedora CoreOS droplet with a real Spaces bucket,
+`backups: [files]`, `host create --empty`; results on #286). `files init` created the repository (the
+password, repository and S3 keys were read from the mounted `0400` files under the unit's ID range;
+restic 0.18.1 honours `AWS_SHARED_CREDENTIALS_FILE` with a `[default]` profile); `files backup` twice
+(the second used the first as parent and picked up a file the Django container wrote); `files
+snapshots`; `files restore` after deleting that file (restored with the same owner, size, content and
+timestamp); `diff` matches the render; rotation: a bogus access key, `secrets push
+restic_write_aws_credentials`, `files snapshots` fails with `Access Denied`, then the real key
+pushed again and it works, with nothing restarted; `backup-status.sh` ran after the backup and wrote
+its file, and `zabbix_agent2 -t restic.snapshots` returns the snapshot JSON; after a reboot `files
+snapshots` still lists the snapshots.
+**Not tested:** read mode's restore container (`restic_read_*`, `host create` without `--empty` from
+another env's repository); the old-unit migration on an existing host (push before `apply`); a
+repository that is not S3; the one-shot backup process's own environment while it runs (it lives about
+two seconds; the unit and `backup-status.sh` have no secret in an `Environment=` line by the render).
+
+An **existing host** on the old unit: `render`, commit, `diff` (the unit changes; the new
+`restic_write_aws_credentials` secret is missing; the old `restic_write_s3_access_key_id` and
+`restic_write_s3_secret_access_key` are extra, and `restic_write_password`/`_repository` stay, now
+mounted), `secrets push`, `apply`. The old secrets are not removed by dk (`diff` lists them as extra:
+`podman secret rm` them by hand once the new unit has run). Until `secrets push` the new unit cannot
+start (a missing secret fails the unit), so push before `apply`.
+
+### Design
+
+**Mapping.** Only secrets a service uses count (compose drops the rest). For each service entry:
+
+| Compose | Podman secret | Line in the service's unit |
+|---|---|---|
+| top-level `x: {environment: SRC}`, service short form `- x` | `secret_name(SRC)` (`DB_PASSWORD` → `db_password`) | `Secret=db_password,type=mount,target=/run/secrets/x` |
+| service long form `{source: x, target: t}` | same | `target` as compose resolved it: absolute as given, relative under `/run/secrets/` |
+| long form with `uid`, `gid`, `mode` | same | `,uid=…,gid=…,mode=…` appended, container-side ids (the ID range is the container's, as the manifest's `id_ranges` has them) |
+
+The Podman name comes from the *credential* (`SRC`), not from the compose key `x`, so the
+same credential used as `type=env` and as a mount, or by two services, is **one** Podman secret
+(tested) and `secrets push` pushes it once. dk adds it to the manifest's `secrets` map
+(name → credential key) like any other, so `secrets push`, `diff` and
+`restarts_for` (which finds units by `Secret=<name>,`) need no change: the mount lines start the same way.
+Mount lines follow the env lines in a unit, sorted by target. The `-task` one-off and `db restore`
+copy `Secret=` lines, so they get the mounts too.
+
+**Defaults for owner and mode: none.** With no options the file is root-owned 0444, which is what
+compose gives for an `environment:` source (tested on both), and the app's user reads it
+without dk knowing who that is. A project that wants 0400 for one user writes the long form (and
+accepts a compose warning, since Docker ignores it). dk's own secrets set options themselves
+(the Zabbix agent's PSK: uid 1997, 0400, tested). Recommendation, to confirm.
+
+**Sources.**
+
+- `environment: SRC`, `SRC` a credential key (in `credentials.yaml`, project or env): the case above.
+- `SRC` not a credential but **defined in the env dk gives compose, empty** (`info.yaml` `env:`):
+  an optional secret that is off on this env. It isn't mounted and the unit has no line
+  (compose: empty source, nothing mounted, tested). This is the convention `${KEY?…}` already has for
+  optional credentials (above), now for compose secrets. Defined with a value: refused (a value in
+  `info.yaml` is committed, so not a secret; make it a credential). Not defined at all: refused,
+  with the message `declared_secret_problems` already uses, because compose would refuse
+  `up`.
+- `file:`: **refused** on a rendered host ("secret `x` is read from a file in the repository; a
+  rendered host keeps credentials in `credentials.yaml`"). A render never reads values, a file in
+  the repo is not a secret, and bind mounts are already refused.
+- `external: true` and other forms: refused for now.
+- Empty *credential* on a quadlet host: `secrets push` refuses an empty value (Podman does), so
+  an optional credential is absent from `credentials.yaml` (and defined empty in `info.yaml`),
+  not present and empty. This differs from compose hosts, where empty is allowed; it follows from
+  a render that never sees values.
+
+**What a render must see.** `quadlets_from_compose` needs the env dk resolved the compose file
+with (it gets only the resolved dict today) and the credential key names: to tell
+a credential from an empty definition from nothing. The resolved dict names the source variable, not
+a marker (the marker only appears where a variable is *interpolated*), so a source used
+only through `secrets:` is not in the render's `secret_keys`, which is correct: the old rule
+("compose resolves without it → refuse") applies to `${KEY:?}` and not to these.
+
+**`check` and the probe.** `_check` runs `required_secret_problems` only. It adds
+`declared_secret_problems(config, render.compose_file, render.env)`: the marker env defines every
+credential, so a source that is a credential or defined in `info.yaml` passes and anything else is
+named. The render already refuses these, so the probe is a second opinion that keeps the quadlet
+`check` and the compose `check` and `up` preflight saying the same words about the same mistake,
+and it needs the same `PGBR_S3_*` exemption (dk defines those only when it runs compose). Host
+commands (`apply`, `provision`, `secrets push`) go through `_check`, so a missing source stops
+them before the host.
+
+**Rotation and ordering.** Secrets are not units: no `Requires=`. The gate that exists (`apply`
+step 2, `diff`, `provision`) makes sure a secret exists before the unit starts; `secrets push
+--restart` restarts the units whose file names it, and until then the running container keeps the
+old value (tested, files and environment alike). Nothing new.
+
+**Services with both.** Fine (tested): `environment:` credentials stay `type=env`, compose secrets
+are mounts; a project moves one credential at a time, as the Migration section says, and a
+credential used both ways is one Podman secret. The app helper (`<NAME>_FILE` else `<NAME>`) works on
+both runtimes because on a quadlet host the `<NAME>_FILE` variable is a non-secret `Environment=`.
+
+**Must not change.** A project with no `secrets:` renders **byte-identical** (a golden test over
+the existing fixtures, and the committed renders of the real projects stay green in `check`).
+Existing `Secret=…,type=env` lines (including `backups.py` and `monitoring.py`) are untouched
+until their own slices.
+
+**What it still doesn't stop** is the same as on compose: root on the host reads `/run/secrets`
+through the container's pid and `podman secret inspect --showsecret` as the account. It stops
+`/proc/<pid>/environ` and `exec env`, which is what the incident collected.
+
+### Build plan
+
+One PR each, in this order; dk first, the project side after (slices 6 to 9 of #149 then work on
+both runtimes):
+
+| # | Slice | What changes in dk | Test that proves it | Maintainer hand-test (Fedora CoreOS) |
+|---|---|---|---|---|
+| Q1 | Render compose secrets as mounts | `quadlets.py` accepts top-level and service `secrets:`, maps them as above, refuses `file:`/`external`/value-defined/undefined sources; the render gets the env and credential names; the manifest's `secrets` lists the credential | unit tests on a fixture compose: short and long form, two services sharing one, env plus mount for one credential, optional off, each refusal with its message; the golden test (no `secrets:` → byte-identical); `podman_run_args` carries the mounts to one-offs; `restarts_for` finds units by a mount line | throwaway droplet (`host create`), a two-secret compose: `secrets push`, `apply`, in the container `ls -ln /run/secrets`, `/proc/1/environ` has no value, rotate with `--restart` |
+| Q2 | `check` and `secrets push` | `declared_secret_problems` in `_check`; a clear `secrets push` message for an optional credential that is present and empty | unit: unset refused, credential accepted, empty `info.yaml` definition accepted, file refused; CLI test for `dk <env> check` | `dk <env> check` on a project with a deliberately missing source |
+| Q3 | Zabbix PSK as a file (quadlet) | `monitoring.py` (built): the PSK a system secret mounted at a path, `ZBX_TLSPSKFILE`, owner/mode for uid 1997; the identity stays an env line | render tests: no PSK in the env lines, the manifest's `system_secrets` has it | `apply` with monitoring on: the agent is up and the server shows it available |
+| Q4 | restic (quadlet), **built** | password and repository as files; the S3 keys as an AWS credentials file, which is built from two credentials, so `secrets push` needs a *derived* secret (open question 5) | render tests per unit; credentials-file format test | `files backup`, `files snapshots`, `files restore` on a throwaway host |
+| Q5 | pgBackRest (quadlet) | `backups.py` `db_lines`: the two S3 secrets as files, with the Bero entrypoint's conf (slice 6 of #149), non-secret `PGBACKREST_*` stay env | render tests; no secret in the db unit's env lines | archive-push, `db backup`, `db info`, `db restore` on the throwaway host |
+
+Q1 and Q2 are the gate for the Bero staging test of slice 6/7/8 and for the prod cutover (question 1);
+Q3 to Q5 are the same work as slices 3, 4 and the pgBackRest one on compose hosts, and can follow
+or interleave. Hand-tests need a Fedora CoreOS host: Q1 on a throwaway droplet, the rest on that
+droplet or Bero staging.
+
+### Questions for the maintainer
+
+1. **Does the prod move to Fedora CoreOS wait for Q1 and Q2?** Recommendation: yes, and for the Bero
+   slices that move `POSTGRES_PASSWORD` and `DJANGO_SECRET_KEY` to files (7 and 8). Cutting over first
+   and changing the compose file and secrets afterwards means two migrations of the same host, and
+   prod on compose would be ahead of prod on Fedora CoreOS. Q1 and Q2 are two small PRs. It does not
+   need to wait for Q3 to Q5 (dk-owned, exposed on compose prod today too). Cost: the cutover moves
+   later.
+2. **File mode and owner defaults.** Recommendation: none (root, 0444, as compose); the long form
+   (`uid`, `gid`, `mode`) is the project's opt-in; dk sets them for its own secrets. Cost: any
+   process in that container can read the file, as on compose.
+3. **Optional secrets.** Recommendation: the existing convention (absent from `credentials.yaml`,
+   defined empty in `info.yaml` `env:`); no new setting. Cost: a quadlet env can't say "present
+   but empty" as a compose env can.
+4. **`file:` sources.** Recommendation: refuse on a rendered host. Cost: a project that uses `file:`
+   for a non-secret file needs a config mount instead.
+5. **Derived secrets** (restic's AWS credentials file is two credentials in an INI): **decided at Q4:
+   `secrets push` composes it** (see Q4 status: why, how, rotation).
+6. **Who hand-tests**, and where: recommendation, a throwaway droplet for Q1 (cheap, destroyed
+   after) rather than Bero staging, which stays for the Bero slices.
+
+## Migration
+
+No flag day. The helper accepts `<NAME>` or `<NAME>_FILE` (failing if both are set), so a project can
+move one secret and one service at a time. #149 names the database password and the app secret key
+as the first ones; in this order by what a leak costs: the pgBackRest write key (new anyway),
+`POSTGRES_PASSWORD` and `DJANGO_SECRET_KEY`, the DB passwords, the OAuth, SMTP and VAPID keys,
+the Zabbix PSK, restic. Each step recreates the affected containers on the next `up`. The helper
+ships in the base images first; compose changes follow, project by project.
+
+## Cost
+
+More compose per credential (a `secrets:` entry, a service line, a `_FILE` variable); a shim in
+every image we build; a rotated secret still recreates its containers; and a check that has to be
+rewritten. In return, a credential isn't printed by `docker inspect` and the same compose file works
+with `.env`, files, or another orchestrator.
+
+## Verify before building
+
+Status after the 2026-12-02 spike (local `docker compose`, dummy values; Docker 29.8.2, Compose 5.6.0):
+
+1. Compose version: environment-sourced secrets work on 5.6.0 (tested); the release notes put the
+   feature in v2.6.1. **Not tested** on an old release, and not checked what the existing hosts have.
+2. Each consumer reads its file without exporting it: **Postgres done** (stock image, nothing left in
+   the environment), **Zabbix agent done** (`ZBX_TLSPSKFILE`), **restic done**, **Django's helper and
+   the two common libraries done** (above). **Not tested**: a real Django settings module, a worker,
+   Metabase, Caddy, the Bero `01-init.sh`.
+3. `up --dry-run` refuses for an unset source: **done**, with the empty-value gap noted above.
+4. A secret's value isn't in `docker inspect` or `docker compose config`: **done** (locally). In logs, and
+   end to end on a real stack: **not tested**.
+5. `podman inspect` for `type=env` Podman secrets: **done** (masked, but the value is in
+   `/proc/<pid>/environ`; see [Quadlet hosts](#quadlet-hosts-fedora-coreos)).
+
+## Open questions
+
+1. **Scope of the first step**: pgBackRest only, or the pgBackRest write key plus the two highest-value
+   credentials (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`) in the same change to the Bero base?
+   Recommendation: pgBackRest alone first (it is new work and dk-owned), then `POSTGRES_PASSWORD`
+   (a one-line change, no app code), then `DJANGO_SECRET_KEY` with the helper. Together they make
+   one Bero release that is harder to hand-test and roll back; apart, each costs a Bero release.
+2. **Where the helper lives**: one settings module in the Bero base that projects import, or copied
+   into each project?
+   Recommendation: one module in the Bero base (about twenty lines, tested here), projects import it;
+   copies drift. It costs the projects that aren't on Bero a copy.
+3. **Services we don't build** (Metabase, Caddy): accept the exposure until upstream reads files, or
+   put a small reader in front of them (a wrapper that exports, with the weaker guarantee above)?
+   Recommendation: accept it and record it as an open exposure; not tested whether either reads files.
+   A wrapper hides it from `docker inspect` only, and costs a custom image per service.
+4. **Who edits the project repos and the Bero base** (the entrypoint, `compose.yaml`, settings, the
+   helper)? Agents here don't edit consumer projects, so every slice after dk's own needs an owner and
+   a hand-test. Recommendation: the maintainer for the Bero base (one place, then a version bump),
+   each project's owner for its own settings and `db` image.

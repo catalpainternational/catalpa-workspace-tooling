@@ -436,7 +436,9 @@ def _attach_env_command_parsers(
     p_host.add_argument(
         "--sync-dns",
         action="store_true",
-        help="Create or update DigitalOcean A records for site_origin hostnames.",
+        help="Create or update DigitalOcean A records for every managed hostname (site_origin, "
+        "redirect_origins, dns_origins), printing what changes first; for a rendered host "
+        "also points an IP docker_host at the droplet.",
     )
     p_host.add_argument(
         "--cloud-only",
@@ -479,7 +481,10 @@ def _attach_env_command_parsers(
         "--user",
         metavar="USER",
         default=None,
-        help="Exec as this user instead of stack.manage_user (e.g. root for a one-off).",
+        help=(
+            "Exec as this user instead of stack.manage_user (e.g. root for a one-off). "
+            "Give it before manage.py options."
+        ),
     )
     p_manage.add_argument("manage_args", nargs=argparse.REMAINDER)
 

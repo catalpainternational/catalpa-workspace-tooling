@@ -1,6 +1,6 @@
-# pgBackRest (S3, `bkp_db`, WAL archive)
+# pgBackRest (S3, `db`, WAL archive)
 
-Database backups and WAL archiving via [pgBackRest](https://pgbackrest.org) with an S3-compatible repository. Credentials and deploy env live in the **consumer app repo** under `docker/envs/<env>/`; this package provides `dk <env> bkp_db` and systemd timer install.
+Database backups and WAL archiving via [pgBackRest](https://pgbackrest.org) with an S3-compatible repository. Credentials and deploy env live in the **consumer app repo** under `docker/envs/<env>/`; this package provides `dk <env> db` and systemd timer install.
 
 **Related docs**
 
@@ -114,7 +114,7 @@ The restored data is the source's, personal data included, and the app may send 
 
 ## Auto-provision (DigitalOcean Spaces)
 
-When WRITE-mode `pgbr_s3_write_*` keys are missing, `dk <env> bkp_db` commands that require write access (backup, `init`, `configure stanza-create`, `install-systemd`, etc.) can create a Spaces bucket and access key interactively. **`restore` and `configure verify` use READ or WRITE credentials and never auto-provision** — set `pgbr_s3_read_*` on restore-only hosts (e.g. local/dev).
+When WRITE-mode `pgbr_s3_write_*` keys are missing, `dk <env> db` commands that require write access (backup, `init`, `configure stanza-create`, `install-systemd`, etc.) can create a Spaces bucket and access key interactively. **`restore` and `configure verify` use READ or WRITE credentials and never auto-provision** — set `pgbr_s3_read_*` on restore-only hosts (e.g. local/dev).
 
 - Host **`doctl`** — Spaces access keys (`doctl spaces keys create`); PAT scopes in [README.md](README.md#digitalocean-pat-scopes)
 - Host **`s3cmd`** — bucket create / existence check (`s3cmd mb`, `s3cmd info`)
@@ -150,7 +150,7 @@ On a `runtime: quadlet` env, the same commands provision (`db configure stanza-c
 `files init`, `files backup`). The containers read these values as Podman secrets, so dk then pushes
 the changed secrets to the host and restarts `db`.
 
-Override binaries with `DOCTL_BIN` / `S3CMD_BIN`. Use global `--yes` to accept provisioning without typing `y`. `bkp_db pgdump` / bare `configure` do not trigger provisioning.
+Override binaries with `DOCTL_BIN` / `S3CMD_BIN`. Use global `--yes` to accept provisioning without typing `y`. `db pgdump` / bare `configure` do not trigger provisioning.
 
 ## `tooling.yaml` (`ops.pgbackrest`)
 
@@ -168,7 +168,7 @@ ops:
     # restore_log_level_console: info
 ```
 
-All three keys are optional. The filenames default to `30-{project.name}-pgbackrest-archive.conf` and `50-{project.name}-managed.conf`, and `default_registry` defaults to the registry in `docker/images.yaml`. Filenames must match what your Postgres image and compose volumes expect. When the `db` service mounts `pgdata:/var/lib/postgresql`, set `pg1_path` to the real cluster directory (official Postgres 18+ images use `/var/lib/postgresql/<major>/docker`, not `…/data`). Override per deploy with env `PGBR_PG1_PATH` if needed. After changing `pg1_path`, run `bkp_db configure` again so the `pgbackrest_conf` volume picks up the new `pg1-path`.
+All three keys are optional. The filenames default to `30-{project.name}-pgbackrest-archive.conf` and `50-{project.name}-managed.conf`, and `default_registry` defaults to the registry in `docker/images.yaml`. Filenames must match what your Postgres image and compose volumes expect. When the `db` service mounts `pgdata:/var/lib/postgresql`, set `pg1_path` to the real cluster directory (official Postgres 18+ images use `/var/lib/postgresql/<major>/docker`, not `…/data`). Override per deploy with env `PGBR_PG1_PATH` if needed. After changing `pg1_path`, run `db configure` again so the `pgbackrest_conf` volume picks up the new `pg1-path`.
 
 ## New backup host checklist
 
@@ -179,17 +179,17 @@ From the **application repo root**:
 ```bash
 dk prod host create                    # droplet + docker_host (if not already set)
 
-dk prod bkp_db init                    # volumes + conf + db init + stanza (idempotent)
+dk prod db init                    # volumes + conf + db init + stanza (idempotent)
 
 dk prod                          # full stack (volumes + conf already done by init or any prior up)
-dk prod bkp_db install-systemd --enable
-dk prod bkp_db backup full             # optional sanity check
+dk prod db install-systemd --enable
+dk prod db backup full             # optional sanity check
 ```
 
 | Step | What happens |
 |------|----------------|
 | `host create` | Deploy machine and `docker_host` in `info.yaml`. |
-| `bkp_db init` | Creates external volumes, materializes pgBackRest/Postgres conf, starts `db` if needed, registers S3 stanza (skips if already present). |
+| `db init` | Creates external volumes, materializes pgBackRest/Postgres conf, starts `db` if needed, registers S3 stanza (skips if already present). |
 | `up -d` | Starts the rest of the stack (also runs volume ensure + materialize if you skipped `init`). |
 | `install-systemd` | Host timers for full/incr backups — [README_SYSTEMD.md](README_SYSTEMD.md). |
 
@@ -197,14 +197,14 @@ dk prod bkp_db backup full             # optional sanity check
 
 ```bash
 dk prod host create
-dk prod bkp_db configure stanza-create   # materializes conf if needed, starts db, creates stanza
+dk prod db configure stanza-create   # materializes conf if needed, starts db, creates stanza
 dk prod
-dk prod bkp_db install-systemd --enable
+dk prod db install-systemd --enable
 ```
 
 ### What `dk <env>` does automatically
 
-A bare **`dk <env>`** (`up -d`) and every **`dk <env> compose up …`** (including `compose up -d db`) run **`ensure_volumes`** and **`materialize_configs`** before calling `docker compose`. You do **not** need separate `ensure_volumes` or `bkp_db configure` before `up` unless you want config on disk without starting containers.
+A bare **`dk <env>`** (`up -d`) and every **`dk <env> compose up …`** (including `compose up -d db`) run **`ensure_volumes`** and **`materialize_configs`** before calling `docker compose`. You do **not** need separate `ensure_volumes` or `db configure` before `up` unless you want config on disk without starting containers.
 
 The dk-only flag **`--provision`** on `compose up` is stripped before compose and does not add extra steps — plain `up` already materializes.
 
@@ -214,9 +214,9 @@ The dk-only flag **`--provision`** on `compose up` is stripped before compose an
 |---------|--------|
 | `PGDATA still missing after starting \`db\`` | Wrong `ops.pgbackrest.pg1_path` / `PGBR_PG1_PATH` (PG 18+ is often `/var/lib/postgresql/18/docker`, not `…/data`). The service name `db` in the message is expected. |
 | `ensure_volumes` | Create compose `external` volumes only. |
-| `bkp_db configure` | Materialize pgBackRest INI + WAL `archive_command` into conf volumes only. |
-| `bkp_db configure verify` | `pgbackrest version` on conf volume, then online `check` (`db` must be running). |
-| `bkp_db configure stanza-create` | Same stanza step as `init` (starts `db` if PGDATA empty; idempotent). |
+| `db configure` | Materialize pgBackRest INI + WAL `archive_command` into conf volumes only. |
+| `db configure verify` | `pgbackrest version` on conf volume, then online `check` (`db` must be running). |
+| `db configure stanza-create` | Same stanza step as `init` (starts `db` if PGDATA empty; idempotent). |
 
 Without any `PGBR_S3_WRITE_*`, materialize leaves **WAL archiving off** and a local-repo baseline (suitable for dev).
 
@@ -230,9 +230,9 @@ pgBackRest levels: `off`, `error`, `warn`, `info`, `detail`, `debug`, `trace`. S
 | `info.yaml` → `pgbackrest:` | same |
 | `info.yaml` → `env:` | `pgbr_log_level_console`, `pgbr_log_level_stderr`, `pgbr_restore_log_level_console` |
 
-All `bkp_db` pgBackRest invocations use `log_level_console` / `log_level_stderr` when set. Offline **`restore`** uses `restore_log_level_console`, then `log_level_console`, then defaults to **`detail`** for console progress. Systemd backup units pick up the same vars when installed via `bkp_db install-systemd` (from the merged deploy env).
+All `db` pgBackRest invocations use `log_level_console` / `log_level_stderr` when set. Offline **`restore`** uses `restore_log_level_console`, then `log_level_console`, then defaults to **`detail`** for console progress. Systemd backup units pick up the same vars when installed via `db install-systemd` (from the merged deploy env).
 
-## `bkp_db` subcommands
+## `db` subcommands
 
 | Subcommand | Description |
 |------------|-------------|
@@ -308,6 +308,7 @@ Stack volumes are ensured (including host binds from `storage.volumes` when conf
 Not part of `pgbr_s3_write_*`; set in credentials or `info.yaml` env (uppercase):
 
 - `PGBR_REPO1_BUNDLE`, `PGBR_REPO1_BLOCK`, `PGBR_ARCHIVE_ASYNC` — `y`/`n`
+- `PGBR_START_FAST` — `y` writes `start-fast=y`: a backup forces its checkpoint instead of waiting for the next regular one (minutes on a quiet database). Unset (the default) writes nothing, as before. Worth it when a backup is taken with the app stopped, such as the final backup of a host move ([docs/CUTOVER_COMPOSE_TO_FCOS.md](docs/CUTOVER_COMPOSE_TO_FCOS.md)); costs one immediate checkpoint's I/O
 - `PGBR_PROCESS_MAX`, `PGBR_COMPRESS_LEVEL`
 - `PGBR_REPO1_RETENTION_FULL_TYPE`, `PGBR_REPO1_RETENTION_FULL`
 
@@ -315,7 +316,7 @@ See [`pgbackrest_volume_config.py`](src/catalpa_tooling/pgbackrest_volume_config
 
 ## Systemd timers
 
-`install-systemd` can install full, incremental, and optional **differential** timer units ([README_SYSTEMD.md](README_SYSTEMD.md)). The backup script and `bkp_db backup diff` already support `--type=diff`; differential timers are opt-in via `ops.systemd_units.pgbackrest` and `timers_enable_pgbackrest`.
+`install-systemd` can install full, incremental, and optional **differential** timer units ([README_SYSTEMD.md](README_SYSTEMD.md)). The backup script and `db backup diff` already support `--type=diff`; differential timers are opt-in via `ops.systemd_units.pgbackrest` and `timers_enable_pgbackrest`.
 
 For most small deployments, **weekly full + daily incr** is enough. Use the diff timer instead of (not alongside) daily incr when you want pgBackRest’s documented **full weekly + diff Mon–Sat** pattern or a custom hybrid schedule — see [README_SYSTEMD.md](README_SYSTEMD.md#pgbackrest-backup-schedules).
 
@@ -334,10 +335,10 @@ Cross-cutting config (where values live, service vs container name, compose proj
 | `PGBR_S3_WRITE_* and PGBR_S3_READ_* are mutually exclusive` | Both prefixes set in one env. |
 | `Skipping pgBackRest systemd files: PGBR_S3_WRITE_STANZA is not set` | WRITE credentials missing. |
 | `Could not discover a unique db container` | Stack not up, multiple Postgres containers, or set `pgbr_db_container`. |
-| Archive still off after deploy | Run `bkp_db configure` or any `dk <env>`; entrypoint may not overwrite provisioned drop-ins. |
-| `stanza-create` fails on empty PGDATA | Use `bkp_db init` or `configure stanza-create` (starts `db` automatically); or `dk <env> compose up -d db` then retry. Check `pg1_path` matches real `PGDATA`. |
-| `info` shows `missing stanza path` after `init` skipped stanza-create | Broken or empty S3 repo prefix; clear repo path or fix credentials, then re-run `bkp_db configure stanza-create` (tooling only skips when `info` reports `status: ok`). |
-| `[037]: restore command requires option: pg1-path` | Run `bkp_db configure` on the host, or accept the prompt when `restore` detects an empty `pgbackrest_conf` volume. |
+| Archive still off after deploy | Run `db configure` or any `dk <env>`; entrypoint may not overwrite provisioned drop-ins. |
+| `stanza-create` fails on empty PGDATA | Use `db init` or `configure stanza-create` (starts `db` automatically); or `dk <env> compose up -d db` then retry. Check `pg1_path` matches real `PGDATA`. |
+| `info` shows `missing stanza path` after `init` skipped stanza-create | Broken or empty S3 repo prefix; clear repo path or fix credentials, then re-run `db configure stanza-create` (tooling only skips when `info` reports `status: ok`). |
+| `[037]: restore command requires option: pg1-path` | Run `db configure` on the host, or accept the prompt when `restore` detects an empty `pgbackrest_conf` volume. |
 | `[031]: option 'pg1-path' cannot be set multiple times` | Image `/etc/pgbackrest.conf` (or `/etc/pgbackrest/pgbackrest.conf`) also sets `pg1-path`. Tooling already writes it in `conf.d`. Remove it from the image file; keep only lock/log/spool. See [QUICKSTART.md](QUICKSTART.md#postgres-image-and-pgbackrestconf). |
 | `could not load $PGDATA/pg_hba.conf` after `db restore` | Source backup is a Debian/Ubuntu **package** cluster (HBA lives under `/etc/postgresql/`, not in PGDATA). Do not pgBackRest-restore that onto this image. Use `pg_dump -Fc` + `dk <env> db restore --file` or `db restore --dumps`. Recreate `postgres_data` first if the volume already has the broken restore. |
 | `dk <env> db restore` used pgBackRest when you wanted a dump | Complete `pgbr_s3_read_*` / `pgbr_s3_write_*` select the pgBackRest path. Force dumps with `--dumps`, or call `db restore --file …`. |

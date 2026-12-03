@@ -1,4 +1,4 @@
-"""Auto-provision DigitalOcean Spaces credentials for ``bkp_db`` / ``bkp_files``."""
+"""Auto-provision DigitalOcean Spaces credentials for ``db`` / ``files``."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from typing import Literal
 
 import yaml
 
+from catalpa_tooling.bucket_names import BucketNameError, default_bucket_name, validate_bucket_name
 from catalpa_tooling.cli_confirm import confirm_yes_default_no
 from catalpa_tooling.config import ProjectConfig, SpacesConfig
 from catalpa_tooling.dc_backup.paths import INFO_DC_BACKUP_DOCKER_HOST
@@ -162,7 +163,14 @@ def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackup
         or f"{region}.digitaloceanspaces.com"
     )
     project = config.meta.name
-    bucket = (spaces.bucket if spaces and spaces.bucket else None) or project
+    try:
+        bucket = (
+            validate_bucket_name(spaces.bucket, source="digitalocean.spaces.bucket")
+            if spaces and spaces.bucket
+            else default_bucket_name(project)
+        )
+    except BucketNameError as exc:
+        raise EnvSpacesError(str(exc)) from exc
     pgbackrest_repo_path = (
         spaces.pgbackrest_repo_path if spaces and spaces.pgbackrest_repo_path else None
     ) or f"/{project}/{env_name}/pgbackrest"
@@ -183,7 +191,7 @@ def spaces_backup_defaults(config: ProjectConfig, env_name: str) -> SpacesBackup
 
 
 def needs_pgbr_write(sub: str, tail: list[str]) -> bool:
-    """True when a ``bkp_db`` subcommand should auto-provision WRITE-mode S3 credentials.
+    """True when a ``db`` subcommand should auto-provision WRITE-mode S3 credentials.
 
     Restore and ``configure verify`` accept READ-mode credentials (``pgbr_s3_read_*``);
   they must not trigger Spaces bucket creation.

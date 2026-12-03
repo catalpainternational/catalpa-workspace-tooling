@@ -208,8 +208,14 @@ def test_read_mode_renders_restore_containers_and_no_backups(tmp_path) -> None:
     assert "Secret=pgbr_s3_read_key,type=env,target=PGBACKREST_REPO1_S3_KEY" in restore["pgbackrest"]
     assert "Environment=PGBACKREST_REPO1_TYPE=s3" in restore["pgbackrest"]
     assert any(ln.startswith("UIDMap=0:") for ln in restore["restic"])
-    assert "Secret=restic_read_password,type=env,target=RESTIC_PASSWORD" in restore["restic"]
-    assert {k.upper() for k in READ_NAMES} <= set(manifest["secrets"].values())
+    assert "Secret=restic_read_password,type=mount,target=/run/secrets/restic_password,mode=0400" in restore["restic"]
+    assert "Environment=RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in restore["restic"]
+    assert not any("type=env" in ln and "RESTIC_PASSWORD" in ln for ln in restore["restic"])
+    in_manifest = set(manifest["secrets"].values()) | {
+        k for spec in manifest["composed_secrets"].values() for k in spec["from"].values()
+    }  # restic's S3 keys are one composed secret (#149 Q4)
+    assert {k.upper() for k in READ_NAMES} <= in_manifest
+    assert "restic_read_aws_credentials" in manifest["composed_secrets"]
 
 
 @needs_compose
@@ -282,7 +288,8 @@ def test_read_mode_refuses_writes_and_reads_the_source(read_env, capsys) -> None
     assert cmd[-1] == "info" and "pgbr_s3_read_secret,type=env,target=PGBACKREST_REPO1_S3_KEY_SECRET" in cmd
     rc, r = sub(read_env, "files", "snapshots")
     cmd = shlex.split(r.calls[-1][-1])
-    assert "restic_read_password,type=env,target=RESTIC_PASSWORD" in cmd
+    assert "restic_read_password,type=mount,target=/run/secrets/restic_password,mode=0400" in cmd
+    assert "RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in cmd
     assert cmd[-2:] == ["--no-lock", "snapshots"]
 
 
