@@ -42,12 +42,10 @@ from catalpa_tooling.pgbackrest_db import (
     run_pg_dump_to_file,
     run_pg_restore,
 )
-from catalpa_tooling.pgbackrest_volume_config import (
+from catalpa_tooling.stack_volumes import (
     external_stack_volume_names,
     project_labelled_volume_names,
     remove_images,
-)
-from catalpa_tooling.pgbackrest_volume_config import (
     # Aliased: `_teardown_worktree_stack` has a `remove_volumes: bool` parameter.
     remove_volumes as remove_volumes_fn,
 )
@@ -1755,7 +1753,7 @@ def _create_seed_volume(
     spec: dict[str, Any],
 ) -> None:
     """Create one seed volume with the labels Compose looks for, so the next ``up`` adopts it."""
-    from catalpa_tooling.pgbackrest_volume_config import _docker_env_for_remote, _ensure_volume
+    from catalpa_tooling.stack_volumes import _docker_env_for_remote, _ensure_volume
 
     try:
         _ensure_volume(

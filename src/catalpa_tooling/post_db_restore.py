@@ -12,7 +12,7 @@ from typing import Any
 from catalpa_tooling.compose import _compose, manage_exec_args, manage_run_args
 from catalpa_tooling.config import DbPsqlRestoreEntry, ProjectConfig
 from catalpa_tooling.host_storage import ensure_host_storage
-from catalpa_tooling.pgbackrest_volume_config import ensure_external_stack_volumes
+from catalpa_tooling.stack_volumes import ensure_external_stack_volumes
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.storage_config import (
     StorageConfigError,

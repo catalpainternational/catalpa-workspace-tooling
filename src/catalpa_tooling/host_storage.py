@@ -18,7 +18,7 @@ from catalpa_tooling.host_storage_mount import (
     verify_host_mount_path,
     verify_host_mount_path_for_docker_host,
 )
-from catalpa_tooling.pgbackrest_volume_config import ensure_external_stack_volumes
+from catalpa_tooling.stack_volumes import ensure_external_stack_volumes
 from catalpa_tooling.storage_config import (
     default_do_volume_name,
     StorageVolumeSpec,
