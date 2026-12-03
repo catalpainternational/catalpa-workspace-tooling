@@ -372,7 +372,7 @@ find a valid repository`). Compose now does what quadlet does (`_replay_wal_here
 second one-off with the read settings starts a temporary PostgreSQL, replays the source's WAL, promotes and stops it, and `db`
 is recreated once, normally, on a recovered cluster. The read key lives only in the transient one-offs, never in `db`; details,
 `--target-action` handling and failure semantics in [PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-changes-in-dk). Run against a
-real POSIX repository with real Docker (`test-dk-read-recovery.sh`); not against real S3.
+real POSIX repository with real Docker (`test-dk-read-recovery.sh`), and then by the maintainer against real S3 (2026-12-03).
 
 **Hand-tested** (2026-12-03, a Fedora CoreOS droplet; a throwaway quadlet env copied from a project's
 staging, `backups: [db, files]`, no `restore_from`, its own Spaces bucket; `host create` on a new volume
@@ -406,9 +406,11 @@ one-off (`docker compose run … -u postgres -e NAME … --entrypoint pgbackrest
 in dk's process env, `PGBACKREST_PG1_PATH` from `ops.pgbackrest.pg1_path`), with no conf volume and no helper. **Before this
 fix such a restore ran pgBackRest with no config at all** (the opted-in project no longer materializes the conf volume):
 found by the maintainer's hand-test, not by #291. The READ key and secret sit in that one-off's environment and show in
-`docker inspect` until it exits (the same accepted exposure as the quadlet `restore_spec`). **Built and
-unit-tested only: not run against a real helper image, a real S3 repository or Podman; compose read mode
-(`restore_from`) on an opted-in project has a local stub proof (the READ settings reach pgBackRest) but no real-S3 restore yet: the maintainer re-runs Part C** (the checklist is in
+`docker inspect` until it exits (the same accepted exposure as the quadlet `restore_spec`). **Compose, hand-tested
+with real S3 on 2026-12-03** (b27cd42, local Docker, the local-e2e stub image with its helper entrypoint, real Postgres): write mode (`stanza-create`, `info`, `verify`, a full
+backup, `db restore`) and read mode (`restore_from`: restore one-off, replay one-off, one normal recreate of `db`, ending with no secret files, no conf, no
+`PGBACKREST_REPO1_S3*` variables), and the missing-helper and could-not-check messages from the real CLI. **Quadlet is untested** (built and unit-tested only: not run on a
+real host or Podman), as is a real Bero image with the helper (slice 6) and a read-mode source with non-default `max_connections` (the checklist is in
 [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md#slice-2a-hand-test-plan)). Separately, `restorable()` no longer treats a failing lookup as an empty repository for any env: a non-zero
 exit or unparseable output stops `host create` ("not starting an empty volume over backups that may exist"); an
 exit 0 with no backup (restic: no repository) is still "nothing to restore". **Found by a hand-test, and the first fix was incomplete:** with a bad S3 key `pgbackrest --output=json info` exits 0 and reports the failure inside the JSON (`[{"backup": [], "name": "main", "status": {"code": 99, "message": "other"}}]`), which read as "no backup yet". Now every stanza's `status.code` is checked: 0, 1 and 2 (ok, missing stanza path, no valid backups) and an empty list count as empty, every other code (99, and 3 to 6 as pgBackRest documents them) stops with `dk <env> db info` as the place to see the detail. For restic, "Is there a repository at the following location?" is printed for a missing repository and for access denied alike, so it no longer counts: an access-denied/403/credentials message is a failure, and only exit 10 or "repository does not exist" is empty. **Still unproven:** the exact JSON of a genuinely empty repository (code 1 or 2 is assumed, plus `[]`), the codes 3 to 6 from memory of pgBackRest's docs, and restic's exit code for a missing repository on S3. **Testable

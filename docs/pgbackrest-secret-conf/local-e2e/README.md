@@ -5,6 +5,9 @@ It tries dk's write mode (the `pgbackrest-secret-conf` helper) and read mode (`r
 variables of the restore one-off) with local Docker. Non-secret files only: credentials are yours to create.
 The stub image is not the Bero image (slice 6): it is `postgres:18`, pgBackRest, `ca-certificates`, the
 reference helper and an entrypoint that runs `pgbackrest-secret-conf --optional --user postgres`.
+**Validated end to end on 2026-12-03** (b27cd42, local Docker, a real Spaces bucket): Part B, Part C (restore, WAL replay, one normal recreate of `db`; the final `db` has no
+secret files, no conf and no `PGBACKREST_REPO1_S3*` variables) and Part D's messages all behave as written below; the gotchas are what that run found. Still not covered here:
+Podman and quadlet, the real Bero image (the stub entrypoint stands in), and a source database with non-default `max_connections`.
 **Never on a real project: a new, never-used Spaces bucket (sgp1) and throwaway local volumes only.**
 
 ## Setup
@@ -80,7 +83,10 @@ read-mode restore; a `--type=` without `--target-action` gets `promote`.
 
 - Change `compose.yml`'s image to `postgres:18` (no helper): `dk dev db configure verify` stops with the missing-helper
   message naming `docs/PGBACKREST_ENV.md#one-off-containers-the-pgbackrest-secret-conf-helper-contract-v1`.
-- `DOCKER_HOST=tcp://127.0.0.1:1 dk dev db configure verify` says it could not check, not that there is no helper.
+- Set `docker_host: tcp://127.0.0.1:1` in `docker/envs/dev/info.yaml` (dk overrides a `DOCKER_HOST` set in the shell with the env's own
+  `docker_host`, so the shell variable does nothing here) and run `dk dev db configure verify`: it says it could not check the image of
+  the `db` service (`Cannot connect to the Docker daemon … This says nothing about whether the helper is there`), not that there is no helper.
+  Remove the line afterwards.
 
 ## Clean up
 

@@ -25,8 +25,7 @@
   `postgres_conf/30-…archive.conf`, so `archive_command` comes from the image's entrypoint (Bero slice 6). A one-off
   also gets the dc-backup TLS override (CA, `extra_hosts`) like `db` does, which the old restore never did. The `db`
   service name (`stack.services.db`) is now used throughout `db restore` (stop, run, start, log wait, cleanup).
-  A compose config dk cannot read now prints a warning instead of silently meaning "not opted in". **Needs an image with the helper (Bero slice 6); untested against one**: unit tests, and
-  `docs/pgbackrest-secret-conf/test-dk-one-offs.sh` against a local stub image, only. Hand-test plan in
+  A compose config dk cannot read now prints a warning instead of silently meaning "not opted in". **Hand-tested on compose on 2026-12-03** (local Docker, a stub db image with the helper and a real Spaces bucket): write mode (`stanza-create`, `info`, `verify`, backup, `db restore`) and read mode (restore, WAL replay, one recreate of `db`), and the missing-helper and could-not-check messages. **Still untested:** a real Bero image with the helper (slice 6), Podman and the quadlet one-offs on a real host, a droplet, and a read-mode restore from a source with non-default `max_connections` (the replay's temporary PostgreSQL runs on defaults plus the restored config, as on quadlet). Hand-test plan in
   `docs/M8_SECRETS_AS_FILES.md`.
 - **pgBackRest's S3 key and secret on quadlet (Fedora CoreOS) hosts become files for a project that declares them as compose
   secrets (#149, slice Q5).** If the compose file declares `secrets:` sourced from `PGBR_S3_WRITE_KEY` and

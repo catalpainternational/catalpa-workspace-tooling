@@ -220,8 +220,12 @@ mounts the secrets at a non-default target: the one-off runs as `postgres`, the 
 secret-looking variable is in its environment, and `pgbackrest info` gets past `requires option: repo1-s3-key`
 to a connection error (that run's `info` JSON is the fixture of the unit tests).
 
-**Not tested:** the helper inside the real Bero `db` image or under its entrypoint (slice 6); a real
-backup, `stanza-create` or restore using the file; Podman (`--entrypoint` and `Secret=` lines work the
+**Hand-tested end to end with real S3 (2026-12-03, b27cd42, the local-e2e stub image and its entrypoint):** `stanza-create`, `info`, `verify`, a full backup and a real
+`db restore` through the helper with no conf volume (compose, write mode), and a read-mode restore (variables, then the WAL replay one-off, then one normal
+recreate of `db`: it ends with no secret files, no conf and no `PGBACKREST_REPO1_S3*` variables). The CLI's missing-helper and could-not-check messages were seen
+for real.
+
+**Not tested:** the helper inside the real Bero `db` image or under its entrypoint (slice 6; the stub entrypoint stands in); Podman (`--entrypoint` and `Secret=` lines work the
 same way, but it was not run); a value with leading or trailing spaces (`$(cat …)` keeps leading
 spaces and drops trailing line breaks, and pgBackRest's ini parser may trim: S3 keys are alphanumeric
 or base64, which is what was tested); an image without `gosu`.
@@ -267,8 +271,7 @@ check", never as "no helper"). For an opted-in project `materialize_configs` no 
 TLS override (`extra_hosts`, the CA mount) is part of every helper one-off including `db restore`, which the
 conf-volume restore never had; `--dry-run` writes nothing and says so; the conf-volume code (group A) stays for projects that did not opt in (slice 2b, deferred to 2.x);
 the empty conf volumes that `ensure_external_stack_volumes` still creates for compose are left (a project that
-opted in may keep or drop them in its compose file). Untested: everything that needs an image with the helper and a
-real S3 repository (`docs/M8_SECRETS_AS_FILES.md`, "Slice 2a hand-test plan").
+opted in may keep or drop them in its compose file). Hand-tested on compose with real S3 and the stub image (2026-12-03); untested: the real Bero image, Podman and quadlet one-offs, a droplet, and a read-mode source with non-default `max_connections` (the replay's temporary PostgreSQL runs on defaults plus the restored config, as on quadlet: check Bero's db settings before relying on read-mode restores). See `docs/M8_SECRETS_AS_FILES.md`, "Slice 2a hand-test plan".
 
 The conf-volume machinery below is what slice 2b will remove: `materialize_configs`, `volume_names`,
 `render_pgbackrest_ini`, `ensure_pgbackrest_conf_before_restore`,
@@ -339,8 +342,7 @@ pulled here. The mechanism is the same for the two S3 options; **S3 itself was n
 
 Not tested: S3 and MinIO; the `archive-async` spool process across a key rotation (the container is
 recreated by a changed secret, which restarts it, so the stale-key case shouldn't arise, but it is
-untested); a real read-mode restore against real S3 (the maintainer re-runs Part C of
-`docs/pgbackrest-secret-conf/local-e2e/README.md`) and Podman; a real Bero `db` image and its `01-init.sh`.
+untested); Podman; a real Bero `db` image and its `01-init.sh`. (Real S3, write and read mode on compose, was hand-tested on 2026-12-03: see "One-off containers".)
 
 ## Open questions
 
