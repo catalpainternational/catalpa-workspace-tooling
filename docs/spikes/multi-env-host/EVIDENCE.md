@@ -429,6 +429,55 @@ catsite → 127.0.0.1:20020 (bero's):  refused
 bero    → 127.0.0.1:20010 (catalpa-site's): refused
 ```
 
+### Josh's shape: a plain staging beside a blue/green prod, of one project
+
+The notes test project ([`vm/notes`](vm/notes)) has `staging` as a plain env in account `notes`
+and `prod` as a blue/green site in `site`, `blue` and `green`, on the same server as the two
+projects above. dk accepted it as is: accounts group by project and env.
+
+```console
+$ (notes) dk staging --yes                 # 33 s
+  caddy.service active   db.service active   web.service active
+staging.notes.vm.test/ 200
+$ (notes) dk prod deploy                   # the first deploy, 7 s
+blue is live (the first deploy: nothing was stopped).
+{"colour": "blue", "units": "1", "app": "1", "notes": [], …}
+```
+
+A switch to green (units v2), Partisipa's order, with a probe asking all four sites through
+the edge in turn (about every 0.5 s; log `switch1.log` in ~/sessions/cwt-shared on promax):
+
+```console
+$ (notes) dk prod deploy
+Stopping blue: the site is down until green answers.
+  site: bin/snapshot-db prod freeze
+  site: bin/switch-site prod green 20060
+green is live; the site was down 16 s.
+notes prod:   52× 200 blue · 14× 503 · 24× 200 green     (503s for 4.8 s)
+staging:      90× 200      catalpa-site: 90× 200      bero: 90× 200
+```
+
+dk's "down 16 s" counts from the moment it starts stopping blue; visitors saw 503s for 4.8 s
+of it, because blue keeps answering while it stops (its web ignores SIGTERM for 10 s). The
+other three sites, in their own accounts, didn't notice.
+
+### Holding requests during the switch (Josh's option A): not measured
+
+Josh (3 Dec): error pages for now; evaluate holding requests as a measurement only, since the
+gap differs per project and per release. Not done before the 12:30 stop. What the run showed
+about how to do it:
+
+- The hold belongs in the site's own front (the project's `switch-site` writes its Caddyfile),
+  as `reverse_proxy … { lb_try_duration <t> }`, not in dk or the host edge.
+- It can't be tried by editing the installed hook on the server: dk reinstalls the site's
+  files on the next deploy, and changing them in the project restarts the site's units (front
+  and database) before the switch, which would muddy the measurement. A fair test needs the
+  hold in the project's `switch-site` from the first deploy, then several switches, one with a
+  slow start (a sleep in the migration), with and without the hold.
+- Following green's health instead of a fixed time is possible in Caddy (active health checks
+  on the upstream, with `lb_try_duration` as the cap), so a visitor waits until green answers
+  or the cap runs out (inferred from Caddy's docs, not tried).
+
 ### What the real projects needed (findings for dk)
 
 - **A test registry still asks for a login.** dk treats every registry but Docker Hub as
