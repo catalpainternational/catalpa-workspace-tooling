@@ -424,3 +424,48 @@ def test_every_dk_restic_command_uses_the_files_on_a_rendered_env(monkeypatch: p
         compose_backups.restic(b, sub, argparse.Namespace(), dry_run=False)
     compose_backups.files_restore(b, "latest", yes=True, dry_run=False)
     assert seen == {n: True for n in ("run_backup", "run_init", "run_snapshots", "run_check", "run_stats", "run_restore")}
+
+
+
+# --- combined with the Zabbix PSK file (slice 3, #293) ------------------------------------------
+
+from tests.test_compose_render import bero_zabbix  # noqa: E402,F401  (fixture: monitoring + backups [db, files])
+
+
+def test_combined_render_psk_has_a_group_restic_files_are_root_only(bero_zabbix) -> None:  # noqa: F811
+    files = render_compose_env(bero_zabbix, "staging").files
+    m = json.loads(files["manifest.json"])
+    sf = m["secret_files"]
+    psk = next(v for k, v in sf.items() if k.endswith("zabbix-agent2.psk"))
+    assert psk["mode"] == "0640" and psk["group"] == 1995
+    restic = {k: v for k, v in sf.items() if "/restic-secrets/" in k}
+    assert len(restic) == 4 and all(v["mode"] == "0600" and "group" not in v for v in restic.values())
+    # Only the agent and its proxy are services; restic's units are timer-started one-shots, which a
+    # restart would RUN (a backup), so no restic file is in service_files.
+    assert sorted(m["services"]) == ["bero_shape-zabbix-agent2-docker-ro.service", "bero_shape-zabbix-agent2.service"]
+    reads = {p for paths in m["service_files"].values() for p in paths}
+    assert not any("/restic-secrets/" in p for p in reads)
+    assert any(p.endswith("zabbix-agent2.psk") for p in reads)
+    # No Zabbix or restic secret in any env file, unit or script text.
+    blob = "\n".join(v for k, v in files.items() if k.startswith(("env/", "systemd/", "zabbix/")) and not k.endswith(".sh"))
+    assert "RESTIC_PASSWORD=" not in blob and "ZBX_TLSPSK=" not in blob
+
+
+def test_combined_push_apply_and_blocking(bero_zabbix) -> None:  # noqa: F811
+    c = _committed(bero_zabbix)
+    creds = {**CREDS, "zbx_tlspsk": "0123456789abcdef0123456789abcdef", "zbx_tlspskidentity": "t"}
+    host = _Host()
+    assert ch.push_secret_files(host, c, creds, dry_run=False) == 0
+    script = host.scripts[-1]
+    assert 'chown 0:1995 "$t"' in script and script.count("chown") == 1  # only the PSK; restic stays root
+    # An empty host with the agent already running: apply must not restart it before the push.
+    empty = ch.parse_state("")
+    plan = ch.make_plan(c, empty)
+    missing = {m.split(" (", 1)[0] for m in plan.secrets_missing}
+    assert any(p.endswith("zabbix-agent2.psk") for p in missing) and f"{DIR}/restic_password" in missing
+    # A new restic unit that is not yet running is never blocked: it is not in service_files.
+    r = ch.Restarts(timers=[], reload=True, services=["bero_shape-zabbix-agent2.service"])
+    blocked = ch.restarts_blocked_by_secrets(c, plan, r)
+    assert blocked and all("zabbix-agent2" in b and "restic" not in b for b in blocked)
+    r2 = ch.Restarts(timers=["bero_shape-restic-files-backup.timer"], reload=True, services=[])
+    assert ch.restarts_blocked_by_secrets(c, plan, r2) == []
