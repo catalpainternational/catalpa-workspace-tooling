@@ -94,7 +94,7 @@ def state_script(c: Committed) -> str:
         "set -u",
         "f() { if [ -f \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" \"$(stat -c %a \"$1\")\" "
         "\"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; else printf 'M\\t%s\\n' \"$1\"; fi; }",
-        "s() { if [ -f \"$1\" ]; then printf 'P\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\"; else printf 'Q\\t%s\\n' \"$1\"; fi; }",
+        "s() { if [ -f \"$1\" ]; then printf 'P\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" \"$(stat -c %u:%g \"$1\")\"; else printf 'Q\\t%s\\n' \"$1\"; fi; }",
         "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; else printf 'X\\t%s\\n' \"$1\"; fi; }",
     ]
     lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
@@ -151,6 +151,8 @@ class HostState:
     """Path → is it a mount point."""
     docker_gid: int | None = None
     """The host's ``docker`` group id; None when it has none or wasn't asked."""
+    secret_owners: dict[str, str] = field(default_factory=dict)
+    """Secret file path → its numeric ``uid:gid``, for those that exist."""
 
 
 def parse_state(out: str) -> HostState:
@@ -163,8 +165,10 @@ def parse_state(out: str) -> HostState:
             )
         elif p[0] == "M":
             s.files[p[1]] = None
-        elif p[0] == "P" and len(p) == 3:
+        elif p[0] == "P" and len(p) in (3, 4):
             s.secret_files[p[1]] = int(p[2], 8)
+            if len(p) == 4:
+                s.secret_owners[p[1]] = p[3]
         elif p[0] == "Q":
             s.secret_files[p[1]] = None
         elif p[0] == "L" and len(p) == 3:
@@ -260,6 +264,10 @@ def make_plan(c: Committed, state: HostState) -> Plan:
             p.secrets_missing.append(path)
         elif have_mode != int(spec["mode"], 8):
             p.secrets_missing.append(f"{path} (mode {have_mode:o}, want {spec['mode']})")
+        elif spec.get("group") is not None and state.secret_owners.get(path) != f"0:{spec['group']}":
+            # Root's file, in the group the unprivileged agent runs as (a number: the host needn't have it).
+            have = state.secret_owners.get(path, "unknown")
+            p.secrets_missing.append(f"{path} (owner {have}, want 0:{spec['group']})")
     return p
 
 
@@ -287,6 +295,16 @@ def restarts_for(c: Committed, p: Plan) -> Restarts:
         if u not in enabled_now and changed_dests & set(reads)
     )
     return Restarts(timers=restart, reload=bool(unit_files), services=services)
+
+
+def restarts_blocked_by_secrets(c: Committed, p: Plan, r: Restarts) -> list[str]:
+    """``unit: path`` for each service ``apply`` would restart that reads a secret file the host
+    lacks (or has with the wrong mode or group). The restart would stop a working agent, so
+    ``apply`` refuses until ``secrets push`` has written it."""
+    bad = {m.split(" (", 1)[0] for m in p.secrets_missing}
+    reads = c.manifest.get("service_files") or {}
+    secrets = set(c.manifest.get("secret_files") or {})
+    return [f"{u}: {path}" for u in r.services for path in sorted(bad & secrets & set(reads.get(u, [])))]
 
 
 def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) -> str:
@@ -354,6 +372,7 @@ def push_secret_files(
             else f"[ -d {q(posixpath.dirname(dest))} ] || install -d -m 0755 {q(posixpath.dirname(dest))}",
             f't=$(mktemp {q(dest + ".dk-XXXXXX")})',
             f"printf %s {q(payload)} | base64 -d > \"$t\"",
+            *([f'chown 0:{int(spec["group"])} "$t"'] if spec.get("group") is not None else []),
             f'chmod {spec["mode"]} "$t"',
             f'mv -f "$t" {q(dest)}',
             f"echo pushed {q(dest)}",

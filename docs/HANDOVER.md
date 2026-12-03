@@ -24,7 +24,7 @@ An env with `render: true` has its host files committed under `docker/envs/<env>
 | Backup units, timers and scripts | `backups:` and `ops.systemd_units` | `sh install.sh` on the host |
 | Zabbix agent (unit, userparameters, env keys) | `monitoring: zabbix` | `sh install.sh`; the env file is replaced whole, so a key only the host has is removed |
 | Storage directories | `storage.volumes` | `sh install.sh` makes missing path-only directories |
-| Secret files (`*.secret.env`, and restic's `restic-secrets/` directory) | `credentials.yaml` | create each from its `secrets/*.example`, mode 0600 |
+| Secret files (`*.secret.env`, the Zabbix `zabbix-agent2.psk`, and restic's `restic-secrets/` directory) | `credentials.yaml` | create each from its `secrets/*.example`, with the owner and mode it says (the PSK file: `chown 0:1995`, `chmod 0640`; restic's files: root, 0600) |
 
 Every part is a separate set of files, so a partner can keep monitoring and drop backups by deleting
 `monitoring:` and rendering again, or by not installing those files. `README.md` in the render
@@ -64,9 +64,9 @@ rewriting `aws_credentials`; the next run reads it.
 
 ## What the files do not do
 
-The pgBackRest stanza and the Zabbix agent's PSK still travel in `*.secret.env` files that become container
-environment, which anyone with docker access, or an infostealer reading process environments, can read (#149).
-restic's secrets no longer do; the Zabbix PSK and pgBackRest are the remaining compose slices.
+The pgBackRest stanza (and the Zabbix agent's TLS identity, which is not secret) still travel in `*.secret.env` files that become
+container environment, which anyone with docker access, or an infostealer reading process environments, can read
+(#149). restic's secrets and the Zabbix PSK no longer do; pgBackRest is the remaining compose slice.
 
 ## Designs behind the gaps
 

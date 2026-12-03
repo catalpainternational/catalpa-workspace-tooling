@@ -48,8 +48,10 @@ room for per-target renders):
    file and the agent's env file, all three owned whole by the render (`ZBX_SERVER_HOST`,
    `ZBX_HOSTNAME`, `ZBX_ACTIVE_ALLOW`, `ZBX_METADATA`, other non-secret `ZBX_*` from `env:`, and
    `ZBX_TLSCONNECT=psk` when both PSK credentials exist). `apply` replaces the file, so a key only
-   the host has is shown by `diff` and removed. Credential-valued keys (the TLS PSK and its
-   identity) go to a pushed `zabbix-agent2.secret.env` that the unit reads as a second
+   the host has is shown by `diff` and removed. The TLS PSK goes to a pushed file,
+   `zabbix-agent2.psk` (root, group 1995, 0640), bind-mounted read-only and named by `ZBX_TLSPSKFILE`
+   (#149 slice 3, [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#slice-3-the-zabbix-psk-as-a-file-on-compose-hosts));
+   its identity goes to a pushed `zabbix-agent2.secret.env` that the unit reads as a second
    `--env-file`. The agent is unprivileged, with a read-only Docker proxy and a backup-status timer
    beside it (#144, [ZABBIX_PRIVILEGES.md](ZABBIX_PRIVILEGES.md)).
    `apply` enables the unit and restarts it when its unit, userparameters or env file

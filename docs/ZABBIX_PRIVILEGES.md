@@ -33,7 +33,7 @@ unprivileged without the units below, which only `render` installs. Move such an
 
 Gone from the old unit: `--privileged`, `--user 0:0`, `--group-add <docker gid>`, `docker.sock`,
 `-v /proc:/host/proc`, `-v /sys:/host/sys`, `chroot`, and `docker pull` on every start. The
-credentials (`zabbix-agent2.secret.env`, 0600, root) are read by `docker run`, not mounted.
+PSK identity (`zabbix-agent2.secret.env`, 0600, root) is read by `docker run`; the PSK itself is a file (`zabbix-agent2.psk`, root, group 1995, 0640) bind-mounted read-only at `/run/secrets/zbx_tlspsk` and named by `ZBX_TLSPSKFILE`, so it is not in the container's environment.
 
 ## The Docker proxy
 

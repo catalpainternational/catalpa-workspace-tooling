@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A compose host's Zabbix agent reads its TLS PSK from a file, not from its environment (#149, slice 3).** On a
+  rendered compose host (`render: true`, `monitoring: zabbix`) `zbx_tlspsk` is pushed by `secrets push` as its own
+  file, `zabbix-agent2.psk` beside the other Zabbix files (root, group 1995, mode 0640), bind-mounted read-only with
+  `--mount type=bind` at `/run/secrets/zbx_tlspsk`, and the agent starts with `ZBX_TLSPSKFILE`. The key is no longer in
+  `zabbix-agent2.secret.env` (which keeps only the identity, and is no longer rendered when there is none), the unit,
+  `docker inspect`, `/proc/<pid>/environ` or the command line. `diff` and `apply` report the file missing, wrongly moded
+  or wrongly owned (`0:1995`); `apply` refuses to restart a running agent while its secret file is missing or wrong, so
+  **migrate an existing host with `secrets push` first, then `apply`** (steps in `docs/COMPOSE_SECRETS.md`). A host
+  without monitoring or without `zbx_tlspsk` is unchanged. Setting `ZBX_TLSPSKFILE` by hand alongside the credential is
+  refused. Tested locally with the pinned agent image; a droplet hand-test is still to do.
 - **restic's secrets reach its containers as files on rendered compose hosts (`render: true`), not as environment
   variables (#149, slice 4; the quadlet side was Q4).** The repository, the password and the S3 keys used to sit in
   `restic-files-backup.secret.env` and became the container's environment (`/proc/<pid>/environ`, `docker inspect`).
