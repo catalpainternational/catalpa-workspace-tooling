@@ -42,7 +42,7 @@ An entrypoint that exports a value it read from a file does not help: the export
 | Q2 | `check` and `secrets push` for compose secrets | merged (#283), hand-tested |
 | Q3 | Zabbix agent PSK as a mounted file | merged (#284), hand-tested together with Q4 |
 | Q4 | restic as files; `secrets push` composes the AWS credentials file | merged (#286), hand-tested |
-| Q5 | pgBackRest S3 key and secret as files | **built**, [PR #289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289), not hand-tested. dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; `db restore`, `restore` and `host create`'s restore check are refused for an opted-in env until the image gives the one-offs (which skip its entrypoint) a way to read the files. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-not-hand-tested) |
+| Q5 | pgBackRest S3 key and secret as files | merged ([#289](https://github.com/catalpainternational/catalpa-workspace-tooling/pull/289)); the `restorable()` change hand-tested on a droplet, the opt-in itself not (no image reads the files yet). dk side only: a project that declares the two S3 credentials as compose secrets gets them as mounts in `db`, no `type=env`; others unchanged. Only Bero slice 6 can prove archive-push, `db backup`, `db info` and `db restore`; `db restore`, `restore` and `host create`'s restore check are refused for an opted-in env until the image gives the one-offs (which skip its entrypoint) a way to read the files. Details: [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md#q5-status-built-partly-hand-tested) |
 
 ## Decisions already made
 
@@ -96,4 +96,6 @@ A compose (Ubuntu) host is the same idea with a `render: true` env, the `digital
 - `restic_read_*` / `pgbr_s3_read_*` credentials without `restore_from` are refused by `check`.
 - `direnv` may run `uv sync` and put the pinned release back over an editable install: pin `pyproject.toml` on the throwaway branch instead.
 - A heredoc pasted into a terminal can break (zsh parse errors): have the agent write the file, or use a single-line `printf`.
-- In zsh, `path` is tied to `PATH`: never use it as a loop variable.
+- In zsh, `path` is tied to `PATH`: never use it as a loop variable. In zsh `$B:src` is a modifier, not `$B` followed by `:src`: write `${B}:src`.
+- `pgbackrest info` exits 0 when it cannot reach the repository (bad key, 403) and reports the failure only inside its output (`--output=json`: a stanza with `status.code` 99 and no backups; text: `status: error (other)`). Never judge success by the exit code. `dk <env> db info` has the same exit-0 behaviour. Also, `podman exec db pgbackrest …` must run `--user postgres`: pgBackRest refuses to run as root.
+- Unit tests that mock a command's output can't see this class of bug: a hand-test on a host found it (Q5, #289). When a change depends on what an external command prints or returns, capture the real output once and put it in a test.

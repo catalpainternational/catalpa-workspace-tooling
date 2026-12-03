@@ -325,7 +325,7 @@ mounted), `secrets push`, `apply`. The old secrets are not removed by dk (`diff`
 `podman secret rm` them by hand once the new unit has run). Until `secrets push` the new unit cannot
 start (a missing secret fails the unit), so push before `apply`.
 
-### Q5 status: built, not hand-tested
+### Q5 status: built, partly hand-tested
 
 pgBackRest's S3 key and secret on a quadlet host are files for a project that opts in, as on compose hosts
 (slice 1, `pgbackrest_env.py`): the compose file declares both as `secrets:` sourced from `PGBR_S3_WRITE_KEY`
@@ -364,6 +364,17 @@ running container either way.
 **Read mode** (`restore_from`, `pgbr_s3_read_*`) is unchanged: `db` never gets the read keys, and the one-off
 restore container still gets them as `type=env` (`restore_spec`). Moving them to files needs the same
 entrypoint support the write side waits for; not done here.
+
+**Hand-tested** (2026-12-03, a Fedora CoreOS droplet; a throwaway quadlet env copied from a project's
+staging, `backups: [db, files]`, no `restore_from`, its own Spaces bucket; `host create` on a new volume
+without `--empty`; results on #289). This tested `restorable()` and its refusals for an env that is **not**
+opted in (no image reads the files yet), not the opt-in mounts. With real keys and empty repositories both
+lookups count as "nothing to restore yet" (an empty pgBackRest repository, an uninitialised restic repository on
+S3) and the stack starts. A bad pgBackRest key (`pgbackrest info` exits 0, `status.code` 99) and a bad restic key
+(`Access Denied`, exit 1) each stop `host create` with "Not starting an empty volume over backups that may
+exist"; before the second fix the pgBackRest case started an empty database. **Not proven:** the exact JSON of a
+genuinely empty pgBackRest repository (the happy path took a "nothing to restore" branch; which one was not
+captured) and restic's exit code for a missing repository on S3.
 
 **Cannot be proven until the entrypoint exists (Bero slice 6).** The image's entrypoint must read the two
 files and write a 0600 pgBackRest conf; until then `db` of an opted-in project has no S3 credentials, so
