@@ -670,25 +670,11 @@ def compose_secret(name: str, spec: dict, by_key: dict) -> tuple[str, str]:
     entry, ``{"format": "aws-credentials", "from": {field: credential key}}``. The credentials
     file for restic's S3 keys is built here, from the keys in ``credentials.yaml``, so the
     next ``secrets push`` refreshes it when either one is rotated."""
-    from catalpa_tooling.fcos.backups import AWS_CREDENTIALS_FORMAT, aws_credentials_file
+    from catalpa_tooling.aws_credentials import AWS_CREDENTIALS_FORMAT, compose_aws_credentials
 
     if spec.get("format") != AWS_CREDENTIALS_FORMAT:
         return "", f"{name}: unknown composed secret format {spec.get('format')!r}"
-    fields, problems = {}, []
-    for field, key in sorted((spec.get("from") or {}).items()):
-        value = by_key.get(key.upper())
-        if value is None or isinstance(value, dict | list):
-            problems.append(f"credentials.yaml has no {key.lower()}{_makes(key)}")
-        elif str(value) == "":
-            problems.append(f"{key.lower()} is present but empty in credentials.yaml")
-        else:
-            fields[field] = str(value)
-    if problems:
-        return "", f"{name} (built from {', '.join(k.lower() for k in spec['from'].values())}): " + "; ".join(problems)
-    try:
-        return aws_credentials_file(fields), ""
-    except ValueError as exc:
-        return "", f"{name}: {exc}"
+    return compose_aws_credentials(name, spec.get("from") or {}, by_key, _makes)
 
 
 #: Credentials dk makes itself: which command, by prefix.

@@ -9,7 +9,9 @@ import os
 import re
 import subprocess
 import sys
+import signal
 import tarfile
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -452,36 +454,130 @@ def _secrets_tar(files: dict[str, str]) -> bytes:
     return buf.getvalue()
 
 
+#: Label on every throwaway secrets volume, so a leaked one can be found and swept.
+SECRETS_VOLUME_LABEL = "com.catalpa.dk=restic-secrets"
+#: A labelled volume younger than this is left alone by the sweep: it may belong to a run that
+#: has created it and not yet started its container (a concurrent ``dk`` run). Seconds.
+_SWEEP_MIN_AGE_ENV = "DK_RESTIC_SECRETS_SWEEP_MIN_AGE"
+_SWEEP_MIN_AGE_DEFAULT = 300
+_VOLUME_RM_RETRY_SECONDS = 10
+
+
+def _sweep_stale_secrets_volumes(merged: dict[str, str]) -> None:
+    """Remove labelled secrets volumes an earlier run leaked (a killed ``dk``, a dropped SSH link).
+
+    ``docker volume rm`` WITHOUT ``-f``: a volume a container still uses fails harmlessly and
+    stays, so a running one-off (ours or a concurrent one) is never disturbed. Quiet unless it
+    removed something."""
+    from datetime import datetime, timezone
+
+    try:
+        min_age = int((merged.get(_SWEEP_MIN_AGE_ENV) or os.environ.get(_SWEEP_MIN_AGE_ENV) or _SWEEP_MIN_AGE_DEFAULT))
+    except ValueError:
+        min_age = _SWEEP_MIN_AGE_DEFAULT
+    ls = run_cmd(
+        ["docker", "volume", "ls", "-q", "--filter", f"label={SECRETS_VOLUME_LABEL}"],
+        env=merged, capture_output=True, text=True, check=False, print_cmd=False,
+    )  # fmt: skip
+    if ls.returncode != 0:
+        return
+    for name in (ls.stdout or "").split():
+        info = run_cmd(
+            ["docker", "volume", "inspect", "-f", "{{.CreatedAt}}", name],
+            env=merged, capture_output=True, text=True, check=False, print_cmd=False,
+        )  # fmt: skip
+        try:
+            created = datetime.fromisoformat((info.stdout or "").strip().replace("Z", "+00:00"))
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - created).total_seconds() < min_age:
+                continue
+        except ValueError:
+            pass  # unreadable time: treat as old; a volume in use is not removed anyway
+        rm = run_cmd(["docker", "volume", "rm", name], env=merged, capture_output=True, text=True, check=False, print_cmd=False)
+        if rm.returncode == 0:
+            print(f"restic: removed a leftover secrets volume from an earlier run: {name}", file=sys.stderr)
+
+
+def _remove_secrets_volume(name: str, container: str, merged: dict[str, str]) -> None:
+    """Remove the container (it may still run on the Docker host after a Ctrl-C), then the volume,
+    retrying briefly. Never silent about a volume that stays: it holds secrets."""
+    run_cmd(["docker", "rm", "-f", container], env=merged, capture_output=True, check=False, print_cmd=False)
+    deadline = time.monotonic() + _VOLUME_RM_RETRY_SECONDS
+    last = ""
+    while True:
+        r = run_cmd(["docker", "volume", "rm", name], env=merged, capture_output=True, text=True, check=False, print_cmd=False)
+        last = (r.stderr or "").strip()
+        if r.returncode == 0 or "no such volume" in last.lower():
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    host = (merged.get("DOCKER_HOST") or "").strip()
+    where = f" (on DOCKER_HOST={host})" if host else ""
+    print(
+        f"\nWARNING: the Docker volume {name}{where} holds restic secrets (repository, password, S3 keys as files) "
+        f"and could not be removed: {last[-200:]}\n"
+        f"  Remove it yourself:  {'DOCKER_HOST=' + host + ' ' if host else ''}docker rm -f {container}; docker volume rm {name}\n"
+        "  The next restic command from dk also tries to sweep it.",
+        file=sys.stderr,
+    )
+
+
 @contextlib.contextmanager
-def _secrets_volume(merged: dict[str, str]) -> Iterator[str]:
-    """A throwaway Docker volume holding the secret files, removed afterwards.
+def _sigterm_as_exception() -> Iterator[None]:
+    """Turn SIGTERM into an exception while a secrets volume exists, so its ``finally`` runs.
+    (SIGKILL cannot be caught: that volume is swept by the next run.)"""
+    try:
+        old = signal.signal(signal.SIGTERM, lambda *_a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+@contextlib.contextmanager
+def _secrets_volume(merged: dict[str, str], files: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """A throwaway, labelled Docker volume holding the secret files; yields (volume, the name to
+    give the restic container). Removed afterwards, whatever happens.
 
     The values reach it on stdin (``tar x`` in a helper container), never in an argument, an
-    environment variable or ``docker inspect``, and work the same against a remote ``DOCKER_HOST``
-    with no host path to prepare: ``files init`` runs before any ``secrets push``, and a read-mode
-    one-off needs no pushed read set. The volume exists only for the run (``try``/``finally``)."""
-    files = restic_secret_file_contents(merged)
-    name = f"dk-restic-secrets-{uuid.uuid4().hex[:12]}"
-    created = run_cmd(["docker", "volume", "create", name], env=merged, capture_output=True, text=True, check=False)
+    environment variable or ``docker inspect``, and it works the same against a remote
+    ``DOCKER_HOST`` with no host path to prepare: ``files init`` runs before any ``secrets push``,
+    and a read-mode one-off needs no pushed read set. On any exit (including Ctrl-C and SIGTERM)
+    the restic container is removed first, so the volume is no longer in use, then the volume
+    (retried, and loudly reported if it stays). A leaked one is swept by the next run."""
+    _sweep_stale_secrets_volumes(merged)
+    ident = uuid.uuid4().hex[:12]
+    name, container = f"dk-restic-secrets-{ident}", f"dk-restic-{ident}"
+    created = run_cmd(
+        ["docker", "volume", "create", "--label", SECRETS_VOLUME_LABEL, name],
+        env=merged, capture_output=True, text=True, check=False,
+    )  # fmt: skip
     if created.returncode != 0:
         raise RuntimeError(f"docker volume create failed: {(created.stderr or '').strip()[-300:]}")
     try:
-        # The echoed argv holds no value: the files go in on stdin.
-        filled = run_cmd(
-            [
-                "docker", "run", "--rm", "-i", "-v", f"{name}:/s",
-                _SECRETS_VOLUME_HELPER_IMAGE, "tar", "x", "-C", "/s",
-            ],
-            env=merged,
-            input=_secrets_tar(files),
-            capture_output=True,
-            check=False,
-        )  # fmt: skip
-        if filled.returncode != 0:
-            raise RuntimeError("could not write the secret files into a volume: " + (filled.stderr or b"").decode(errors="replace").strip()[-300:])
-        yield name
+        with _sigterm_as_exception():
+            # The echoed argv holds no value: the files go in on stdin.
+            filled = run_cmd(
+                [
+                    "docker", "run", "--rm", "-i", "-v", f"{name}:/s",
+                    _SECRETS_VOLUME_HELPER_IMAGE, "tar", "x", "-C", "/s",
+                ],
+                env=merged,
+                input=_secrets_tar(files),
+                capture_output=True,
+                check=False,
+            )  # fmt: skip
+            if filled.returncode != 0:
+                msg = (filled.stderr or b"").decode(errors="replace").strip()[-300:]
+                raise RuntimeError("could not write the secret files into a volume: " + msg)
+            yield name, container
     finally:
-        run_cmd(["docker", "volume", "rm", "-f", name], env=merged, capture_output=True, check=False)
+        _remove_secrets_volume(name, container, merged)
 
 
 def _restic_image(merged: dict[str, str]) -> str:
@@ -541,14 +637,37 @@ def _docker_run_restic(
     S3 keys reach the container as files (``RESTIC_REPOSITORY_FILE``, ``RESTIC_PASSWORD_FILE``,
     ``AWS_SHARED_CREDENTIALS_FILE``) from a throwaway volume, not as ``-e`` variables."""
     if secret_files:
-        merged_for_files = _merged_process_env_restic(env)
+        merged = _restic_merged(env, secret_files=True)
         try:
-            with _secrets_volume(merged_for_files) as vol:
-                return _run_restic_container(env, volume_mounts, restic_argv, secrets_volume=vol)
+            files = restic_secret_file_contents(merged)
+            with _secrets_volume(merged, files) as (vol, container):
+                return _run_restic_container(env, volume_mounts, restic_argv, secrets_volume=vol, container=container)
         except (ValueError, RuntimeError) as exc:
             print(f"restic: {exc}", file=sys.stderr)
             return 1
     return _run_restic_container(env, volume_mounts, restic_argv, secrets_volume=None)
+
+
+_AWS_AMBIENT_KEYS = (
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION",
+    "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE",
+)  # fmt: skip
+
+
+def _restic_merged(env: dict[str, str], *, secret_files: bool) -> dict[str, str]:
+    """The process environment for a restic ``docker run``. With ``secret_files`` an ``AWS_*`` variable
+    of the operator's own shell is ignored: only dk's credentials (``env``) decide what goes into the
+    credentials file or the region (an ambient key would otherwise be written to the Docker host)."""
+    merged = _merged_process_env_restic(env)
+    if secret_files:
+        own = normalize_restic_credentials(env)
+        _apply_restic_s3_credentials(own)
+        for key in _AWS_AMBIENT_KEYS:
+            if (own.get(key) or "").strip():
+                merged[key] = own[key]
+            else:
+                merged.pop(key, None)
+    return merged
 
 
 def _run_restic_container(
@@ -557,6 +676,7 @@ def _run_restic_container(
     restic_argv: list[str],
     *,
     secrets_volume: str | None,
+    container: str | None = None,
 ) -> int:
     mode = restic_credential_mode(env)
     if mode == "read":
@@ -567,7 +687,7 @@ def _run_restic_container(
         # Read-only IAM policies deny s3:PutObject; restic still tries to write a repo lock. Use the global
         # --no-lock flag so snapshots/restore/check/etc. work against read-only credentials.
         restic_argv = ["--no-lock", *restic_argv]
-    merged = _merged_process_env_restic(env)
+    merged = _restic_merged(env, secret_files=secrets_volume is not None)
     maybe_warn_restic_repository_url(merged.get("RESTIC_REPOSITORY") or "")
     cmd: list[str] = [
         "docker",
@@ -576,6 +696,9 @@ def _run_restic_container(
         "--platform",
         "linux/amd64",
     ]
+    if container:
+        # A name we control, so an interrupted run can `docker rm -f` it before removing the volume.
+        cmd.extend(["--name", container])
     from catalpa_tooling.dc_backup.hosts import (
         docker_add_host_args,
         docker_ca_env_flags_for_restic,

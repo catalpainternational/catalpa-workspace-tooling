@@ -518,11 +518,26 @@ secrets. `restic_*` flat legacy names are read when no `restic_write_*` exists. 
   (`files restore`) and `restore_from` read mode (`restic_read_*`; `--no-lock` kept). They do **not** use the pushed
   directory: dk creates a throwaway Docker volume, fills it over stdin (`tar x` in an `alpine` helper, so no value is
   in an argument, a variable or `docker inspect`), mounts it at `/run/secrets` and removes it afterwards (also on
-  failure). Why: `files init` creates the credentials and runs before any `secrets push`, a read-mode env has no
+  failure; see "The throwaway secrets volume" below). Why: `files init` creates the credentials and runs before any `secrets push`, a read-mode env has no
   pushed read set, and it works the same against a remote `DOCKER_HOST`. The only variable left is
   `AWS_DEFAULT_REGION`. A plain compose env (no `render: true`) is unchanged and still passes `-e`.
 - Not changed, not a compose `render: true` path: `dk <env> install-systemd` and `zabbix install` (refused or
   unused on rendered envs), and `media pull/push` (rsync).
+
+**The throwaway secrets volume (what is on the Docker host during a dk one-off).** A volume
+`dk-restic-secrets-<id>`, labelled `com.catalpa.dk=restic-secrets`, holding the repository URL, the password and (S3
+only) the AWS credentials file as root-owned 0600 files, for the length of the run. It is different from the quadlet
+and host-file design (where the secrets sit in root-only host files or Podman secrets all the time): here they exist on
+the Docker host only while a one-off runs, in a Docker volume (under `/var/lib/docker/volumes`, readable by root and
+by anyone who can run containers there). Cleanup: the restic container has a name dk controls (`dk-restic-<id>`); on
+any exit, including Ctrl-C and SIGTERM (turned into an exception), dk removes that container first, then the volume,
+retrying for up to 10 s, and if the volume still stays it prints a loud WARNING naming the volume and the exact
+`docker volume rm` command. Every one-off first sweeps leaked labelled volumes with `docker volume rm` without `-f`
+(a volume in use is left alone; a volume younger than 5 minutes is skipped so a concurrent run is not disturbed;
+`DK_RESTIC_SECRETS_SWEEP_MIN_AGE` overrides the 300 s). What remains: a SIGKILL of dk, a dropped SSH link or a
+crashed laptop leaves the volume (and, if the restic container is still running, the container) until the next dk
+restic command sweeps it; a volume stays as long as nobody runs one. Ambient `AWS_*` variables of the operator's shell
+are ignored for these one-offs: only dk's own credentials go into the volume.
 
 **A repository that is not S3** (`rest:`, `sftp:`, a local path): same rule as the quadlet code. The AWS file
 exists only when an S3 key credential exists, so such a repository has the repository and password files only, and
@@ -559,10 +574,15 @@ loose file, the migration plan (old secret file removed, new ones missing until 
 `docker`, dk's one-off argv and tar contents with no value in any argument, every `files` subcommand and `restore`
 passing `secret_files` on a rendered env, and a plain env unchanged.
 
-**Not tested:** a real Ubuntu droplet; real Spaces (the previous agents proved the credentials file against real
+**Not tested:** a remote `DOCKER_HOST` one-off (every local run used the local engine; the volume, `tar` over
+stdin, the named container and the sweep are plain Docker CLI calls, but nothing here went over SSH); the status script
+against a real Docker (its text is tested, it was not run); a real Ubuntu droplet; real Spaces (the previous agents proved the credentials file against real
 Spaces on quadlet; the same file and variable are used here, but nothing here ran against one); the Zabbix agent
 reading the new status file; `apply` ordering on a real host; rotation on a host; SELinux hosts (rendered compose
-hosts are Ubuntu); `docker inspect` of the *unit's* container on a host (checked on an equivalent container).
+hosts are Ubuntu); `docker inspect` of the *unit's* container on a host (checked on an equivalent container). **Which part depends on
+the host's Docker setup:** the backup unit/script and the status script bind-mount the root-only `/etc/<project>/restic-secrets`
+directory, so a Docker with user-namespace remapping would see root-owned 0600 files as an unmapped uid and restic
+could not read them (not tested; rendered hosts use default Docker). dk's own one-offs use a volume instead and work either way.
 Remaining exposure, accepted: the files are readable by root and by any process in the restic container, and a
 one-off dk container's secrets volume exists for the duration of the run on the Docker host; `AWS_CA_BUNDLE` and
 `AWS_DEFAULT_REGION` are still variables (not secret).

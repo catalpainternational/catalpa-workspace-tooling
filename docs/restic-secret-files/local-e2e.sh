@@ -132,4 +132,41 @@ for nl in "" '\n'; do
     -e RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository -e RESTIC_PASSWORD_FILE=/run/secrets/restic_password \
     "$RESTIC" --no-lock snapshots 2>&1 | tail -4
 done
+say "6. Cleanup of the throwaway secrets volume: a killed dk must not leave secrets on the Docker host"
+cat > "$WORK/hang.py" <<PY
+import signal, sys
+from catalpa_tooling import restic_files as r
+signal.signal(signal.SIGINT, signal.default_int_handler)   # a background job in a script ignores SIGINT by default
+# an unreachable repository: restic retries for minutes, so the container stays up until it is killed
+env = {"RESTIC_WRITE_REPOSITORY": "rest:http://10.255.255.1:8000/", "RESTIC_WRITE_PASSWORD": "$PW", "COMPOSE_PROJECT_NAME": "x"}
+sys.exit(r._docker_run_restic(env, [], ["snapshots"], secret_files=True))
+PY
+wait_container() { for _ in $(seq 1 60); do docker ps --format '{{.Names}}' | grep -q '^dk-restic-[0-9a-f]*$' && return 0; sleep 1; done; return 1; }
+leftovers() { echo "  restic containers: $(docker ps -a --format '{{.Names}}' | grep -c '^dk-restic-[0-9a-f]*$' || true), labelled secrets volumes: $(docker volume ls -q --filter label=com.catalpa.dk=restic-secrets | wc -l | tr -d ' ')"; }
+echo "-- SIGTERM to dk while restic runs: the container is removed, then the volume"
+uv run --no-sync python "$WORK/hang.py" > "$WORK/hang.log" 2>&1 &
+HP=$!
+wait_container; leftovers
+kill -TERM "$HP"; wait "$HP" 2>/dev/null || true
+leftovers
+echo "-- SIGINT (Ctrl-C):"
+uv run --no-sync python "$WORK/hang.py" > "$WORK/hang.log" 2>&1 &
+HP=$!
+wait_container
+kill -INT "$HP"; wait "$HP" 2>/dev/null || true
+leftovers
+echo "-- SIGKILL to dk (cannot be caught): the volume and the container are left behind ..."
+uv run --no-sync python "$WORK/hang.py" > "$WORK/hang.log" 2>&1 &
+HP=$!
+wait_container
+pkill -KILL -P "$HP" 2>/dev/null || true; kill -KILL "$HP"; wait "$HP" 2>/dev/null || true
+leftovers
+echo "-- ... the next dk run's sweep leaves a volume that is still in use alone (container still running):"
+DK_RESTIC_SECRETS_SWEEP_MIN_AGE=0 dk_restic none version >/dev/null 2>&1
+leftovers
+echo "-- ... and removes it once the orphaned container is gone:"
+docker rm -f $(docker ps -aq --filter name='^dk-restic-[0-9a-f]*$') >/dev/null 2>&1 || true
+DK_RESTIC_SECRETS_SWEEP_MIN_AGE=0 dk_restic none version 2>&1 | grep -E "leftover|^restic [0-9]" | cut -c1-120
+leftovers
+
 say "done"

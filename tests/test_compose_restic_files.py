@@ -324,8 +324,9 @@ def test_one_off_gets_files_from_a_throwaway_volume_not_variables(monkeypatch: p
     monkeypatch.setattr(r, "run_cmd", _fake_run(calls))
     assert r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True) == 0
     cmds = [c["cmd"] for c in calls]
-    assert cmds[0][:3] == ["docker", "volume", "create"]
-    vol = cmds[0][3]
+    create = next(c for c in cmds if c[:3] == ["docker", "volume", "create"])
+    assert create[3:5] == ["--label", "com.catalpa.dk=restic-secrets"]  # labelled, so a leak can be found
+    vol = create[-1]
     fill = next(c for c in calls if c["input"] is not None)
     assert fill["cmd"][:5] == ["docker", "run", "--rm", "-i", "-v"] and fill["cmd"][-4:] == ["tar", "x", "-C", "/s"]
     members = {}
@@ -346,7 +347,10 @@ def test_one_off_gets_files_from_a_throwaway_volume_not_variables(monkeypatch: p
     assert [run[i + 1] for i, a in enumerate(run) if a == "-e" and "=" not in run[i + 1]] == ["AWS_DEFAULT_REGION"]
     argv_text = " ".join(" ".join(c) for c in cmds)
     assert not any(s in argv_text for s in ("pw-SECRET-1", "AKIA-SECRET-2", "sk-SECRET-3", "s3:sgp1.example.com"))
-    assert cmds[-1] == ["docker", "volume", "rm", "-f", vol]  # removed afterwards
+    # removed afterwards: the container first (it may outlive an interrupted client), then the volume
+    assert cmds[-2][:3] == ["docker", "rm", "-f"] and cmds[-2][3].startswith("dk-restic-")
+    assert cmds[-1] == ["docker", "volume", "rm", vol]
+    assert f"--name {cmds[-2][3]}" in " ".join(run)
 
 
 def test_one_off_removes_its_volume_even_when_restic_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,7 +365,7 @@ def test_one_off_removes_its_volume_even_when_restic_fails(monkeypatch: pytest.M
 
     monkeypatch.setattr(r, "run_cmd", fake)
     assert r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True) == 1
-    assert calls[-1]["cmd"][:4] == ["docker", "volume", "rm", "-f"]
+    assert calls[-1]["cmd"][:3] == ["docker", "volume", "rm"]
 
 
 def test_one_off_read_mode_and_a_non_s3_repository(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -469,3 +473,230 @@ def test_combined_push_apply_and_blocking(bero_zabbix) -> None:  # noqa: F811
     assert blocked and all("zabbix-agent2" in b and "restic" not in b for b in blocked)
     r2 = ch.Restarts(timers=["bero_shape-restic-files-backup.timer"], reload=True, services=[])
     assert ch.restarts_blocked_by_secrets(c, plan, r2) == []
+
+
+# --- cleanup of the throwaway secrets volume (review fix 1) --------------------------------------
+
+
+class _FakeDocker:
+    """A fake `docker` through run_cmd: records every call, answers volume ls/inspect/rm."""
+
+    def __init__(self, *, leaked=(), restic=None, volume_rm_fails=False) -> None:
+        self.calls: list[list[str]] = []
+        self.leaked = dict(leaked)  # name → CreatedAt
+        self.in_use: set[str] = set()
+        self.restic = restic  # callable raising or returning a rc
+        self.volume_rm_fails = volume_rm_fails
+
+    def __call__(self, cmd, **kw):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        out, err, rc = "", "", 0
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            out = "\n".join(self.leaked)
+        elif cmd[:3] == ["docker", "volume", "inspect"]:
+            out = self.leaked.get(cmd[-1], "")
+        elif cmd[:3] == ["docker", "volume", "rm"]:
+            name = cmd[-1]
+            if self.volume_rm_fails or name in self.in_use:
+                rc, err = 1, f"Error response from daemon: remove {name}: volume is in use - [abc]"
+            else:
+                self.leaked.pop(name, None)
+        elif "restic/restic:0.18.1" in cmd and self.restic:
+            rc = self.restic()
+        stderr = b"" if kw.get("input") is not None else err
+        return SimpleNamespace(returncode=rc, stdout=out, stderr=stderr)
+
+    def verbs(self) -> list[str]:
+        return [" ".join(c[1:3]) + (" -f" if "-f" in c else "") for c in self.calls]
+
+
+def _no_sleep(monkeypatch) -> None:
+    from catalpa_tooling import restic_files as r
+
+    monkeypatch.setattr(r.time, "sleep", lambda _s: None)
+    t = iter(range(0, 1000, 4))  # each monotonic() call advances 4 s: the 10 s retry window ends fast
+    monkeypatch.setattr(r.time, "monotonic", lambda: next(t))
+
+
+def test_interrupt_removes_the_container_before_the_volume(monkeypatch: pytest.MonkeyPatch) -> None:
+    from catalpa_tooling import restic_files as r
+
+    def boom():
+        raise KeyboardInterrupt
+
+    fake = _FakeDocker(restic=boom)
+    monkeypatch.setattr(r, "run_cmd", fake)
+    with pytest.raises(KeyboardInterrupt):
+        r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True)
+    tail = [c for c in fake.calls if c[:3] in (["docker", "rm", "-f"], ["docker", "volume", "rm"])]
+    assert tail[0][:3] == ["docker", "rm", "-f"] and tail[0][3].startswith("dk-restic-")
+    assert tail[1][:3] == ["docker", "volume", "rm"]
+    name = next(c for c in fake.calls if c[:3] == ["docker", "run", "--rm"] and "--name" in c)
+    assert name[name.index("--name") + 1] == tail[0][3]  # the container we named is the one removed
+
+
+def test_a_volume_that_stays_is_reported_loudly_without_secrets(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from catalpa_tooling import restic_files as r
+
+    fake = _FakeDocker(volume_rm_fails=True)
+    monkeypatch.setattr(r, "run_cmd", fake)
+    _no_sleep(monkeypatch)
+    env = {**_write_env(), "DOCKER_HOST": "ssh://deploy@h.example"}
+    assert r._docker_run_restic(env, [], ["snapshots"], secret_files=True) == 0
+    err = capsys.readouterr().err
+    vol = next(c[-1] for c in fake.calls if c[:3] == ["docker", "volume", "create"])
+    assert "WARNING" in err and vol in err and "holds restic secrets" in err
+    assert f"docker volume rm {vol}" in err and "DOCKER_HOST=ssh://deploy@h.example" in err
+    assert not any(v in err for v in ("pw-SECRET-1", "AKIA-SECRET-2", "sk-SECRET-3", "s3:sgp1"))
+    assert sum(1 for c in fake.calls if c[:3] == ["docker", "volume", "rm"]) >= 2  # it retried
+
+
+def test_a_retry_that_succeeds_is_silent(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from catalpa_tooling import restic_files as r
+
+    fake = _FakeDocker()
+    state = {"n": 0}
+    orig = fake.__call__
+
+    def flaky(cmd, **kw):
+        if list(cmd)[:3] == ["docker", "volume", "rm"] and "dk-restic-secrets-" in cmd[-1]:
+            state["n"] += 1
+            if state["n"] < 3:
+                return SimpleNamespace(returncode=1, stdout="", stderr="volume is in use")
+        return orig(cmd, **kw)
+
+    monkeypatch.setattr(r, "run_cmd", flaky)
+    _no_sleep(monkeypatch)
+    assert r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True) == 0
+    assert state["n"] == 3 and "WARNING" not in capsys.readouterr().err
+
+
+def test_the_sweep_removes_only_old_unused_labelled_volumes(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from catalpa_tooling import restic_files as r
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh = (now - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake = _FakeDocker(leaked={"dk-restic-secrets-old": old, "dk-restic-secrets-busy": old, "dk-restic-secrets-new": fresh})
+    fake.in_use.add("dk-restic-secrets-busy")
+    monkeypatch.setattr(r, "run_cmd", fake)
+    assert r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True) == 0
+    ls = next(c for c in fake.calls if c[:3] == ["docker", "volume", "ls"])
+    assert "label=com.catalpa.dk=restic-secrets" in ls
+    removed = [c[-1] for c in fake.calls if c[:3] == ["docker", "volume", "rm"] and "-f" not in c]
+    assert "dk-restic-secrets-old" in removed
+    assert "dk-restic-secrets-new" not in removed  # too young: may be a concurrent run's
+    assert not any("-f" in c for c in fake.calls if c[:3] == ["docker", "volume", "rm"])  # never forced
+    assert "dk-restic-secrets-busy" in fake.leaked and "dk-restic-secrets-old" not in fake.leaked
+    assert "removed a leftover secrets volume" in capsys.readouterr().err
+
+
+def test_sigterm_is_turned_into_an_exception_so_cleanup_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal as _signal
+
+    from catalpa_tooling import restic_files as r
+
+    def term():
+        os.kill(os.getpid(), _signal.SIGTERM)
+        return 0
+
+    fake = _FakeDocker(restic=term)
+    monkeypatch.setattr(r, "run_cmd", fake)
+    with pytest.raises(KeyboardInterrupt):
+        r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True)
+    assert any(c[:3] == ["docker", "volume", "rm"] for c in fake.calls[-3:])
+
+
+def test_ambient_aws_variables_are_not_written_to_the_remote_volume(monkeypatch: pytest.MonkeyPatch) -> None:
+    from catalpa_tooling import restic_files as r
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AMBIENT-KEY")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "AMBIENT-SECRET")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ambient-region")
+    calls: list[dict] = []
+    monkeypatch.setattr(r, "run_cmd", _fake_run(calls))
+    local = {"RESTIC_WRITE_REPOSITORY": "/repo", "RESTIC_WRITE_PASSWORD": "pw", "COMPOSE_PROJECT_NAME": "p"}
+    assert r._docker_run_restic(local, [], ["snapshots"], secret_files=True) == 0  # a rest:/local env: no refusal
+    fill = next(c for c in calls if c["input"] is not None)
+    with tarfile.open(fileobj=io.BytesIO(fill["input"])) as tar:
+        assert sorted(tar.getnames()) == ["restic_password", "restic_repository"]
+        assert b"AMBIENT" not in fill["input"]
+    run = next(c["cmd"] for c in calls if "restic/restic:0.18.1" in c["cmd"])
+    assert not any("AWS" in a for a in run)
+    # dk's own credentials still win and are used.
+    calls.clear()
+    assert r._docker_run_restic(_write_env(), [], ["snapshots"], secret_files=True) == 0
+    fill = next(c for c in calls if c["input"] is not None)
+    assert b"AKIA-SECRET-2" in fill["input"] and b"AMBIENT" not in fill["input"]
+
+
+# --- review fixes 2 to 5 ----------------------------------------------------------------------
+
+
+def test_surrounding_whitespace_on_an_s3_key_is_stripped_not_refused() -> None:
+    _d, files, _p = restic_secret_files("/etc/x", {k.upper() for k in CREDS})
+    spec = next(s for p, s in files.items() if p.endswith("aws_credentials"))
+    text, problems = secret_file_text(spec, {**CREDS, "restic_write_s3_access_key_id": "AK\n", "restic_write_s3_secret_access_key": " SK "})
+    assert problems == [] and text == "[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n"
+    # An embedded line break is still refused, an empty key is "present but empty".
+    _t, problems = secret_file_text(spec, {**CREDS, "restic_write_s3_access_key_id": "A\nK"})
+    assert "line break" in problems[0] and "A\nK" not in problems[0]
+    _t, problems = secret_file_text(spec, {**CREDS, "restic_write_s3_access_key_id": " \n"})
+    assert "present but empty" in problems[0]
+
+
+def test_the_quadlet_and_compose_composers_are_one_function() -> None:
+    from catalpa_tooling.fcos.host import compose_secret
+
+    by_key = {k.upper(): v for k, v in CREDS.items()}
+    spec = {"format": "aws-credentials", "from": {"aws_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID", "aws_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY"}}
+    q, _p = compose_secret("restic_write_aws_credentials", spec, {**by_key, "RESTIC_WRITE_S3_ACCESS_KEY_ID": "AK\n"})
+    _d, files, _pr = restic_secret_files("/etc/x", set(by_key))
+    c, _e = secret_file_text(next(s for p, s in files.items() if p.endswith("aws_credentials")), {**CREDS, "restic_write_s3_access_key_id": "AK\n"})
+    assert q == c  # the quadlet strips too now
+
+
+def test_a_mix_of_write_and_legacy_keys_and_an_unknown_suffix_are_render_errors() -> None:
+    mixed = {"RESTIC_WRITE_REPOSITORY", "RESTIC_WRITE_PASSWORD", "RESTIC_S3_ACCESS_KEY_ID", "RESTIC_S3_SECRET_ACCESS_KEY"}
+    _d, files, problems = restic_secret_files("/etc/x", mixed)
+    assert files == {} and "mutually exclusive" in problems[0]
+    _d, _f, problems = restic_secret_files("/etc/x", {"RESTIC_WRITE_REPOSITORY", "RESTIC_WRITE_PASSWORD", "RESTIC_WRITE_VERBOSE"})
+    assert problems == ["restic_write_verbose: no restic variable for `VERBOSE`"]
+
+
+def test_render_refuses_a_mix(bero) -> None:  # noqa: F811
+    creds = bero.deploy_envs_dir / "staging" / "credentials.yaml"
+    creds.write_text(creds.read_text(encoding="utf-8") + "restic_s3_access_key_id: x\n", encoding="utf-8")
+    with pytest.raises(RenderError, match="mutually exclusive"):
+        render_compose_env(bero, "staging")
+
+
+def test_status_command_keeps_restic_mounts_when_the_env_file_is_overridden(bero_zabbix) -> None:  # noqa: F811
+    info = bero_zabbix.deploy_envs_dir / "staging" / "info.yaml"
+    info.write_text(info.read_text(encoding="utf-8").replace("env:\n", "env:\n  zabbix_restic_docker_env_file: /etc/other.env\n", 1), encoding="utf-8")
+    script = render_compose_env(bero_zabbix, "staging").files["zabbix/zabbix-backup-status.sh"]
+    line = next(ln for ln in script.splitlines() if "restic/restic" in ln)
+    assert "--env-file /etc/other.env -v /etc/bero_shape/restic-secrets:/run/secrets:ro" in line
+    assert "RESTIC_PASSWORD_FILE=/run/secrets/restic_password" in line
+
+
+def test_the_unit_template_header_describes_the_files() -> None:
+    t = (SCRIPT.parent / "templates" / "restic-files-backup.service").read_text(encoding="utf-8")
+    assert "RESTIC_SECRETS_DIR" in t and "FILES, not variables" in t
+
+
+def test_placeholders_are_recognisable_and_the_script_refuses_one(bero, tmp_path: Path) -> None:  # noqa: F811
+    files = render_compose_env(bero, "staging").files
+    for name in ("restic_password", "restic_repository"):
+        assert files[f"secrets/{name}.example"].startswith("<replace-me:")
+    readme = files["README.md"]
+    assert "the value alone, nothing else" in readme and "for the keys" in readme  # value files vs env files
+    sd = tmp_path / "restic-secrets"
+    sd.mkdir()
+    (sd / "restic_repository").write_text("s3:x/y")
+    (sd / "restic_password").write_text(files["secrets/restic_password.example"])
+    r = _run_script(tmp_path, {"RESTIC_SECRETS_DIR": str(sd)})
+    assert r.returncode == 1 and "placeholder" in r.stderr and not (tmp_path / "docker.args").exists()

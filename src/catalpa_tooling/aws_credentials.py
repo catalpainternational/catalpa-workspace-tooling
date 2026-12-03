@@ -6,6 +6,8 @@ a credential from disk or prints one."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 #: The ``format`` of a composed secret whose value is this file (the manifests name it).
 AWS_CREDENTIALS_FORMAT = "aws-credentials"
 
@@ -25,20 +27,28 @@ def aws_credentials_file(values: dict[str, str]) -> str:
     return "[default]\n" + "".join(f"{k} = {values[k]}\n" for k in sorted(values))
 
 
-def compose_aws_credentials(name: str, sources: dict[str, str], by_key: dict) -> tuple[str, str]:
-    """(file text, problem) for the credentials file named ``name``, built from ``sources``
-    (``{"aws_access_key_id": "restic_write_s3_access_key_id", …}``) and the decrypted
-    credentials ``by_key`` (upper-case keys). A key the credentials lack, or that is empty, is a
-    problem; so is a value ``aws_credentials_file`` refuses. Names only in the problem."""
+def compose_aws_credentials(
+    name: str, sources: dict[str, str], by_key: dict, hint: Callable[[str], str] | None = None
+) -> tuple[str, str]:
+    """(file text, problem) for the credentials file named ``name``: the ONE composer both the
+    quadlet (``fcos.host.compose_secret``) and the compose render (``secret_file_text``) use, so
+    they cannot drift.
+
+    ``sources`` maps each field to its credential key (``{"aws_access_key_id":
+    "restic_write_s3_access_key_id", …}``); ``by_key`` is the decrypted credentials, upper-case keys.
+    Surrounding whitespace (a trailing newline from a pasted key) is stripped, as the old env-file
+    path and dk's one-offs did; a line break INSIDE a value, a missing key and an empty one are
+    problems. ``hint(key)`` adds a "(`files init` makes it)" style suffix to a missing key. Names
+    only in a problem, never a value."""
     fields, problems = {}, []
     for field, key in sorted(sources.items()):
         value = by_key.get(key.upper())
         if value is None or isinstance(value, dict | list):
-            problems.append(f"credentials.yaml has no {key.lower()}")
-        elif str(value) == "":
+            problems.append(f"credentials.yaml has no {key.lower()}{hint(key) if hint else ''}")
+        elif str(value).strip() == "":
             problems.append(f"{key.lower()} is present but empty in credentials.yaml")
         else:
-            fields[field] = str(value)
+            fields[field] = str(value).strip()
     if problems:
         return "", f"{name} (built from {', '.join(k.lower() for k in sources.values())}): " + "; ".join(problems)
     try:

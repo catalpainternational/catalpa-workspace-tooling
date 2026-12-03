@@ -142,9 +142,20 @@ def restic_secret_files(config_dir: str, credential_keys: set[str]) -> tuple[str
     says when they are missing); the AWS file only when an S3 key is set, so a ``rest:``, ``sftp:``
     or local repository has none and its container is given no AWS variable; the region file only
     when a region is set."""
-    from catalpa_tooling.restic_files import RESTIC_WRITE_PREFIX
+    from catalpa_tooling.restic_files import RESTIC_WRITE_PREFIX, restic_credentials_conflict_message
 
     keys = {k.upper() for k in credential_keys}
+    # The same checks as the quadlet render and dk's commands: write, read and the flat legacy names
+    # are mutually exclusive (a mix would silently drop the S3 keys), and an unknown suffix is named.
+    early = [m for m in [restic_credentials_conflict_message({k: "x" for k in keys})] if m]
+    known = {"REPOSITORY", "PASSWORD", *_RESTIC_AWS_FIELDS, *_RESTIC_AWS_OPTIONAL, "S3_DEFAULT_REGION"}
+    early += [
+        f"{k.lower()}: no restic variable for `{k[len(RESTIC_WRITE_PREFIX):]}`"
+        for k in sorted(keys)
+        if k.startswith(RESTIC_WRITE_PREFIX) and k[len(RESTIC_WRITE_PREFIX) :] not in known
+    ]
+    if early:
+        return f"{config_dir}/{RESTIC_SECRETS_DIRNAME}", {}, early
     legacy = not any(k.startswith(RESTIC_WRITE_PREFIX) for k in keys) and any(
         k in ("RESTIC_REPOSITORY", "RESTIC_PASSWORD") or k.startswith("RESTIC_S3_") for k in keys
     )
@@ -201,6 +212,10 @@ def restic_container_args(secrets_dir: str, files: set[str] | list[str]) -> list
     return args
 
 
+def _made_by_hint(key: str) -> str:
+    return " (`files init` makes it)" if key.upper().startswith(("RESTIC_WRITE_", "RESTIC_")) else ""
+
+
 def secret_file_text(spec: dict, credentials: dict) -> tuple[str, list[str]]:
     """(the file's text, problems) for one manifest ``secret_files`` entry, from the decrypted
     credentials. Never printed. Env-file kinds go to ``secret_env_text``."""
@@ -219,7 +234,7 @@ def secret_file_text(spec: dict, credentials: dict) -> tuple[str, list[str]]:
     if kind == "aws-credentials":
         from catalpa_tooling.aws_credentials import compose_aws_credentials
 
-        text, problem = compose_aws_credentials(RESTIC_AWS_FILE, spec["from"], by_key)
+        text, problem = compose_aws_credentials(RESTIC_AWS_FILE, spec["from"], by_key, _made_by_hint)
         return text, [problem] if problem else []
     return secret_env_text(kind, credentials, spec.get("keys"))
 

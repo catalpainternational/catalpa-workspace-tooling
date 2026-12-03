@@ -355,9 +355,17 @@ def _status_commands(
         if restic_secret_args:
             # The pushed files, mounted read-only: the repository, password and AWS credentials
             # are in no environment (#149 slice 4).
-            env_file = z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE
+            env_file = (
+                z._nonempty_env_str(env, "ZABBIX_RESTIC_DOCKER_ENV_FILE") or z.DEFAULT_ZABBIX_RESTIC_DOCKER_ENV_FILE
+            )  # the file the command itself uses, even when `env:` overrides it
             flags = " ".join(shlex.quote(a) for a in restic_secret_args)
-            cmd = cmd.replace(f"--env-file {env_file} ", f"--env-file {env_file} {flags} ", 1)
+            marker = f"--env-file {shlex.quote(env_file)} "
+            if marker not in cmd:
+                raise RenderError(
+                    "monitoring: the restic status command has no `--env-file` to add restic's secret files "
+                    f"after (ZABBIX_RESTIC_DOCKER_ENV_FILE={env_file!r}); this is a bug in dk"
+                )
+            cmd = cmd.replace(marker, f"{marker}{flags} ", 1)
         cmds["restic"] = ("restic-snapshots.json", cmd)
     return cmds
 

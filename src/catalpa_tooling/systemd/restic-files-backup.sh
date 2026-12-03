@@ -17,6 +17,12 @@ if [[ -n "${RESTIC_SECRETS_DIR:-}" ]]; then
       exit 1
     fi
   done
+  for _f in restic_repository restic_password; do
+    if grep -q '^<replace-me:' "${RESTIC_SECRETS_DIR}/${_f}"; then
+      echo "restic-files-backup: ${RESTIC_SECRETS_DIR}/${_f} still holds the placeholder from the .example: put the real value in it." >&2
+      exit 1
+    fi
+  done
   SECRET_ARGS+=(-v "${RESTIC_SECRETS_DIR}:/run/secrets:ro"
     -e RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository
     -e RESTIC_PASSWORD_FILE=/run/secrets/restic_password)
