@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 
 from catalpa_tooling.config import ProjectConfig
-from catalpa_tooling.compose_render.backups import backup_files
+from catalpa_tooling.compose_render.backups import backup_files, restic_container_args
 from catalpa_tooling.fcos.render import MANIFEST, Render, RenderError, credential_keys
 from catalpa_tooling.storage_config import StorageConfigError, parse_storage_volumes_from_info
 
@@ -62,7 +62,7 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
     env: dict[str, str] = {}
     if roles.backups or monitored:
         env = _compose_settings(config, env_name, info)
-    b = backup_files(config, roles, env, config_dir=config_dir)
+    b = backup_files(config, roles, env, config_dir=config_dir, credential_keys=set(credential_markers(config, env_name)))
     install = list(b.install)
     secret_files = dict(b.secret_files)
     files = dict(b.files)
@@ -73,9 +73,11 @@ def render_compose_env(config: ProjectConfig, env_name: str) -> Render:
         from catalpa_tooling.compose_render.monitoring import built_docker_gid, monitoring_files
         from catalpa_tooling.remote_deploy import _zabbix_env_defaults
 
-        restic_secret = next((d for d, spec in b.secret_files.items() if spec["kind"] == "restic"), None)
+        restic_args = (
+            restic_container_args(b.restic_secrets_dir, b.restic_secret_names) if b.restic_secrets_dir else None
+        )
         m = monitoring_files(
-            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_file=restic_secret,
+            config, env, _zabbix_env_defaults(info, env), config_dir=config_dir, restic_secret_args=restic_args,
             built_docker_gid=built_docker_gid(info),
         )
         files.update(m.files)

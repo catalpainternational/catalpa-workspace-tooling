@@ -4,7 +4,11 @@
 # Prerequisites (see README_RESTIC.md and README_SYSTEMD.md):
 # - docker available to the systemd user
 # - WorkingDirectory contains compose.yml and env (e.g. .env with COMPOSE_PROJECT_NAME)
-# - RESTIC_REPOSITORY / RESTIC_PASSWORD (and RESTIC_S3_* for S3-compatible backends) in EnvironmentFile or stack .env
+# - Credentials. On a host rendered by `dk <env> render` (render: true) they are FILES, not variables: the env
+#   file sets RESTIC_SECRETS_DIR, and `dk <env> secrets push` writes restic_repository, restic_password,
+#   aws_credentials (S3 only) and region.env there, root-only; restic-files-backup.sh mounts them read-only.
+#   On a host set up by install-systemd (older) they are RESTIC_REPOSITORY / RESTIC_PASSWORD (and RESTIC_S3_*
+#   for S3-compatible backends) in the EnvironmentFile.
 #
 [Unit]
 Description=restic backup of django_media volume (docker)

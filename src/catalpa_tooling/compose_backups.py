@@ -178,13 +178,15 @@ def restic(b: ComposeBackend, sub: str, ns: argparse.Namespace, *, dry_run: bool
     if sub == "install-systemd":
         return _install_systemd(b, ns, dry_run=dry_run, only="restic")
     env = dict(b.env)
+    # A rendered host's one-offs give restic its secrets as files, not variables (#149 slice 4).
+    files = _render_on(b)
     if sub == "backup":
-        return r.run_backup(env, config=b.config)
+        return r.run_backup(env, config=b.config, secret_files=files)
     run = {"init": r.run_init, "snapshots": r.run_snapshots, "check": r.run_check, "stats": r.run_stats}.get(sub)
     if run is None:
         print(f"Unknown files subcommand: {sub!r}", file=sys.stderr)
         return 1
-    return run(env)
+    return run(env, secret_files=files)
 
 
 def _push_media(b: ComposeBackend, ns: argparse.Namespace, *, dry_run: bool) -> int:
@@ -237,7 +239,9 @@ def files_restore(b: ComposeBackend, snapshot: str, *, yes: bool, dry_run: bool)
     if not yes and not sys.stdin.isatty():
         print("Refusing restore without a TTY. Pass --yes if you intend to run non-interactive.", file=sys.stderr)
         return 1
-    return run_restore(dict(b.env), snapshot, env_name=b.env_name, skip_confirm=yes, config=b.config)
+    return run_restore(
+        dict(b.env), snapshot, env_name=b.env_name, skip_confirm=yes, config=b.config, secret_files=_render_on(b)
+    )
 
 
 def restore_all(b: ComposeBackend, extra: list[str], snapshot: str, *, yes: bool, dry_run: bool) -> int:

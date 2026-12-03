@@ -130,8 +130,24 @@ def test_backups_are_rendered_as_files(bero) -> None:
         "bero_shape-pgbackrest-backup-incr.timer",
         "bero_shape-restic-files-backup.timer",
     ]
-    assert sorted(v["kind"] for v in manifest["secret_files"].values()) == ["pgbackrest", "restic"]
-    assert all(v["mode"] == "0600" for v in manifest["secret_files"].values())
+    sf = manifest["secret_files"]
+    assert sorted(sf) == [
+        "/etc/bero_shape/pgbackrest-backup.secret.env",
+        "/etc/bero_shape/restic-secrets/aws_credentials",
+        "/etc/bero_shape/restic-secrets/region.env",
+        "/etc/bero_shape/restic-secrets/restic_password",
+        "/etc/bero_shape/restic-secrets/restic_repository",
+    ]  # restic has no `*.secret.env` any more (#149 slice 4)
+    assert all(v["mode"] == "0600" for v in sf.values())
+    d = "/etc/bero_shape/restic-secrets"
+    assert sf[f"{d}/restic_repository"] == {"kind": "value", "mode": "0600", "dir_mode": "0700", "key": "RESTIC_WRITE_REPOSITORY"}
+    assert sf[f"{d}/aws_credentials"]["from"] == {
+        "aws_access_key_id": "RESTIC_WRITE_S3_ACCESS_KEY_ID",
+        "aws_secret_access_key": "RESTIC_WRITE_S3_SECRET_ACCESS_KEY",
+    }
+    assert sf[f"{d}/region.env"]["var"] == "AWS_DEFAULT_REGION"
+    assert f"RESTIC_SECRETS_DIR={d}" in files["env/restic-files-backup.env"]
+    assert "secret.env" not in files["systemd/bero_shape-restic-files-backup.service"]
     service = files["systemd/bero_shape-pgbackrest-backup-full.service"]
     assert "EnvironmentFile=-/etc/bero_shape/pgbackrest-backup.secret.env" in service
     assert "PGBR_DB_CONTAINER=bero_shape-db-1" in files["env/pgbackrest-backup.env"]
@@ -145,10 +161,6 @@ def test_secret_env_text_needs_the_credentials() -> None:
     assert problems == [] and "PGBR_STANZA=app" in text
     _t, problems = secret_env_text("pgbackrest", {})
     assert "stanza" in problems[0]
-    _t, problems = secret_env_text("restic", {"restic_write_repository": "s3:x"})
-    assert "restic_password" in problems[0]
-    text, problems = secret_env_text("restic", {"restic_write_repository": "s3:x", "restic_write_password": "pw"})
-    assert problems == [] and "RESTIC_REPOSITORY=s3:x" in text
     _t, problems = secret_env_text("pgbackrest", {"pgbr_s3_write_stanza": "a\nb"})
     assert "line break" in problems[0]
 
@@ -167,7 +179,7 @@ def test_plan_on_an_empty_host_then_in_sync(bero) -> None:
     empty = ch.parse_state("")
     plan = ch.make_plan(c, empty)
     assert len(plan.changes) == len(c.manifest["install"])
-    assert len(plan.links) == 3 and len(plan.secrets_missing) == 2
+    assert len(plan.links) == 3 and len(plan.secrets_missing) == 5
     # A host that has everything.
     state = ch.HostState(
         files={
@@ -289,7 +301,13 @@ def test_zabbix_files_are_rendered(bero_zabbix) -> None:
     # ... and a root timer runs what the userparameters used to.
     script = files["zabbix/zabbix-backup-status.sh"]
     assert "exec -i -u postgres bero_shape-db-1 pgbackrest info --output=json" in script
-    assert "--env-file /etc/bero_shape/restic-files-backup.env --env-file /etc/bero_shape/restic-files-backup.secret.env" in script
+    # restic's status command mounts the pushed files; no secret is an --env-file or a variable
+    assert (
+        "--env-file /etc/bero_shape/restic-files-backup.env -v /etc/bero_shape/restic-secrets:/run/secrets:ro "
+        "-e RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository -e RESTIC_PASSWORD_FILE=/run/secrets/restic_password "
+        "-e AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws_credentials --env-file /etc/bero_shape/restic-secrets/region.env"
+    ) in script
+    assert "restic-files-backup.secret.env" not in script
     assert "chroot" not in script and 'mv "$D/.restic-snapshots.json"' in script
     dests = {e["file"]: e for e in manifest["install"]}
     assert dests["zabbix/zabbix-backup-status.sh"]["mode"] == "0755" and dests["zabbix/zabbix-backup-status.sh"]["owner"] == "root"
@@ -680,8 +698,14 @@ def _render_dir(cfg, tmp_path: Path) -> Path:
 def test_handover_files_are_rendered_and_say_what_they_are(bero_storage, tmp_path) -> None:
     files = render_compose_env(bero_storage, "staging").files
     assert {"install.sh", "README.md"} <= set(files)
-    assert {"secrets/pgbackrest-backup.secret.env.example", "secrets/restic-files-backup.secret.env.example",
+    assert {"secrets/pgbackrest-backup.secret.env.example", "secrets/restic_repository.example",
+            "secrets/restic_password.example", "secrets/aws_credentials.example", "secrets/region.env.example",
             "secrets/zabbix-agent2.secret.env.example"} <= set(files)
+    assert "secrets/restic-files-backup.secret.env.example" not in files
+    assert "[default]\naws_access_key_id = \n" in files["secrets/aws_credentials.example"]
+    # The password and repository files ARE the value: an example with a comment would put it in.
+    assert "#" not in files["secrets/restic_password.example"] and "AWS_DEFAULT_REGION=\n" in files["secrets/region.env.example"]
+    assert "restic's secrets are files" in files["README.md"] and "region.env" in files["README.md"]
     ex = files["secrets/zabbix-agent2.secret.env.example"]
     assert "ZBX_TLSPSKIDENTITY=\n" in ex and "ZBX_TLSPSK=" not in ex.replace("ZBX_TLSPSKIDENTITY=", "")
     assert "@@dk-secret" not in ex
@@ -705,7 +729,8 @@ def test_install_sh_installs_and_is_idempotent(bero_storage, tmp_path) -> None:
         assert p.read_text(encoding="utf-8") == (render / e["file"]).read_text(encoding="utf-8")
         assert stat.S_IMODE(p.stat().st_mode) == int(e["mode"], 8), e["dest"]
     assert (dest / "srv/caddy").is_dir()  # a path-only storage entry
-    assert "missing secret file: /etc/bero_shape/restic-files-backup.secret.env" in first.stderr
+    assert "missing secret file: /etc/bero_shape/restic-secrets/restic_password" in first.stderr
+    assert stat.S_IMODE((dest / "etc/bero_shape/restic-secrets").stat().st_mode) == 0o700  # root-only directory
 
     # The Zabbix env file is the render's, whole: a key only the host has is removed.
     env = dest / "etc/bero_shape/zabbix-agent2.docker.env"
@@ -831,6 +856,7 @@ class _RecordingHost:
 _CREDS = {
     "zbx_tlspsk": "0123456789abcdef0123456789abcdef", "zbx_tlspskidentity": "t",
     "pgbr_s3_write_stanza": "main", "restic_write_repository": "r", "restic_write_password": "p",
+    "restic_write_s3_access_key_id": "AK", "restic_write_s3_secret_access_key": "SK", "restic_write_s3_default_region": "sgp1",
 }
 
 

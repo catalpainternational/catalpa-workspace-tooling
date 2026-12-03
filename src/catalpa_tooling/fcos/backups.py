@@ -29,6 +29,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from catalpa_tooling.aws_credentials import AWS_CREDENTIALS_FORMAT, aws_credentials_file  # noqa: F401
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.fcos.quadlets import qualify_image, secret_name
 from catalpa_tooling.fcos.settings import FcosSettings
@@ -78,22 +79,8 @@ _RESTIC_FILE = {
 _RESTIC_AWS_KEYS = {"S3_ACCESS_KEY_ID": "aws_access_key_id", "S3_SECRET_ACCESS_KEY": "aws_secret_access_key"}
 _RESTIC_AWS_OPTIONAL = {"S3_SESSION_TOKEN": "aws_session_token"}
 _AWS_TARGET = "aws_credentials"
-AWS_CREDENTIALS_FORMAT = "aws-credentials"
-
-
-def aws_credentials_file(values: dict[str, str]) -> str:
-    """The AWS shared-credentials file for ``values`` (``aws_access_key_id`` …), the ``default``
-    profile that restic's S3 backend reads. A value with a line break is refused: it would add
-    a line to the file."""
-    for k, v in values.items():
-        if any(c in v for c in "\r\n"):
-            raise ValueError(f"{k}: a line break in the value")
-        if v != v.strip() or (len(v) > 1 and v[0] == v[-1] and v[0] in "\"'"):
-            raise ValueError(
-                f"{k}: the value has leading or trailing whitespace, or is wrapped in quotes; an "
-                "INI parser would change it"
-            )
-    return "[default]\n" + "".join(f"{k} = {values[k]}\n" for k in sorted(values))
+# AWS_CREDENTIALS_FORMAT and aws_credentials_file are shared with the compose render: see
+# catalpa_tooling.aws_credentials (imported above, so `fcos.backups.aws_credentials_file` still works).
 
 
 def pgbackrest_env_var(option: str) -> str:

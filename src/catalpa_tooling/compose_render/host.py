@@ -345,17 +345,19 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
 def push_secret_files(
     host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool, restart: bool = False
 ) -> int:
-    """Write each ``*.secret.env`` (root, 0600) from the credentials. Values are never printed.
+    """Write each secret file (root, 0600) from the credentials: an env file, or one of restic's
+    files (the repository, the password, the AWS credentials file composed from the S3 keys, the
+    region). Values are never printed.
 
     ``restart``: also restart each service that reads a file it pushed (a timer reads its files on
     every run, so none needs it)."""
-    from catalpa_tooling.compose_render.backups import secret_env_text
+    from catalpa_tooling.compose_render.backups import secret_file_text
 
     q = shlex.quote
     lines = ["set -eu", "umask 077"]
     problems = []
     for dest, spec in sorted((c.manifest.get("secret_files") or {}).items()):
-        text, errs = secret_env_text(spec["kind"], credentials, spec.get("keys"))
+        text, errs = secret_file_text(spec, credentials)
         if errs:
             problems += [f"{dest}: {e}" for e in errs]
             continue
@@ -364,7 +366,10 @@ def push_secret_files(
             continue
         payload = base64.b64encode(text.encode()).decode()
         lines += [
-            f"[ -d {q(posixpath.dirname(dest))} ] || install -d -m 0755 {q(posixpath.dirname(dest))}",
+            # A directory of secret files (restic's) is root-only too; its files are 0600 anyway.
+            f"install -d -m {spec.get('dir_mode', '0755')} {q(posixpath.dirname(dest))}"
+            if spec.get("dir_mode")
+            else f"[ -d {q(posixpath.dirname(dest))} ] || install -d -m 0755 {q(posixpath.dirname(dest))}",
             f't=$(mktemp {q(dest + ".dk-XXXXXX")})',
             f"printf %s {q(payload)} | base64 -d > \"$t\"",
             *([f'chown 0:{int(spec["group"])} "$t"'] if spec.get("group") is not None else []),

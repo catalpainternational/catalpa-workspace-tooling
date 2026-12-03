@@ -26,6 +26,31 @@
   **migrate an existing host with `secrets push` first, then `apply`** (steps in `docs/COMPOSE_SECRETS.md`). A host
   without monitoring or without `zbx_tlspsk` is unchanged. Setting `ZBX_TLSPSKFILE` by hand alongside the credential is
   refused. Tested locally with the pinned agent image; a droplet hand-test is still to do.
+- **restic's secrets reach its containers as files on rendered compose hosts (`render: true`), not as environment
+  variables (#149, slice 4; the quadlet side was Q4).** The repository, the password and the S3 keys used to sit in
+  `restic-files-backup.secret.env` and became the container's environment (`/proc/<pid>/environ`, `docker inspect`).
+  Now `dk <env> secrets push` writes a root-only directory `<config_dir>/restic-secrets/` (0700, files 0600):
+  `restic_repository`, `restic_password`, `aws_credentials` (ONE `[default]` AWS credentials file composed at push time
+  from `restic_write_s3_access_key_id` and `_secret_access_key`, plus `_session_token` if set, so a rotation of either
+  key refreshes it and nothing is stored twice) and `region.env` (`AWS_DEFAULT_REGION=…`: not secret, so it stays a
+  plain variable). The backup script, the `zabbix-backup-status.sh` restic command and dk's own one-offs
+  (`files init|backup|snapshots|check|stats|restore`, `restore`, `restore_from` read mode) mount them read-only at
+  `/run/secrets` and set `RESTIC_REPOSITORY_FILE`, `RESTIC_PASSWORD_FILE` and `AWS_SHARED_CREDENTIALS_FILE`. dk's
+  one-offs get the files from a throwaway Docker volume filled over stdin (so `files init` works before any
+  `secrets push`, nothing secret is in an argument, a variable or `docker inspect`, and it is removed afterwards).
+  A half-set key pair is a render error; a line break in a value is refused at push; a repository that is not S3
+  (`rest:`, `sftp:`, local) has no AWS file and gets no AWS variable. The old `restic-files-backup.secret.env` is no
+  longer rendered or pushed, and `apply` removes it from an existing host. **Migrating an existing host:** `render`
+  and commit, `secrets push` (writes the new files; the old unit keeps running on the old file), then `apply`
+  (installs the new unit and script and deletes the old secret file). Hosts without `backups: [files]` render
+  byte-for-byte as before. The AWS credentials builder moved to `catalpa_tooling/aws_credentials.py`, shared with the
+  quadlet side. Tested with real restic 0.18.1 against a local repository (`docs/restic-secret-files/local-e2e.sh`);
+  **not** tested on a droplet or against real Spaces. Hand-test plan in the PR and `docs/COMPOSE_SECRETS.md`.
+  dk's throwaway secrets volume is labelled, named-container-guarded, removed on Ctrl-C/SIGTERM (container first, then
+  the volume, with a retry and a loud warning if it stays) and swept by the next restic command; ambient `AWS_*`
+  variables are ignored for those one-offs; surrounding whitespace on an S3 key is stripped (as before, by one shared
+  composer for quadlet and compose); a mix of `restic_write_*` and flat `restic_*` names, or an unknown
+  `restic_write_*` suffix, is a render error; an `.example` placeholder is refused by the backup script.
 - **pgBackRest one-offs get their S3 credentials through the image helper `pgbackrest-secret-conf`, for projects
   that declare the S3 key and secret as compose secrets (#149, slice 2a).** For such a project (the slice 1 opt-in)
   the one-offs that skip the image's entrypoint run `--entrypoint /usr/local/bin/pgbackrest-secret-conf … --user
