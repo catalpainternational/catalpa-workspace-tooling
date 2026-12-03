@@ -224,9 +224,21 @@ def refuse_incomplete_write_config(env: dict[str, str], *, what: str = "") -> in
     ``what`` (the command, for the message). Nothing is printed for any other project."""
     if not incomplete_write_config(env):
         return 0
-    print(incomplete_write_config_message(env), file=sys.stderr)
+    # The explanation (`incomplete_write_config_message`) was printed where dk built this env.
+    print("\n".join(problems(env)), file=sys.stderr)
     print(f"{what + ': ' if what else ''}refused, nothing was started or changed.", file=sys.stderr)
     return 1
+
+
+_OLD_CONF_CAUSES = (
+    "The old 50-managed.conf holds repo1-s3-key, and the entrypoint's new drop-in sets it too, so pgBackRest "
+    "fails with `ERROR: [031]: option 'repo1-s3-key' cannot be set multiple times`: archive-push, backup and "
+    "restore all fail while the container looks healthy and WAL piles up. Likely causes: the overlay that drops "
+    "the conf volumes (`volumes: !override`) is listed BEFORE the base compose file (in `include:` or `-f` it "
+    "must come after it; with `include:` put both under one `path:` list, the base first), or the Compose is too "
+    "old to know `!override` (2.24 or newer). Fix the order or the Compose, check with `docker compose config "
+    "--format json`, and run again."
+)
 
 
 def old_conf_mount_findings(
@@ -255,23 +267,15 @@ def old_conf_mount_findings(
         old_volume = bool(source) and (source in old_names or source_name in old_names)
         shown = f"{source or mount.get('type') or '?'} -> {target}"
         if target == OLD_PGBACKREST_CONF_TARGET or old_volume:
-            errors.append(
-                f"service `{db_service}` still mounts the old pgBackRest conf volume ({shown}). The old "
-                "50-managed.conf holds repo1-s3-key, and the entrypoint's new drop-in sets it too, so "
-                "pgBackRest fails with `ERROR: [031]: option 'repo1-s3-key' cannot be set multiple times`: "
-                "archive-push, backup and restore all fail while the container looks healthy and WAL piles up. "
-                "Likely causes: the overlay that drops the conf volumes (`volumes: !override`) is listed "
-                "BEFORE the base compose file (in `include:` or `-f` it must come after it; with `include:` "
-                "put both under one `path:` list, as the base then the overlay), or the Compose is too old "
-                "to know `!override` (2.24 or newer). Fix the order or the Compose, check with `docker "
-                "compose config --format json`, and run again."
-            )
+            errors.append(f"service `{db_service}` still mounts the old pgBackRest conf volume ({shown}).")
         elif target == OLD_POSTGRES_CONF_TARGET:
             warnings.append(
                 f"service `{db_service}` mounts {shown}. That is where the old mechanism put the archive "
                 "drop-in; an opted-in project no longer gets it. Ignore this if the mount is the project's "
                 "own Postgres settings."
             )
+    if errors:
+        errors[-1] += "\n" + _OLD_CONF_CAUSES
     return errors, warnings
 
 
@@ -331,14 +335,15 @@ def _db_service_name(config) -> str:
 
 
 def optin_guard_problems(
-    config, compose_file: str, env: dict[str, str], *, check_opt_in: bool = False
+    config, compose_file: str, env: dict[str, str], *, check_opt_in: bool = False, explain: bool = True
 ) -> tuple[list[str], list[str]]:
     """``(errors, warnings)`` for an opted-in project about to start or change its stack: an
     incomplete write configuration, and the old conf volume still mounted by ``db``.
 
     ``check_opt_in``: decide the opt-in from the compose file (for callers whose ``env`` was not built
     by ``apply_pgbackrest_env``, e.g. credential markers); otherwise the marker ``apply_pgbackrest_env``
-    set. Costs one ``docker compose config`` for an opted-in project, nothing for any other.
+    set. ``explain=False``: only the missing values for an incomplete write configuration (the caller's
+    env was built by ``apply_pgbackrest_env``, which already printed the explanation). Costs one ``docker compose config`` for an opted-in project, nothing for any other.
     """
     from catalpa_tooling import pgbackrest_oneoff as oneoff
 
@@ -348,7 +353,7 @@ def optin_guard_problems(
     if not declares_pgbackrest_secrets(declared):
         return [], []
     errors = problems(env)
-    if errors:
+    if errors and explain:
         errors = [incomplete_write_config_message(env)]
     try:
         from catalpa_tooling.stack_volumes import volume_names
@@ -363,7 +368,7 @@ def optin_guard_problems(
 def optin_preflight(config, compose_file: str, env: dict[str, str], *, what: str = "up") -> int:
     """0 to go ahead, 1 after printing why an opted-in project may not ``what`` (before anything is
     started). Warnings are printed and do not stop it. A project that did not opt in is unaffected."""
-    errors, warnings = optin_guard_problems(config, compose_file, env)
+    errors, warnings = optin_guard_problems(config, compose_file, env, explain=False)
     for w in warnings:
         print(f"Warning: {w}", file=sys.stderr)
     if not errors:

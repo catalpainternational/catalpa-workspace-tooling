@@ -325,7 +325,7 @@ before they do anything.
 |---|---|
 | refuse (exit 1) | `dk <env>` / `up` (both checks, before volumes, builds and `up`), `db init`, `db configure …`, `db backup`, `db install-systemd`, `db restore`, `restore`, `smoke` (both checks), `dk <env> apply` on a `render: true` host (both checks, before it touches the host). `db backup`, `db init` and `db configure stanza-create` first run the Spaces credentials step, which may complete the configuration, and the refusal comes after it |
 | report | `dk <env> check` on a `render: true` host: both checks (errors fail it, a warning does not) |
-| keep working | `ps`, `logs`, `exec`, `manage`, `render`, `diff`, `db info` and `db check` (these stop on their own for a missing stanza or credentials, as before) |
+| keep working | `ps`, `logs`, `exec`, `manage`, `render`, `diff`. `db info`, `db check` and `db version` run pgBackRest in `db` and share its stanza check, which now also reports the incomplete write configuration |
 | unchanged | a project that did not opt in; read mode (`restore_from`, `PGBR_S3_READ_*`); mode `none` (no `PGBR_S3_WRITE_*` value at all, or all empty); a complete write configuration |
 
 `apply_pgbackrest_env` runs for every command, so it does not raise: it prints the message and leaves the
