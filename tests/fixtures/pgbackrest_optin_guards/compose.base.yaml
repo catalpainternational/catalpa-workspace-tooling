@@ -1,0 +1,22 @@
+# Base compose of a project that has opted in to pgBackRest secrets-as-files and still mounts the
+# old conf volumes (the Bero base before its slice-6 overlay).
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: pw
+      PGBACKREST_STANZA:
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - postgres_conf:/etc/postgresql/conf.d
+      - pgbackrest_conf:/etc/pgbackrest/conf.d
+    secrets: [pgbackrest_s3_key, pgbackrest_s3_key_secret]
+secrets:
+  pgbackrest_s3_key:
+    environment: PGBR_S3_WRITE_KEY
+  pgbackrest_s3_key_secret:
+    environment: PGBR_S3_WRITE_SECRET
+volumes:
+  postgres_data:
+  postgres_conf:
+  pgbackrest_conf:

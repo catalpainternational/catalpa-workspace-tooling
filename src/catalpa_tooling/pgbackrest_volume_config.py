@@ -1315,6 +1315,12 @@ def materialize_configs(
         if conflict:
             log(conflict)
             return 1
+        # An incomplete write configuration refuses, as the conf-volume path below does for the same
+        # missing values (`_validate_repo_vars`, then `return 1`).
+        from catalpa_tooling.pgbackrest_env import refuse_incomplete_write_config
+
+        if refuse_incomplete_write_config(env, what="pgBackRest volume config") != 0:
+            return 1
         log(f"pgBackRest volume config: {conf_volume_note(env)}")
         return 0
 
