@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import json
+import posixpath
+import shlex
 import shutil
 import subprocess
 from dataclasses import replace
@@ -67,7 +69,13 @@ def test_state_output_round_trips() -> None:
             "S\tzbx_tlspsk",
         ]
     )
-    s = h.parse_state(out)
+    asked = h.Asked(
+        files=("/etc/site/django.env", "/etc/site/db.env"),
+        dirs=frozenset({"/var/mnt/data/pgdata", "/var/mnt/data/caddy_data"}),
+        links=frozenset({"/x/timers.target.wants/a.timer", "/x/timers.target.wants/b.timer"}),
+        secrets=True,
+    )
+    s = h.parse_state(out, asked)
     assert s.files["/etc/site/django.env"] == h.HostFile(0o644, "root", text)
     assert s.files["/etc/site/db.env"] is None
     assert s.dirs == {"/var/mnt/data/pgdata": (0o700, 600822), "/var/mnt/data/caddy_data": None}
@@ -322,7 +330,7 @@ def test_apply_then_state_in_fedora(name: str) -> None:
         # Run it twice: applying is idempotent.
         + h.apply_script(c, plan)
         + f"echo {marker}\n"
-        + h.state_script(c)
+        + _read_scripts(c)
         + f"stat -c '%U %a' {c.user_unit_dir} {c.home}/.config /var/home/core/.ssh\n"
     )
     r = subprocess.run(
@@ -333,7 +341,7 @@ def test_apply_then_state_in_fedora(name: str) -> None:
         pytest.skip("no Docker daemon")
     assert r.returncode == 0, r.stderr.decode()
     out = r.stdout.decode().split(marker + "\n", 1)[1]
-    state = h.parse_state(out)
+    state = _parse_both(c, out)
     state.secrets = set(c.manifest["secrets"])
     after = h.make_plan(c, state)
     assert after.files_in_sync, h.describe(after, show_diff=False)
@@ -591,3 +599,246 @@ def test_the_composed_secret_is_in_diff_push_and_rotation() -> None:
     assert r.user == [] and r.system == []
     assert "Secret=restic_write_aws_credentials," in c.files["quadlets/bero_shape-restic-files-backup.container"]
 
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", ["home", "data"])
+def test_a_link_the_account_planted_never_has_root_write_through_it(plant: str) -> None:
+    """vk-2547: root wrote the account's files itself, through any folder the account had
+    replaced with a symlink, and gave the result to the account: a file of its own in a root
+    folder (`/etc/systemd/system-generators` runs as root). Now its files are written as the
+    account, and a volume folder that is a link refuses."""
+    c = committed("site")
+    plan = h.make_plan(c, h.HostState())
+    target = "/etc/systemd/system-generators"
+    if plant == "home":
+        planted = c.user_unit_dir
+    else:
+        planted = sorted(path for path, _, _ in plan.make_dirs)[0]
+    script = (
+        "set -e\nmkdir -p /var/home /var/mnt/data " + target + "\n"
+        "useradd -u 1000 -m -d /var/home/core core >/dev/null 2>&1\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"chown {c.user} /var/mnt/data\n"  # as the account's own data folder is
+        "command -v systemctl >/dev/null || { printf '#!/bin/sh\\n[ \"$1\" = mask ] && "
+        "ln -sf /dev/null /etc/systemd/system/$2\\n' > /usr/local/bin/systemctl; "
+        "chmod +x /usr/local/bin/systemctl; mkdir -p /etc/systemd/system; }\n"
+        f"su_planted() {{ mkdir -p \"$(dirname {planted})\"; chown -R {c.user} {c.home}; "
+        f"ln -sfn {target} {planted}; }}\nsu_planted\n"
+        "set +e\n(\n" + h.apply_script(c, plan) + ")\necho rc=$?\n"
+        f"ls -A {target} | sed 's/^/IN-TARGET /'\n"
+    )
+    r = subprocess.run(["docker", "run", "--rm", "-i", FEDORA, "sh", "-s"], input=script.encode(),
+                       capture_output=True, timeout=600, check=False)  # fmt: skip
+    if r.returncode != 0 and b"Cannot connect to the Docker daemon" in r.stderr:
+        pytest.skip("no Docker daemon")
+    out = r.stdout.decode()
+    assert "rc=0" not in out, (out, r.stderr.decode())  # refused, not carried on
+    assert "IN-TARGET" not in out, out  # and nothing landed where the link points
+
+
+def _in_fedora(script: str) -> str:
+    r = subprocess.run(["docker", "run", "--rm", "-i", FEDORA, "sh", "-s"], input=script.encode(),
+                       capture_output=True, timeout=600, check=False)  # fmt: skip
+    if r.returncode != 0 and b"Cannot connect to the Docker daemon" in r.stderr:
+        pytest.skip("no Docker daemon")
+    return r.stdout.decode() + r.stderr.decode()
+
+
+ACCOUNT_PART = "=====ACCOUNT====="
+
+
+def _read_scripts(c: h.Committed) -> str:
+    """Root's reading, then the account's over its own login (here: sudo, as root can)."""
+    return (h.state_script(c) + f"echo {ACCOUNT_PART}\n"
+            f"sudo -u {c.user} sh -s <<'DK_EOF'\n{h.account_state_script(c)}DK_EOF\n")
+
+
+def _parse_both(c: h.Committed, out: str) -> h.HostState:
+    root, _, mine = out.partition(ACCOUNT_PART + "\n")
+    state = h.parse_state(root, h._asked(c, account=False))
+    return h.parse_state(mine, h._asked(c, account=True), into=state)
+
+
+#: No user namespaces in the container: ``podman unshare`` runs the command as the account,
+#: without the owner it would give inside the range.
+FAKE_UNSHARE = (
+    "cat > /usr/local/bin/podman <<'P'\n#!/bin/sh\n[ \"$1\" = unshare ] || exit 9; shift\n"
+    "a=''; skip=0; for x in \"$@\"; do if [ $skip = 1 ]; then skip=0; continue; fi; "
+    "case $x in -o|-g) skip=1; continue;; esac; a=\"$a '$x'\"; done; eval \"exec $a\"\nP\n"
+    "chmod +x /usr/local/bin/podman\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", [False, True])
+def test_on_a_shared_server_the_account_makes_its_data_folders(plant: bool) -> None:
+    """vk-2547 review: on a shared server every folder above a volume's is the account's, so a
+    link one level up (a copy's folder) sent root's ``install -d`` anywhere, and gave the folder
+    to the account's range: one under ``/etc/containers/systemd`` is read for root's units. The account
+    makes them now, so it reaches only what it could reach anyway."""
+    base = committed("site")
+    manifest = json.loads(json.dumps(base.manifest))
+    manifest["host"] = "shared-1"
+    for v in manifest["bind_volumes"].values():
+        v["path"] = v["path"].replace("/var/mnt/data/", f"/var/mnt/data/{base.user}/copy/")
+    c = h.Committed(manifest=manifest, files=base.files)
+    plan = h.make_plan(c, h.HostState())
+    target = "/etc/systemd/system-generators"
+    plant_cmd = f"sudo -u {c.user} ln -s {target} /var/mnt/data/{c.user}/copy\n" if plant else ""
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home " + target + "\n"
+        "useradd -u 1000 -m -d /var/home/core core >/dev/null 2>&1\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"install -d -m 700 -o {c.user} -g {c.user} /var/mnt/data/{c.user}\n" + FAKE_UNSHARE
+        + "command -v systemctl >/dev/null || { printf '#!/bin/sh\\n' > /usr/local/bin/systemctl; "
+        "chmod +x /usr/local/bin/systemctl; }\n"
+        + plant_cmd
+        + "set +e\n(\n" + h.apply_script(c, plan) + ")\necho rc=$?\n"
+        f"find {target} -mindepth 1 | sed 's/^/IN-TARGET /'\n"
+        f"stat -c 'MADE %U %a %n' /var/mnt/data/{c.user}/copy/* 2>/dev/null\n"
+    )
+    assert "IN-TARGET" not in out, out
+    if plant:
+        assert "rc=0" not in out, out
+    else:
+        assert "rc=0" in out, out
+        made = sorted(line for line in out.splitlines() if line.startswith("MADE"))
+        wanted = [v for v in manifest["bind_volumes"].values() if "owner_uid" in v]
+        assert made == sorted(f"MADE {c.user} {int(v['mode'], 8):o} {v['path']}" for v in wanted), out
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", ["file", "folder"])
+def test_reading_the_host_never_prints_what_an_accounts_link_points_at(plant: str) -> None:
+    """vk-2547 review: root read each of the account's files itself, through any link, and dk's
+    diff printed it: a link to another account's secrets put them in a CI log. They are read
+    as the account now, and a link counts as missing (apply puts the real file there)."""
+    c = committed("site")
+    dest = f"{c.user_unit_dir}/caddy.socket"
+    assert any(e["dest"] == dest for e in c.manifest["install"])
+    if plant == "file":
+        # One the account can read: still not its file, so apply must put the real one there.
+        link, mode = f"ln -s /etc/other/caddy.socket {dest}", "644"
+    else:
+        link, mode = f"rmdir {c.user_unit_dir}; ln -s /etc/other {c.user_unit_dir}", "600"
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home /etc/other\n"
+        "echo PROD_DB_PASSWORD=hunter2 > /etc/other/caddy.socket; chmod " + mode + " /etc/other/caddy.socket\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"sudo -u {c.user} sh -c {shlex.quote(f'mkdir -p {c.user_unit_dir}; {link}')}\n"
+        "set +e\n" + _read_scripts(c)
+    )
+    state = _parse_both(c, out)
+    assert state.files.get(dest) is None, out
+    if mode == "600":
+        assert base64.b64encode(b"PROD_DB_PASSWORD=hunter2\n").decode() not in out, out
+
+
+def test_files_in_the_accounts_home_are_removed_by_the_account() -> None:
+    """vk-2547: root removing a path in the account's home would follow a folder the account
+    linked elsewhere, and delete a file of root's."""
+    c = committed("site")
+    plan = h.make_plan(c, in_sync_state(c))
+    mine, roots = f"{c.user_unit_dir}/old.timer", "/etc/site/old.env"
+    plan.remove = [mine, roots]
+    script = h.apply_script(c, plan).splitlines()
+    [by_account] = [line for line in script if mine in line]
+    assert by_account.startswith(f"(cd / && sudo -n -u {c.user} -- sh -c ") and "rm -f" in by_account
+    assert f"rm -f {roots}" in script
+
+
+def test_a_file_in_the_accounts_home_owned_by_root_is_refused() -> None:
+    """The account writes everything in its home; a render asking root for a file there would
+    need root to write through a folder the account controls, so apply refuses it."""
+    c = committed("site")
+    manifest = json.loads(json.dumps(c.manifest))
+    [entry] = [e for e in manifest["install"] if e["dest"] == f"{c.user_unit_dir}/caddy.socket"]
+    entry["owner"] = "root"
+    c = h.Committed(manifest=manifest, files=c.files)
+    with pytest.raises(h.HostError, match="home but owned by root"):
+        h.apply_script(c, h.make_plan(c, h.HostState()))
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", ["link", "key"])
+def test_text_the_account_chose_reads_as_one_field(plant: str) -> None:
+    """A timer link's target and a login-key file's name are the account's to choose; a line
+    break or tab in them printed lines of their own, such as a key file, which root then
+    removed. Each prints as one field now, control characters as ``?``."""
+    c = committed("swlt")
+    link = sorted(h._timer_links(c))[0]
+    kd = h.keys_dir(c.user)
+    # A file name can't hold a `/`: the key file it forges is one in a key folder.
+    victim = "/etc/victim" if plant == "link" else f"{kd}/victim"
+    evil = f"$(printf 'x\\nK\\t{victim}\\rS\\tzbx_tlspsk')"
+    plant_cmd = (f"mkdir -p {posixpath.dirname(link)}; ln -sfn \"{evil}\" {link}" if plant == "link"
+                 else f"mkdir -p {kd}; touch \"{kd}/{evil.replace(kd + '/', '')}\"")
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"sudo -u {c.user} sh -c {shlex.quote(plant_cmd)}\nset +e\n" + _read_scripts(c)
+    )
+    state = _parse_both(c, out)
+    assert state.system_secrets == set(), out
+    if plant == "link":
+        assert state.key_files == set(), out
+        assert state.links[link] == "x?K?/etc/victim?S?zbx_tlspsk", out  # not dk's: linked again
+    else:
+        assert state.key_files == {f"{kd}/x?K?victim?S?zbx_tlspsk"}, out
+
+
+def test_a_line_from_the_accounts_login_only_ever_sets_its_own_files() -> None:
+    """vk-2547 round 2: anything running as the account can write into what its login prints
+    (ptrace). A forged applied manifest, hidden behind a carriage return that Python's
+    splitlines() split at, made root remove any file. Only its own files' lines count now."""
+    c = committed("site")
+    mine = next(e["dest"] for e in c.manifest["install"] if h.in_home(c, e["dest"]))
+    evil = base64.b64encode(json.dumps({"install": [{"dest": "/etc/victim"}]}).encode()).decode()
+    forged = f"F\t{c.manifest_dest}\t644\troot\t{evil}"
+    out = "\n".join([
+        f"M\t{mine}\r{forged}", forged, f"K\t{h.keys_dir(c.user)}/x", "S\tzbx_tlspsk",
+        f"D\t{next(iter(c.manifest['bind_volumes'].values()))['path']}\t700\t0", f"M\t{mine}\textra",
+        f"F\t{mine}\t644\tdeploy\tnot base64!", "M",
+    ])
+    state = h.parse_state(out, h._asked(c, account=True), into=in_sync_state(c))
+    assert state == in_sync_state(c)
+    plan = h.make_plan(c, state)
+    assert plan.remove == [] and plan.stray_keys == []
+
+
+def test_root_reads_only_lines_about_what_it_asked() -> None:
+    """Root's own reading is parsed the same way: a line with too few or too many fields, or
+    about a path nobody asked for, is dropped (a bare ``M`` once stopped dk diff)."""
+    c = committed("site")
+    asked = h._asked(c, account=False)
+    theirs = asked.files[0]
+    out = "\n".join(["M", f"M\t{theirs}\tx", "M\t/etc/victim", "K\t/etc/victim", f"M\t{theirs}"])
+    state = h.parse_state(out, asked)
+    assert state.files == {theirs: None} and state.key_files == set()
+
+
+def test_a_shared_servers_data_folder_gets_the_owner_inside_the_range() -> None:
+    """``podman unshare`` maps uid N inside to the range's start + N - 1 outside, so the folder
+    the render gives to host uid U is made for U - start + 1 inside."""
+    base = committed("site")
+    manifest = json.loads(json.dumps(base.manifest))
+    manifest["host"] = "shared-1"
+    c = h.Committed(manifest=manifest, files=base.files)
+    plan = h.make_plan(c, h.HostState())
+    start = int(manifest["subuid"]["start"])
+    script = h.apply_script(c, plan)
+    for path, _mode, uid in plan.make_dirs:
+        inner = uid - start + 1
+        assert 1 <= inner <= int(manifest["subuid"]["count"])
+        assert f"-o {inner} -g {inner} {path}" in script
+
+
+def test_only_a_file_in_a_key_folder_is_a_stray_key() -> None:
+    """dk removes a key file it didn't render; a line from the host naming anything else is not
+    one, wherever it came from."""
+    c = committed("site")
+    state = in_sync_state(c)
+    kd = h.keys_dir(c.user)
+    state.key_files |= {"/etc/victim", f"{kd}/old", f"{kd}/..", f"{kd}/sub/x"}
+    assert h.make_plan(c, state).stray_keys == [f"{kd}/old"]
