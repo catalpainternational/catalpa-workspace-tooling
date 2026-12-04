@@ -92,7 +92,11 @@ By consumer:
   settings read the file and hand the string to `parse(...)`. Name the helper module something
   other than `secrets.py`, which shadows the standard library. This lives in the Bero base and in each project's settings.
 - **Postgres**: the official image supports `POSTGRES_PASSWORD_FILE`, and after initialisation the
-  password is in no process's environment (tested, above). No shim needed. The Bero base's own
+  password is in no process's environment (tested, above) **on a current image**. **Not on every
+  base:** found 2026-12-04 while building Bero's slice 7 (bero PR #2057): `postgres:18@sha256:29ee7bb…`
+  (PG 18.4, June 2026) keeps the value exported in PID 1 after init, and the current `postgres:18`
+  (18.7, November 2026) does not; the Bero image therefore pins the 18.7 digest and has a test that
+  fails on a leaky base. Check any image you pin the same way. The Bero base's own
   `01-init.sh` (which creates the app and Metabase roles from `DJANGO_DB_PASSWORD` and
   `METABASE_DB_PASSWORD`) is project-side and wasn't tested: it must read files too.
 - **pgBackRest**: a config file written into the container at start from the secret files
@@ -228,7 +232,8 @@ the PSK (it needs server-side host rules, never provable in earlier hand-tests);
 
 ## Slice 7: the Postgres superuser password as a file (dk half)
 
-Built, not hand-tested. The Bero base declares a compose secret `postgres_password` (sourced from
+Built, not hand-tested; the dk half is merged (#304), the Bero half is draft bero PR #2057 (stacked on
+#2055, which pins the PG 18.7 base digest: see the Postgres bullet under Design). The Bero base declares a compose secret `postgres_password` (sourced from
 `POSTGRES_PASSWORD`), mounts it in `db` and sets `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`
 on the stock image, with no `POSTGRES_PASSWORD` variable in `db`. That is the maintainer's half. dk's half
 is that its own commands keep working, because they ran `export PGPASSWORD="$POSTGRES_PASSWORD"` inside
