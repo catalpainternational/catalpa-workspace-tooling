@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **dk's own `db` commands read the Postgres superuser password from `/run/secrets/postgres_password` (#149
+  slice 7, dk half).** `db pgdump`, `db restore`, the app-database drop/create, and the `db_psql` post-restore
+  hooks (compose and quadlet) did `export PGPASSWORD="$POSTGRES_PASSWORD"` inside `db`, which breaks once a project
+  moves to `POSTGRES_PASSWORD_FILE` and drops the variable. They now use one shared shell fragment
+  (`catalpa_tooling/db_password.py`): the file if readable and not empty (one trailing newline stripped), else
+  `$POSTGRES_PASSWORD`; with neither they stop with a clear message unless the container uses trust auth. The
+  password is never printed or put on a command line. Projects that still pass the variable are unchanged.
+  Unit-tested (every call site, in a real `sh`), render-tested on a migrated Bero base (one `type=mount` secret, no
+  `POSTGRES_PASSWORD` in `db`'s env), and run against a real postgres:18 with the password only as a file
+  (`docs/postgres-password-file/test-dk-db-helpers.sh`); not hand-tested on a host. See `docs/COMPOSE_SECRETS.md`.
 - **`dk <env> secrets push` on a fresh compose host no longer fails for want of a pgBackRest stanza in
   `credentials.yaml` (#298).** The message told you to run `db configure stanza-create`, which needs a running
   `db`, which needs the host files first. The stanza (the only thing in `pgbackrest-backup.secret.env`, and not a

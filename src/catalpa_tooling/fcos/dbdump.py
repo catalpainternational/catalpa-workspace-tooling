@@ -64,6 +64,7 @@ def _run_hooks(b, hooks, label: str, uploader: Uploader) -> int:
     """One hook set on a quadlet env: ``db_psql`` SQL piped to psql in ``db``, then each
     ``manage.py`` command in a one-shot ``<web>-task`` container (``Backend.run_manage_once``),
     in the order and with the stopping rules compose has (``post_db_restore.run_hook_set``)."""
+    from catalpa_tooling.db_password import PGPASSWORD_EXPORT
     from catalpa_tooling.pgbackrest_db import _db_shell_vars
     from catalpa_tooling.post_db_restore import run_hook_set
     from catalpa_tooling.site_origin import primary_site_origin_from_info
@@ -75,7 +76,7 @@ def _run_hooks(b, hooks, label: str, uploader: Uploader) -> int:
 
     def run_psql(entry) -> int:
         vars_ = _db_shell_vars(entry.target)  # type: ignore[arg-type]
-        psql = 'export PGPASSWORD="$POSTGRES_PASSWORD"; psql -h 127.0.0.1 -p 5432 -U postgres -d "$APP_DB" -v ON_ERROR_STOP=1 -f '
+        psql = PGPASSWORD_EXPORT + 'psql -h 127.0.0.1 -p 5432 -U postgres -d "$APP_DB" -v ON_ERROR_STOP=1 -f '
         print(f"{label}: db_psql target={entry.target} file={entry.file} …", file=sys.stderr)
         if entry.file.startswith("/"):  # a path inside the db image
             return b._ssh(f"podman exec {q(db)} sh -c {q(vars_ + psql + q(entry.file))}", tty=False)

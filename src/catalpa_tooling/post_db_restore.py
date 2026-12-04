@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from catalpa_tooling.compose import _compose, manage_exec_args, manage_run_args
+from catalpa_tooling.db_password import PGPASSWORD_EXPORT
 from catalpa_tooling.config import DbPsqlRestoreEntry, ProjectConfig
 from catalpa_tooling.host_storage import ensure_host_storage
 from catalpa_tooling.stack_volumes import ensure_external_stack_volumes
@@ -245,7 +246,7 @@ def run_db_psql_hooks(
 
         inner = (
             _db_shell_vars(target)
-            + 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
+            + PGPASSWORD_EXPORT
             + "psql -h 127.0.0.1 -p 5432 -U postgres -d "
             + '"$APP_DB" -v ON_ERROR_STOP=1 -f '
             + shlex.quote(container_path)

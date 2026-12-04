@@ -226,6 +226,51 @@ The file sat in a Docker volume so that its owner is real Linux ownership (a mac
 **Not tested:** a real droplet (systemd, `apply`/`push` over SSH, a real host's uid/gid 1995 and 1997); the Zabbix server accepting
 the PSK (it needs server-side host rules, never provable in earlier hand-tests); that the agent re-reads a new file after `push --restart`.
 
+## Slice 7: the Postgres superuser password as a file (dk half)
+
+Built, not hand-tested. The Bero base declares a compose secret `postgres_password` (sourced from
+`POSTGRES_PASSWORD`), mounts it in `db` and sets `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`
+on the stock image, with no `POSTGRES_PASSWORD` variable in `db`. That is the maintainer's half. dk's half
+is that its own commands keep working, because they ran `export PGPASSWORD="$POSTGRES_PASSWORD"` inside
+`db`, which is empty once the variable is gone.
+
+**One helper.** `catalpa_tooling/db_password.py` has `PGPASSWORD_EXPORT`, a one-line POSIX `sh` fragment
+every such snippet now starts with: `db pgdump`, `db restore` (all three variants), drop/create of the app
+database, the `db_psql` post-restore hooks on compose hosts, and the quadlet `db_psql` hook. Rules:
+
+| Situation | Result |
+|---|---|
+| File readable and not empty | its content is the password; at most one trailing newline is stripped |
+| No usable file, `$POSTGRES_PASSWORD` set (projects not migrated, `dk dev`, plain compose) | the variable |
+| Both, and they differ | **the file wins.** It is what the server was initialised with; the stock image refuses both being set, so this only matters mid-migration |
+| Neither (or an empty file and an empty variable) | exit 1 with `dk: no database password: ...`, before any `psql`/`pg_dump`/`pg_restore` runs |
+| Neither, with `POSTGRES_HOST_AUTH_METHOD=trust` in the container | proceeds with an empty password (a dev database with no password) |
+
+The value lives in that one `sh` variable and, exported, in the environment of the `psql`, `pg_dump` or
+`pg_restore` it starts: short-lived, never on a command line, never printed, never in the container's
+long-lived environment. The other `db` snippets (pgBackRest one-offs, `pg_isready`, fetch) connect over the
+local socket and never used the variable.
+
+**Found on the way.** The stock `postgres` image trusts `127.0.0.1` (initdb's default), which is where dk's
+snippets connect, so against the stock image they pass even with no password at all. The password only
+matters with a `pg_hba.conf` that asks for one on loopback (a hardened image, or a project's own). The
+local test therefore also runs the fragment against the container's own address, which asks for scram.
+
+**Quadlet.** A project that declares `postgres_password` as a compose secret gets one Podman secret,
+`postgres_password`, as `type=mount` on `db` (Q1); no `type=env` line and no `POSTGRES_PASSWORD` in the
+env file. A project that still passes the variable keeps `type=env`. A project that does both gets two
+`Secret=` lines for one secret (the existing rule: one credential, one Podman secret); that is allowed
+but defeats the purpose. `secrets push` and `check` treat it like the other declared secrets (required,
+never printed); the slice-5 probe names it when `POSTGRES_PASSWORD` is unset.
+
+**Tests.** `tests/test_db_password.py` runs the fragment and every call site in a real `sh` with fake
+`psql`/`pg_dump`/`pg_restore` (file only, env only, both, neither, trust, odd characters, trailing
+newlines); `tests/test_fcos_render.py` has the quadlet and compose render checks on a migrated Bero base.
+`docs/postgres-password-file/test-dk-db-helpers.sh` uses a real postgres:18 with
+`POSTGRES_PASSWORD_FILE`: no password in `docker inspect` or in any process environment (read as
+`postgres`), dk's drop/create and `pg_dump` work, and the old variable-only stack still works. Not
+tested: the Bero `db` image, a real quadlet host, `pg_restore` of a real dump.
+
 ## Quadlet hosts (Fedora CoreOS)
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
