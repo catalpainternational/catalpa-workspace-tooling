@@ -16,6 +16,9 @@
 #          post-quantum group (X25519MLKEM768) is negotiated. Needs an OpenSSL >= 3.5 here
 #          (set OPENSSL=/path/to/openssl; Homebrew's openssl@3 is tried automatically).
 #
+#   --accept-new  trust unknown host keys on first connect (ssh StrictHostKeyChecking=accept-new,
+#          which writes to ~/.ssh/known_hosts). A CHANGED host key is still refused.
+#
 # Needs a remote user that can read the configs above and run docker/nginx/psql if present
 # (normally root). Nothing is changed on the host. Exit status is 1 if any host has a WARN.
 set -uo pipefail
@@ -25,14 +28,33 @@ MIN_OPENSSL_MINOR=5  # OpenSSL 3.5 adds ML-KEM and enables X25519MLKEM768 by def
 MIN_PSK_HEX=64       # 64 hex chars = 256-bit PSK
 
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+# Turn ssh's stderr into a one-line reason. Host-key problems are the common failure when
+# BatchMode refuses to prompt, so say what to do about each.
+ssh_failure_hint() {
+  local err="$1" host="${2#*@}"
+  if grep -q 'REMOTE HOST IDENTIFICATION HAS CHANGED' <<<"$err"; then
+    echo "host key CHANGED (rebuilt droplet, or possibly an attacker): verify it, then 'ssh-keygen -R $host' and retry"
+  elif grep -q 'Host key verification failed' <<<"$err"; then
+    echo "host key not in known_hosts: ssh to it once to verify the fingerprint, or re-run with --accept-new"
+  elif grep -q 'Permission denied' <<<"$err"; then
+    echo "login refused (wrong user, or no usable key/agent identity)"
+  elif grep -qiE 'timed out|refused|No route|Could not resolve|unreachable' <<<"$err"; then
+    echo "unreachable: $(grep -iE 'timed out|refused|No route|Could not resolve|unreachable' <<<"$err" | head -1)"
+  else
+    echo "ssh failed: $(grep -vE '^(debug[0-9]:|OpenSSH_|Warning:)' <<<"$err" | grep -v '^[[:space:]]*$' | head -1)"
+  fi
+}
+
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 do_tls=0
 targets=()
 for arg in "$@"; do
   case "$arg" in
-    -h|--help) usage; exit 0 ;;
+    -h|--help)    usage; exit 0 ;;
+    --accept-new) SSH_OPTS+=(-o StrictHostKeyChecking=accept-new) ;;
     --tls)     do_tls=1 ;;
     -*)        echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
     *)         targets+=("$arg") ;;
@@ -138,6 +160,8 @@ if (( do_tls )); then
 fi
 
 warn_total=0
+probe_err=$(mktemp)
+trap 'rm -f "$probe_err"' EXIT
 
 for target in "${targets[@]}"; do
   host_warn=0
@@ -145,13 +169,23 @@ for target in "${targets[@]}"; do
   printf '\n== %s ==\n' "$target"
 
   # 1. Key exchange the client negotiates with this server.
-  kex=$(ssh -vv -o BatchMode=yes -o ConnectTimeout=10 "$target" true 2>&1 | sed -n 's/.*kex: algorithm: //p' | head -1)
-  kex=${kex//$'\r'/}   # ssh -vv debug lines can end in CR, which garbles the report line
-  case "$kex" in
-    sntrup761x25519*|mlkem768x25519*) echo "PASS  ssh kex: $kex (hybrid post-quantum)" ;;
-    "")                               echo "WARN  ssh kex: could not determine (connection failed?)"; host_warn=1 ;;
-    *)                                echo "WARN  ssh kex: $kex (classical only)"; host_warn=1 ;;
-  esac
+  # The kex line appears before host-key verification, so it can print even when the login
+  # then fails; the exit status is what tells us whether we actually got in.
+  kexout=$(ssh -vv "${SSH_OPTS[@]}" "$target" true 2>&1); ssh_rc=$?
+  kexout=${kexout//$'\r'/}   # ssh -vv debug lines can end in CR, which garbles the report line
+  kex=$(sed -n 's/.*kex: algorithm: //p' <<<"$kexout" | head -1)
+  ssh_ok=1
+  if (( ssh_rc != 0 )); then
+    ssh_ok=0
+    echo "WARN  ssh: $(ssh_failure_hint "$kexout" "$target")"
+    host_warn=1
+  else
+    case "$kex" in
+      sntrup761x25519*|mlkem768x25519*) echo "PASS  ssh kex: $kex (hybrid post-quantum)" ;;
+      "")                               echo "WARN  ssh kex: could not determine"; host_warn=1 ;;
+      *)                                echo "WARN  ssh kex: $kex (classical only)"; host_warn=1 ;;
+    esac
+  fi
 
   # 2. Optional: HTTPS key exchange as seen by a client.
   if (( do_tls )); then
@@ -171,8 +205,13 @@ for target in "${targets[@]}"; do
   fi
 
   # 3. Everything else, from one SSH session.
-  if ! probe=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" 'bash -s' <<<"$REMOTE_PROBE" 2>/dev/null); then
-    echo "WARN  remote probe failed (ssh/bash not available as this user)"
+  if (( ! ssh_ok )); then
+    echo "INFO  remote checks skipped (no ssh login)"
+    warn_total=$((warn_total + 1))
+    continue
+  fi
+  if ! probe=$(ssh "${SSH_OPTS[@]}" "$target" 'bash -s' <<<"$REMOTE_PROBE" 2>"$probe_err"); then
+    echo "WARN  remote probe failed: $(ssh_failure_hint "$(cat "$probe_err")" "$target")"
     warn_total=$((warn_total + 1))
     continue
   fi
