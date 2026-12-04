@@ -366,6 +366,7 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md)                 | Config map, env precedence, partial `host create` / DNS                                         |
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |
+| [docs/POST_QUANTUM.md](docs/POST_QUANTUM.md)             | Post-quantum crypto: what is exposed, version pins, host checklist |
 | [docs/TYPER_MIGRATION.md](docs/TYPER_MIGRATION.md)       | Typer migration audit and low-risk refactor targets                                             |
 | [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `bkp_db`                                           |
 | [README_RESTIC.md](README_RESTIC.md)                     | `restic_*` credentials, `bkp_files`                                                             |
