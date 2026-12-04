@@ -45,11 +45,33 @@ It reports `PASS`/`WARN`/`INFO` per host and exits 1 if any host has a `WARN`. I
 | Caddy (Docker hosts: every running container with `caddy` in its name or image) | version ≥ 2.10 |
 | nginx (native hosts) | built with OpenSSL ≥ 3.5; `ssl_ecdh_curve` is listed for context |
 | Zabbix agent (`/etc/zabbix/zabbix-agent2.docker.env`, or `zabbix_agent2.conf` / `zabbix_agentd.conf`) | `TLSConnect=psk` and PSK ≥ 64 hex chars; the key is never printed |
-| pgBackRest (conf volume or `/etc/pgbackrest`) | `INFO` only: reports the repo cipher, or that none is set |
+| pgBackRest (conf volume or `/etc/pgbackrest`) | `PASS` if any config file sets a `repoN-cipher-type`; otherwise one `INFO` line saying none is set across N files (never `WARN`) |
 | Native PostgreSQL | `INFO`; `WARN` only if it listens beyond localhost with `ssl` off |
 | `--tls`: HTTPS from this machine | `openssl s_client -groups X25519MLKEM768` negotiates a hybrid group (needs a local OpenSSL ≥ 3.5; set `OPENSSL=` or use Homebrew's `openssl@3`) |
 
 OS release and server OpenSSH version are listed for context.
+
+**Requirements and safety.** The remote user must be able to read the configs above and run `docker`, `nginx -T` and `psql` where present (normally `root`). The script only reads: it never changes a host and never prints the Zabbix PSK, only its length. Everything except the SSH key exchange and the optional `--tls` probe comes from one SSH session per host. The script has no automated tests. It was run against a native Ubuntu 22.04 host; the Docker/Caddy and `--tls` paths were checked only with canned output, so if a result looks wrong, read the probe at the top of [scripts/pqc-host-check.sh](../scripts/pqc-host-check.sh).
+
+Example output for a native Ubuntu 22.04 host:
+
+```text
+== root@host ==
+PASS  ssh kex: sntrup761x25519-sha512@openssh.com (hybrid post-quantum)
+INFO  os: Ubuntu 22.04.2 LTS
+INFO  server ssh: OpenSSH_8.9p1 Ubuntu-3ubuntu0.18, OpenSSL 3.0.2 15 Mar 2022
+INFO  docker: not installed (native host)
+WARN  nginx: built with OpenSSL 3.0.2 (< 3.5, no ML-KEM; HTTPS key exchange is classical)
+INFO  nginx: ssl_ecdh_curve=default (if set without X25519MLKEM768 it disables the hybrid)
+PASS  zabbix (native:/etc/zabbix/zabbix_agent2.conf): TLSConnect=psk
+PASS  zabbix (native:/etc/zabbix/zabbix_agent2.conf): PSK length 64 hex chars (>= 64)
+INFO  pgbackrest: no repo cipher in 3 config file(s) (relies on S3 provider encryption)
+INFO  postgres: 14.24 (Ubuntu 14.24-0ubuntu0.22.04.1) ssl=on listen_addresses=localhost
+
+1 host(s) with WARN.
+```
+
+A fleet check is a loop over your hosts: `scripts/pqc-host-check.sh $(cat hosts.txt)`, where `hosts.txt` holds `user@host` entries. The exit status is 1 if any host has a `WARN`, so it can also gate a CI step if you ever want that.
 
 ### Native nginx hosts
 

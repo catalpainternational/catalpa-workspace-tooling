@@ -233,13 +233,20 @@ for target in "${targets[@]}"; do
   if [[ "$pgbr" == "absent" || -z "$pgbr" ]]; then
     echo "INFO  pgbackrest: no readable config"
   else
+    # One line per host: a cipher in any config file counts, whatever the file count.
+    pg_files=0
+    pg_ciphers=""
     while IFS='|' read -r pfile pcipher; do
-      if [[ "$pcipher" == "none" ]]; then
-        echo "INFO  pgbackrest: no repo cipher in $pfile (relies on S3 provider encryption)"
-      else
-        echo "PASS  pgbackrest: repo cipher $pcipher in $pfile"
+      pg_files=$((pg_files + 1))
+      if [[ "$pcipher" != "none" ]]; then
+        pg_ciphers="${pg_ciphers:+$pg_ciphers, }$pcipher ($pfile)"
       fi
     done <<<"$pgbr"
+    if [[ -n "$pg_ciphers" ]]; then
+      echo "PASS  pgbackrest: repo cipher $pg_ciphers"
+    else
+      echo "INFO  pgbackrest: no repo cipher in $pg_files config file(s) (relies on S3 provider encryption)"
+    fi
   fi
 
   pgnative=$(sed -n 's/^pgnative=//p' <<<"$probe" | head -1)
