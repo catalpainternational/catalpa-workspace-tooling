@@ -85,6 +85,14 @@ room for per-target renders):
      "replacing `db init`" in the milestone, but removes a working shortcut for nothing the
      render does.
 
+   **Fresh host with `backups: [db]`: create the stanza promptly.** Bring `db` up, then run
+   `dk <env> db configure stanza-create` and `dk <env> db configure verify` straight away. Until the
+   stanza exists, `db` restarts about every 10 seconds: the asynchronous `archive-push` exits 103 and
+   the postmaster treats that as a crashed child. No data is lost, and `dk <env> db info` meanwhile
+   reports a missing stanza path. (Tracked in #300; a hint or a one-off `stanza-create` before the
+   first start are 2.x options.) `secrets push` needs the stanza name before then: set
+   `PGBR_S3_WRITE_STANZA` under `env:` in `info.yaml` (or `pgbr_s3_write_stanza` in `credentials.yaml`).
+
    A first `dk <env>` before `apply` fails on a missing storage directory (the up's path check);
    on a `render: true` env that failure now adds "run `dk <env> apply`".
 5. **Docs and handover** (built): `UPGRADING_2.md` section 6, `HANDOVER.md`, a neutral header in
@@ -105,7 +113,8 @@ compose project before it lands (swlt_ws2 is the reference for old compose hosts
    `diff`, so the render owns the whole file. A project that needs another `ZBX_*` setting puts it
    under `env:` in `info.yaml`. A feature the render drops takes its files with it, the pushed
    `*.secret.env` included (it is rebuilt from the credentials if the feature returns).
-3. **Secrets**: values go into root-owned 0600 files via `secrets push`: env files for pgBackRest's stanza and the
+3. **Secrets**: values go into root-owned 0600 files via `secrets push`: env files for pgBackRest's stanza (from `credentials.yaml`'s `pgbr_s3_write_stanza`, else
+   from `PGBR_S3_WRITE_STANZA` under `env:` in `info.yaml`; credentials wins) and the
    Zabbix agent, and, for restic, **files in the root-only directory `<config_dir>/restic-secrets/`**
    (`restic_repository`, `restic_password`, `aws_credentials` composed from the two S3 keys, `region.env`),
    which the backup script and the status script bind-mount read-only into the restic container

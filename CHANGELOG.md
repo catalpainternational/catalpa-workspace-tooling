@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`dk <env> secrets push` on a fresh compose host no longer fails for want of a pgBackRest stanza in
+  `credentials.yaml` (#298).** The message told you to run `db configure stanza-create`, which needs a running
+  `db`, which needs the host files first. The stanza (the only thing in `pgbackrest-backup.secret.env`, and not a
+  secret) now falls back to `PGBR_S3_WRITE_STANZA` under `env:` in `info.yaml` when the credentials have none;
+  `credentials.yaml` still wins when both are set. With neither, the message names both places. The 2.0 docs also
+  say to run `db configure stanza-create` and `verify` promptly after the first `db` start, because until the stanza
+  exists `db` restarts about every 10 seconds (#300; no data loss; a hint or a one-off `stanza-create` are 2.x).
+  Unit-tested; not run against a real host. The quadlet side takes the stanza from Podman secrets and is unchanged.
 - **dk refuses an opted-in pgBackRest project that mounts the old conf volumes or has incomplete write credentials
   (#149).** Both are silent: the database is healthy and the backups are broken (found by the review of the Bero
   base's slice-6 draft, bero #2055). (1) If the `db` service of a project that declares the S3 key and secret as

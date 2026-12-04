@@ -343,11 +343,12 @@ def apply_script(c: Committed, p: Plan, r: Restarts, *, restart: bool = True) ->
 
 
 def push_secret_files(
-    host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool, restart: bool = False
+    host: ComposeHost, c: Committed, credentials: dict, *, dry_run: bool, restart: bool = False, env: dict | None = None
 ) -> int:
     """Write each secret file (root, 0600) from the credentials: an env file, or one of restic's
     files (the repository, the password, the AWS credentials file composed from the S3 keys, the
-    region). Values are never printed.
+    region). Values are never printed. ``env``: the env's ``info.yaml`` ``env:`` block (the
+    pgBackRest stanza falls back to it).
 
     ``restart``: also restart each service that reads a file it pushed (a timer reads its files on
     every run, so none needs it)."""
@@ -357,7 +358,7 @@ def push_secret_files(
     lines = ["set -eu", "umask 077"]
     problems = []
     for dest, spec in sorted((c.manifest.get("secret_files") or {}).items()):
-        text, errs = secret_file_text(spec, credentials)
+        text, errs = secret_file_text(spec, credentials, env)
         if errs:
             problems += [f"{dest}: {e}" for e in errs]
             continue
