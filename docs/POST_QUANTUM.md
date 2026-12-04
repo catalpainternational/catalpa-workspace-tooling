@@ -30,6 +30,23 @@ Context: the 2 Dec 2026 joint statement from Amazon, Anthropic, Apple, Cloudflar
 
 ## Host checklist
 
+Run the read-only helper from your workstation (OpenSSH ≥ 9.0 client). It needs a remote user that can run `docker` and read `/etc/zabbix` and `/var/lib/docker/volumes` (normally `root`):
+
+```bash
+scripts/pqc-host-check.sh root@host1 root@host2
+```
+
+It reports `PASS`/`WARN`/`INFO` per host and exits 1 if any host has a `WARN`:
+
+| Check | PASS when |
+|---|---|
+| SSH key exchange | negotiated algorithm is `sntrup761x25519…` or `mlkem768x25519…` |
+| Caddy (every running container with `caddy` in its name or image) | version ≥ 2.10 |
+| Zabbix agent (`/etc/zabbix/zabbix-agent2.docker.env`) | `ZBX_TLSCONNECT=psk` and `ZBX_TLSPSK` ≥ 64 hex chars; the key is never printed |
+| pgBackRest | `INFO` only: reports the repo cipher, or that none is set |
+
+OS release and server OpenSSH version are listed for context. The same checks by hand:
+
 - [ ] Caddy image ≥ 2.10.
 - [ ] `ssh -vv <host> 2>&1 | grep -i "kex: algorithm"` shows a hybrid (`sntrup761x25519…` or `mlkem768x25519…`), not `curve25519-sha256`. The client needs OpenSSH ≥ 9.0 for this to be meaningful.
 - [ ] Zabbix PSK is 256-bit and `ZBX_TLSCONNECT=psk`.
