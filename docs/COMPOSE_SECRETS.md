@@ -97,10 +97,11 @@ By consumer:
   `METABASE_DB_PASSWORD`) is project-side and wasn't tested: it must read files too.
 - **pgBackRest**: a config file written into the container at start from the secret files
   ([PGBACKREST_ENV.md](PGBACKREST_ENV.md)), so it never enters an environment.
-- **Metabase, Caddy and other images we don't build**: unverified whether they read `_FILE`
-  (Metabase) or a file placeholder (Caddy's `{file./run/secrets/x}`). Until they do, their
-  credentials stay in the environment, and it is recorded as an open exposure rather than hidden
-  by a shim.
+- **Metabase, Caddy and other images we don't build**: probed locally on 2026-12-04 (see slice 10 in
+  [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)). **Metabase v0.62.x reads `MB_DB_PASS_FILE` and
+  `MB_EMAIL_SMTP_PASSWORD_FILE`** (a wrong password in the file fails authentication, so the file is
+  the source). **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
+  we don't build stay unverified; one that can't read a file stays an open exposure, not hidden by a shim.
 
 **A shim is the fallback, and weaker.** For software that can only read an environment variable, an
 entrypoint can export the value from the file. That removes it from `docker inspect` and not from
