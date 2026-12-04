@@ -298,6 +298,11 @@ def check_account(host: Host, c: Committed) -> None:
         )
     uid, _, hostname = (r.stdout or b"").decode().strip().partition("\n")
     expected = c.manifest.get("hostname")
+    if not expected:
+        raise HostError(
+            f"the render for {c.user} names no server hostname (made by an older dk): render "
+            "it again and commit, then run this again"
+        )
     if hostname.strip() != expected:
         raise HostError(
             f"{host.address} is {hostname.strip() or '?'}, but host.yaml of {c.shared_host} names "

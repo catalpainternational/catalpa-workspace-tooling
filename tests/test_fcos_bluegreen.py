@@ -546,3 +546,30 @@ def test_rollback_says_what_was_kept(site, keep, printed, note):
     server.ssh = ssh
     assert bg.rollback(s) == 0
     assert any(note in line for line in said if line.startswith("Rolling back"))
+
+
+def test_every_colour_passes_the_wrong_server_check_on_its_own_server(tmp_path):
+    """vk-2539 round 1: the hostname check refused every blue/green command, because a colour's
+    render named no hostname."""
+    import subprocess
+
+    from catalpa_tooling.fcos.host import Committed, HostError, check_account
+
+    files = _render(tmp_path)
+
+    class Server:
+        address = "shared-1.example"
+
+        def __init__(self, hostname):
+            self.hostname = hostname
+
+        def ssh(self, login, command, *, input=None, check=True):  # noqa: ARG002
+            uid = command.split()[2]  # id -u <name>
+            uids = {"site": 1002, "blue": 1003, "green": 1004}
+            return subprocess.CompletedProcess([], 0, f"{uids[uid]}\n{self.hostname}\n".encode(), b"")
+
+    for role in ("site", "blue", "green"):
+        m = json.loads(files[f"{role}/manifest.json"])
+        check_account(Server("shared-1"), Committed(manifest=m, files={}))
+        with pytest.raises(HostError, match="is docker_host the right server"):
+            check_account(Server("notes-prod"), Committed(manifest=m, files={}))

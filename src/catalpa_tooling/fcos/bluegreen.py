@@ -383,6 +383,8 @@ def render_bluegreen(
             )
         manifest = {
             "host": host.name,
+            # check_account compares it with the server's /etc/hostname (vk-2539).
+            "hostname": host.hostname,
             "project": project,
             "env": env_name,
             "role": role,

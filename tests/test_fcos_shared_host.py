@@ -316,6 +316,9 @@ def test_dk_refuses_a_production_server_whose_account_has_the_same_uid():
     prod = _Host(exists=True, uid=1001, hostname="catalpa-site-prod")
     with pytest.raises(HostError, match="is catalpa-site-prod, but host.yaml of shared-1 names its server shared-1"):
         check_account(prod, staging)
+    older = Committed(manifest={"user": "deploy", "uid": 1001, "host": "shared-1"}, files={})
+    with pytest.raises(HostError, match="names no server hostname"):
+        check_account(_Host(exists=True, uid=1001, hostname="shared-1"), older)
 
 
 @pytest.mark.parametrize(
