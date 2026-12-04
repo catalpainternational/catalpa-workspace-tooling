@@ -591,3 +591,39 @@ def test_the_composed_secret_is_in_diff_push_and_rotation() -> None:
     assert r.user == [] and r.system == []
     assert "Secret=restic_write_aws_credentials," in c.files["quadlets/bero_shape-restic-files-backup.container"]
 
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", ["home", "data"])
+def test_a_link_the_account_planted_never_has_root_write_through_it(plant: str) -> None:
+    """vk-2547: root wrote the account's files itself, through any folder the account had
+    replaced with a symlink, and gave the result to the account: a file of its own in a root
+    folder (`/etc/systemd/system-generators` runs as root). Now its files are written as the
+    account, and a volume folder that is a link refuses."""
+    c = committed("site")
+    plan = h.make_plan(c, h.HostState())
+    target = "/etc/systemd/system-generators"
+    if plant == "home":
+        planted = c.user_unit_dir
+    else:
+        planted = sorted(path for path, _, _ in plan.make_dirs)[0]
+    script = (
+        "set -e\nmkdir -p /var/home /var/mnt/data " + target + "\n"
+        "useradd -u 1000 -m -d /var/home/core core >/dev/null 2>&1\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"chown {c.user} /var/mnt/data\n"  # as the account's own data folder is
+        "command -v systemctl >/dev/null || { printf '#!/bin/sh\\n[ \"$1\" = mask ] && "
+        "ln -sf /dev/null /etc/systemd/system/$2\\n' > /usr/local/bin/systemctl; "
+        "chmod +x /usr/local/bin/systemctl; mkdir -p /etc/systemd/system; }\n"
+        f"su_planted() {{ mkdir -p \"$(dirname {planted})\"; chown -R {c.user} {c.home}; "
+        f"ln -sfn {target} {planted}; }}\nsu_planted\n"
+        "set +e\n(\n" + h.apply_script(c, plan) + ")\necho rc=$?\n"
+        f"ls -A {target} | sed 's/^/IN-TARGET /'\n"
+    )
+    r = subprocess.run(["docker", "run", "--rm", "-i", FEDORA, "sh", "-s"], input=script.encode(),
+                       capture_output=True, timeout=600, check=False)  # fmt: skip
+    if r.returncode != 0 and b"Cannot connect to the Docker daemon" in r.stderr:
+        pytest.skip("no Docker daemon")
+    out = r.stdout.decode()
+    assert "rc=0" not in out, (out, r.stderr.decode())  # refused, not carried on
+    assert "IN-TARGET" not in out, out  # and nothing landed where the link points

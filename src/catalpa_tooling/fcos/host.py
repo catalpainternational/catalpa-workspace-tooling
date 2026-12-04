@@ -570,50 +570,75 @@ def _parents(dest: str, owner: str) -> list[str]:
     return list(reversed(out))
 
 
+def as_account(c: Committed, command: str) -> str:
+    """``command`` run by root's script as the account, from ``/``: a path in the account's home
+    is the account's to point anywhere (a symlinked folder), so root never writes or removes
+    there itself; the account can only reach what it could reach anyway."""
+    return f"(cd / && sudo -n -u {c.user} -- sh -c {shlex.quote('set -eu; umask 022; ' + command)})"
+
+
+def in_home(c: Committed, path: str) -> bool:
+    return path.startswith(c.home + "/")
+
+
 def apply_script(c: Committed, p: Plan) -> str:
     q = shlex.quote
     lines = ["set -eu", "umask 022"]
     made: set[str] = set()
     for ch in p.changes:
+        if in_home(c, ch.dest) and ch.owner != c.user:
+            raise HostError(f"{ch.dest} is in {c.user}'s home but owned by {ch.owner or 'root'}: "
+                            "the account could point it anywhere root writes")
         for d in _parents(ch.dest, ch.owner):
             if d not in made:
                 made.add(d)
-                lines.append(
-                    f"[ -d {q(d)} ] || {{ install -d -m {dir_mode(d)} -o {ch.owner} -g {ch.owner} "
-                    f"{q(d)}; restorecon {q(d)} 2>/dev/null || true; }}"
-                )
+                if in_home(c, d):
+                    lines.append(as_account(c, f"[ -d {q(d)} ] || install -d -m {dir_mode(d)} {q(d)}"))
+                    lines.append(f"restorecon {q(d)} 2>/dev/null || true")
+                else:  # core's: the account can't reach it
+                    lines.append(
+                        f"[ -d {q(d)} ] || {{ install -d -m {dir_mode(d)} -o {ch.owner} -g {ch.owner} "
+                        f"{q(d)}; restorecon {q(d)} 2>/dev/null || true; }}"
+                    )
         parent = posixpath.dirname(ch.dest)
         if ch.owner in ("root", "") and parent not in made:
             made.add(parent)
             lines.append(f"[ -d {q(parent)} ] || install -d -m 0755 {q(parent)}")
-        owner = "root" if ch.owner in ("root", "") else ch.owner
         payload = base64.b64encode(ch.new.encode()).decode()
-        lines += [
-            f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")})',
-            f"printf %s {q(payload)} | base64 -d > \"$t\"",
-            f'chown {owner}:{owner} "$t"',
-            f'chmod {ch.mode:o} "$t"',
-            f'mv -f "$t" {q(ch.dest)}',
-            f"restorecon {q(ch.dest)} 2>/dev/null || true",
-        ]
+        if in_home(c, ch.dest):
+            write = (f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")}); cat > "$t"; chmod {ch.mode:o} "$t"; '
+                     f'mv -f "$t" {q(ch.dest)}')
+            lines.append(f"printf %s {q(payload)} | base64 -d | {as_account(c, write)}")
+        else:
+            owner = "root" if ch.owner in ("root", "") else ch.owner
+            lines += [
+                f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")})',
+                f"printf %s {q(payload)} | base64 -d > \"$t\"",
+                f'chown {owner}:{owner} "$t"',
+                f'chmod {ch.mode:o} "$t"',
+                f'mv -f "$t" {q(ch.dest)}',
+            ]
+        lines.append(f"restorecon {q(ch.dest)} 2>/dev/null || true")
     # A tmpfiles.d file makes its directories at boot; a running host needs them now (the
     # read-only Podman socket's, when monitoring is turned on).
     for ch in p.changes:
         if ch.dest.startswith("/etc/tmpfiles.d/") and ch.dest.endswith(".conf"):
             lines.append(f"systemd-tmpfiles --create {q(ch.dest)}")
     for dest in p.remove + p.stray_keys:
-        lines.append(f"rm -f {q(dest)}")
+        lines.append(as_account(c, f"rm -f {q(dest)}") if in_home(c, dest) else f"rm -f {q(dest)}")
     for unit in p.masks:
         lines.append(f"systemctl mask {q(unit)}")
     for path, mode, uid in p.make_dirs:
+        # The data folder is the account's: a link it put where a volume's folder goes would
+        # have root make (and give away) a folder wherever it points.
+        lines.append(f"if [ -L {q(path)} ]; then echo {q(path + ' is a symlink: refused')} >&2; exit 1; fi")
         lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for link, target in p.links:
-        lines += [
-            f"[ -d {q(posixpath.dirname(link))} ] || install -d -m 0755 -o {c.user} -g {c.user} "
-            f"{q(posixpath.dirname(link))}",
-            f"ln -sfn {q(target)} {q(link)}",
-            f"chown -h {c.user}:{c.user} {q(link)}",
-        ]
+        cmd = f"[ -d {q(posixpath.dirname(link))} ] || install -d -m 0755 {q(posixpath.dirname(link))}; ln -sfn {q(target)} {q(link)}"
+        if in_home(c, link):
+            lines.append(as_account(c, cmd))
+        else:
+            lines += [cmd, f"chown -h {c.user}:{c.user} {q(link)}"]
     return "\n".join(lines) + "\n"
 
 
