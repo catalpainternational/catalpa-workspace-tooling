@@ -34,18 +34,28 @@ Run the read-only helper from your workstation (OpenSSH ≥ 9.0 client). It need
 
 ```bash
 scripts/pqc-host-check.sh root@host1 root@host2
+scripts/pqc-host-check.sh --tls root@host1   # also probe HTTPS from this machine
 ```
 
-It reports `PASS`/`WARN`/`INFO` per host and exits 1 if any host has a `WARN`:
+It reports `PASS`/`WARN`/`INFO` per host and exits 1 if any host has a `WARN`. It checks whatever is present, so it works on dk (Docker) hosts and on native hosts (nginx, systemd services, no Docker):
 
 | Check | PASS when |
 |---|---|
 | SSH key exchange | negotiated algorithm is `sntrup761x25519…` or `mlkem768x25519…` |
-| Caddy (every running container with `caddy` in its name or image) | version ≥ 2.10 |
-| Zabbix agent (`/etc/zabbix/zabbix-agent2.docker.env`) | `ZBX_TLSCONNECT=psk` and `ZBX_TLSPSK` ≥ 64 hex chars; the key is never printed |
-| pgBackRest | `INFO` only: reports the repo cipher, or that none is set |
+| Caddy (Docker hosts: every running container with `caddy` in its name or image) | version ≥ 2.10 |
+| nginx (native hosts) | built with OpenSSL ≥ 3.5; `ssl_ecdh_curve` is listed for context |
+| Zabbix agent (`/etc/zabbix/zabbix-agent2.docker.env`, or `zabbix_agent2.conf` / `zabbix_agentd.conf`) | `TLSConnect=psk` and PSK ≥ 64 hex chars; the key is never printed |
+| pgBackRest (conf volume or `/etc/pgbackrest`) | `INFO` only: reports the repo cipher, or that none is set |
+| Native PostgreSQL | `INFO`; `WARN` only if it listens beyond localhost with `ssl` off |
+| `--tls`: HTTPS from this machine | `openssl s_client -groups X25519MLKEM768` negotiates a hybrid group (needs a local OpenSSL ≥ 3.5; set `OPENSSL=` or use Homebrew's `openssl@3`) |
 
-OS release and server OpenSSH version are listed for context. The same checks by hand:
+OS release and server OpenSSH version are listed for context.
+
+### Native nginx hosts
+
+Unlike Caddy (which brings its own Go TLS stack), nginx uses the system OpenSSL. Ubuntu 22.04 and 24.04 ship OpenSSL 3.0.x, which has no ML-KEM, so HTTPS key exchange on those hosts is classical and the script will `WARN`. Patching won't fix it; the options are a TLS front end that supports hybrid groups (for example Caddy or a CDN), nginx built against OpenSSL ≥ 3.5, or a distribution release that ships it. This is harvest-now-decrypt-later exposure for web traffic only. Decide per host whether it is worth acting on before the guidance dates are known.
+
+The same checks by hand:
 
 - [ ] Caddy image ≥ 2.10.
 - [ ] `ssh -vv <host> 2>&1 | grep -i "kex: algorithm"` shows a hybrid (`sntrup761x25519…` or `mlkem768x25519…`), not `curve25519-sha256`. The client needs OpenSSH ≥ 9.0 for this to be meaningful.

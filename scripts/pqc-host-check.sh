@@ -1,29 +1,46 @@
 #!/usr/bin/env bash
 # Read-only post-quantum / crypto posture check for deploy hosts. See docs/POST_QUANTUM.md.
 #
-# Usage: scripts/pqc-host-check.sh [-h] [user@]host [[user@]host ...]
+# Usage: scripts/pqc-host-check.sh [--tls] [-h] [user@]host [[user@]host ...]
 #
-# Run from your workstation (OpenSSH >= 9.0 client). Per host it reports:
+# Run from your workstation (OpenSSH >= 9.0 client). Per host it reports whatever is present,
+# so it works for dk (Docker) hosts and for native hosts (nginx, systemd services, no Docker):
 #   - SSH key exchange the client and server actually negotiate
 #   - OS release and server OpenSSH version
-#   - Caddy version in every running container with "caddy" in its name or image
-#   - Zabbix agent TLS mode and PSK length (the key itself is never printed)
-#   - pgBackRest repo encryption setting in the materialized conf volume
+#   - Docker hosts: Caddy version in every running container with "caddy" in its name or image
+#   - Native hosts: nginx's OpenSSL version and ssl_ecdh_curve setting
+#   - Zabbix agent TLS mode and PSK length, containerized or native (the key is never printed)
+#   - pgBackRest repo encryption setting (conf volume or /etc/pgbackrest)
+#   - Native PostgreSQL: version, ssl and listen_addresses
+#   --tls  also probe https://<host>:443 from this machine and report whether a hybrid
+#          post-quantum group (X25519MLKEM768) is negotiated. Needs an OpenSSL >= 3.5 here
+#          (set OPENSSL=/path/to/openssl; Homebrew's openssl@3 is tried automatically).
 #
-# Needs a remote user that can run docker and read /etc/zabbix and /var/lib/docker/volumes
+# Needs a remote user that can read the configs above and run docker/nginx/psql if present
 # (normally root). Nothing is changed on the host. Exit status is 1 if any host has a WARN.
 set -uo pipefail
 
 MIN_CADDY_MINOR=10   # Caddy 2.10 (Go 1.24) enables hybrid X25519MLKEM768 by default
+MIN_OPENSSL_MINOR=5  # OpenSSL 3.5 adds ML-KEM and enables X25519MLKEM768 by default
 MIN_PSK_HEX=64       # 64 hex chars = 256-bit PSK
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-if [[ $# -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-  [[ $# -eq 0 ]] && exit 2 || exit 0
+do_tls=0
+targets=()
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    --tls)     do_tls=1 ;;
+    -*)        echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    *)         targets+=("$arg") ;;
+  esac
+done
+if [[ ${#targets[@]} -eq 0 ]]; then
+  usage >&2
+  exit 2
 fi
 
 # Remote probe: prints KEY=VALUE lines only. Must never print secrets.
@@ -40,62 +57,134 @@ else
   echo "docker=missing"
 fi
 
+if command -v nginx >/dev/null 2>&1; then
+  nv=$(nginx -V 2>&1 | sed -n 's/.*built with OpenSSL \([0-9][0-9.]*[a-z]*\).*/\1/p' | head -1)
+  nc=$(nginx -T 2>/dev/null | grep -E '^[[:space:]]*ssl_ecdh_curve' | sed 's/;.*//' | awk '{print $2}' | sort -u | paste -sd, -)
+  echo "nginx=${nv:-unknown}|${nc:-default}"
+fi
+
 envfile=/etc/zabbix/zabbix-agent2.docker.env
 if [ -r "$envfile" ]; then
   tc=$(grep -E '^ZBX_TLSCONNECT=' "$envfile" | tail -1 | cut -d= -f2-)
   psk=$(grep -E '^ZBX_TLSPSK=' "$envfile" | tail -1 | cut -d= -f2- | tr -d '\r\n ')
-  echo "zbx=present|${tc:-unset}|${#psk}"
+  echo "zbx=docker|${tc:-unset}|${#psk}"
 elif [ -e "$envfile" ]; then
   echo "zbx=unreadable"
-else
-  echo "zbx=absent"
 fi
+for conf in /etc/zabbix/zabbix_agent2.conf /etc/zabbix/zabbix_agentd.conf; do
+  [ -r "$conf" ] || continue
+  tc=$(grep -E '^TLSConnect=' "$conf" | tail -1 | cut -d= -f2-)
+  pf=$(grep -E '^TLSPSKFile=' "$conf" | tail -1 | cut -d= -f2-)
+  len=0
+  if [ -n "$pf" ] && [ -r "$pf" ]; then
+    len=$(tr -d ' \r\n' < "$pf" | wc -c | tr -d ' ')
+  fi
+  echo "zbx=native:$conf|${tc:-unset}|$len"
+done
 
 found=0
-for f in /var/lib/docker/volumes/*pgbackrest_conf/_data/conf.d/*.conf /var/lib/docker/volumes/*pgbackrest_conf/_data/*.conf; do
+for f in /var/lib/docker/volumes/*pgbackrest_conf/_data/conf.d/*.conf \
+         /var/lib/docker/volumes/*pgbackrest_conf/_data/*.conf \
+         /etc/pgbackrest.conf /etc/pgbackrest/pgbackrest.conf /etc/pgbackrest/conf.d/*.conf; do
   [ -r "$f" ] || continue
   found=1
   c=$(grep -E '^[[:space:]]*repo[0-9]*-cipher-type[[:space:]]*=' "$f" | tail -1 | cut -d= -f2- | tr -d ' ')
   echo "pgbr=$f|${c:-none}"
 done
 [ "$found" -eq 0 ] && echo "pgbr=absent"
+
+if command -v psql >/dev/null 2>&1 && id postgres >/dev/null 2>&1; then
+  pg=$(cd /tmp && runuser -u postgres -- psql -Atqc "select current_setting('server_version')||'|'||current_setting('ssl')||'|'||current_setting('listen_addresses')" 2>/dev/null)
+  echo "pgnative=${pg:-unreadable}"
+fi
 exit 0
 REMOTE
 
+find_openssl() {
+  local c
+  for c in "${OPENSSL:-}" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl openssl; do
+    [[ -n "$c" ]] || continue
+    command -v "$c" >/dev/null 2>&1 || continue
+    local minor
+    minor=$("$c" version 2>/dev/null | sed -n 's/^OpenSSL 3\.\([0-9][0-9]*\)\..*/\1/p')
+    if [[ -n "$minor" ]] && (( minor >= MIN_OPENSSL_MINOR )); then
+      echo "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# zbx_report <label> <tlsconnect> <psk-length>; sets host_warn.
+zbx_report() {
+  local label="$1" tlsconnect="$2" psklen="${3:-0}"
+  if [[ "$tlsconnect" != "psk" ]]; then
+    echo "WARN  zabbix ($label): TLSConnect=$tlsconnect (want psk)"; host_warn=1
+  else
+    echo "PASS  zabbix ($label): TLSConnect=psk"
+  fi
+  if [[ "$psklen" -eq 0 ]]; then
+    echo "WARN  zabbix ($label): PSK missing, empty or unreadable"; host_warn=1
+  elif (( psklen >= MIN_PSK_HEX )); then
+    echo "PASS  zabbix ($label): PSK length $psklen hex chars (>= $MIN_PSK_HEX)"
+  else
+    echo "WARN  zabbix ($label): PSK length $psklen hex chars (< $MIN_PSK_HEX, i.e. under 256-bit)"; host_warn=1
+  fi
+}
+
+openssl_bin=""
+if (( do_tls )); then
+  openssl_bin=$(find_openssl) || openssl_bin=""
+fi
+
 warn_total=0
 
-for target in "$@"; do
+for target in "${targets[@]}"; do
   host_warn=0
+  hostname="${target#*@}"
   printf '\n== %s ==\n' "$target"
 
   # 1. Key exchange the client negotiates with this server.
   kex=$(ssh -vv -o BatchMode=yes -o ConnectTimeout=10 "$target" true 2>&1 | sed -n 's/.*kex: algorithm: //p' | head -1)
+  kex=${kex//$'\r'/}   # ssh -vv debug lines can end in CR, which garbles the report line
   case "$kex" in
     sntrup761x25519*|mlkem768x25519*) echo "PASS  ssh kex: $kex (hybrid post-quantum)" ;;
     "")                               echo "WARN  ssh kex: could not determine (connection failed?)"; host_warn=1 ;;
     *)                                echo "WARN  ssh kex: $kex (classical only)"; host_warn=1 ;;
   esac
 
-  # 2. Everything else, from one SSH session.
+  # 2. Optional: HTTPS key exchange as seen by a client.
+  if (( do_tls )); then
+    if [[ -z "$openssl_bin" ]]; then
+      echo "INFO  tls: skipped, no OpenSSL >= 3.$MIN_OPENSSL_MINOR found locally (set OPENSSL=...)"
+    else
+      group=$("$openssl_bin" s_client -connect "$hostname:443" -servername "$hostname" \
+        -groups X25519MLKEM768 -brief </dev/null 2>&1 | sed -n 's/^Negotiated TLS1.3 group: //p' | head -1)
+      group=${group//$'\r'/}
+      if [[ "$group" == *MLKEM* ]]; then
+        echo "PASS  tls: $hostname:443 negotiated $group"
+      else
+        echo "WARN  tls: $hostname:443 did not negotiate X25519MLKEM768 (server lacks hybrid support, or unreachable)"
+        host_warn=1
+      fi
+    fi
+  fi
+
+  # 3. Everything else, from one SSH session.
   if ! probe=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" 'bash -s' <<<"$REMOTE_PROBE" 2>/dev/null); then
     echo "WARN  remote probe failed (ssh/bash not available as this user)"
     warn_total=$((warn_total + 1))
     continue
   fi
 
+  probe=${probe//$'\r'/}
   os=$(sed -n 's/^os=//p' <<<"$probe" | head -1)
   sshver=$(sed -n 's/^sshver=//p' <<<"$probe" | head -1)
   echo "INFO  os: ${os:-unknown}"
   echo "INFO  server ssh: ${sshver:-unknown}"
 
-  if grep -q '^docker=missing' <<<"$probe"; then
-    echo "INFO  docker not installed; skipping container checks"
-  fi
-
   caddies=$(sed -n 's/^caddy=//p' <<<"$probe")
-  if [[ -z "$caddies" ]]; then
-    echo "INFO  caddy: no running container with caddy in its name/image"
-  else
+  if [[ -n "$caddies" ]]; then
     while IFS='|' read -r cname cimage cver; do
       minor=$(sed -n 's/^v\{0,1\}2\.\([0-9][0-9]*\)\..*/\1/p' <<<"$cver")
       if [[ -z "$minor" ]]; then
@@ -106,32 +195,43 @@ for target in "$@"; do
         echo "WARN  caddy $cname: $cver (< 2.$MIN_CADDY_MINOR, no default hybrid key exchange)"; host_warn=1
       fi
     done <<<"$caddies"
+  elif grep -q '^docker=missing' <<<"$probe"; then
+    echo "INFO  docker: not installed (native host)"
+  else
+    echo "INFO  caddy: no running container with caddy in its name/image"
   fi
 
-  zbx=$(sed -n 's/^zbx=//p' <<<"$probe" | head -1)
-  case "$zbx" in
-    absent)     echo "INFO  zabbix: no /etc/zabbix/zabbix-agent2.docker.env" ;;
-    unreadable) echo "WARN  zabbix: env file exists but is not readable by this user"; host_warn=1 ;;
-    present\|*)
-      IFS='|' read -r _ tlsconnect psklen <<<"$zbx"
-      if [[ "$tlsconnect" != "psk" ]]; then
-        echo "WARN  zabbix: ZBX_TLSCONNECT=$tlsconnect (want psk)"; host_warn=1
+  nginx=$(sed -n 's/^nginx=//p' <<<"$probe" | head -1)
+  if [[ -n "$nginx" ]]; then
+    IFS='|' read -r nver ncurve <<<"$nginx"
+    nminor=$(sed -n 's/^3\.\([0-9][0-9]*\)\..*/\1/p' <<<"$nver")
+    if [[ -z "$nminor" ]]; then
+      echo "WARN  nginx: built-with OpenSSL version unknown ($nver)"; host_warn=1
+    elif (( nminor >= MIN_OPENSSL_MINOR )); then
+      echo "PASS  nginx: built with OpenSSL $nver (hybrid key exchange available)"
+    else
+      echo "WARN  nginx: built with OpenSSL $nver (< 3.$MIN_OPENSSL_MINOR, no ML-KEM; HTTPS key exchange is classical)"
+      host_warn=1
+    fi
+    echo "INFO  nginx: ssl_ecdh_curve=$ncurve (if set without X25519MLKEM768 it disables the hybrid)"
+  fi
+
+  zbx_lines=$(sed -n 's/^zbx=//p' <<<"$probe")
+  if [[ -z "$zbx_lines" ]]; then
+    echo "INFO  zabbix: no agent config found"
+  else
+    while IFS='|' read -r zwhere ztc zlen; do
+      if [[ "$zwhere" == "unreadable" ]]; then
+        echo "WARN  zabbix: env file exists but is not readable by this user"; host_warn=1
       else
-        echo "PASS  zabbix: ZBX_TLSCONNECT=psk"
+        zbx_report "$zwhere" "$ztc" "$zlen"
       fi
-      if [[ "${psklen:-0}" -eq 0 ]]; then
-        echo "WARN  zabbix: ZBX_TLSPSK not set in env file"; host_warn=1
-      elif (( psklen >= MIN_PSK_HEX )); then
-        echo "PASS  zabbix: PSK length $psklen hex chars (>= $MIN_PSK_HEX)"
-      else
-        echo "WARN  zabbix: PSK length $psklen hex chars (< $MIN_PSK_HEX, i.e. under 256-bit)"; host_warn=1
-      fi
-      ;;
-  esac
+    done <<<"$zbx_lines"
+  fi
 
   pgbr=$(sed -n 's/^pgbr=//p' <<<"$probe")
   if [[ "$pgbr" == "absent" || -z "$pgbr" ]]; then
-    echo "INFO  pgbackrest: no readable conf volume"
+    echo "INFO  pgbackrest: no readable config"
   else
     while IFS='|' read -r pfile pcipher; do
       if [[ "$pcipher" == "none" ]]; then
@@ -140,6 +240,19 @@ for target in "$@"; do
         echo "PASS  pgbackrest: repo cipher $pcipher in $pfile"
       fi
     done <<<"$pgbr"
+  fi
+
+  pgnative=$(sed -n 's/^pgnative=//p' <<<"$probe" | head -1)
+  if [[ -n "$pgnative" ]]; then
+    if [[ "$pgnative" == "unreadable" ]]; then
+      echo "INFO  postgres: could not query (psql as postgres failed)"
+    else
+      IFS='|' read -r pgver pgssl pglisten <<<"$pgnative"
+      echo "INFO  postgres: $pgver ssl=$pgssl listen_addresses=$pglisten"
+      if [[ "$pgssl" != "on" && ! "$pglisten" =~ ^(localhost|127\.0\.0\.1|::1|)$ ]]; then
+        echo "WARN  postgres: listens beyond localhost with ssl off"; host_warn=1
+      fi
+    fi
   fi
 
   (( host_warn )) && warn_total=$((warn_total + 1))
