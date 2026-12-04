@@ -26,6 +26,7 @@ from catalpa_tooling.stack_volumes import (
     postgres_data_volume_name,
 )
 from catalpa_tooling import pgbackrest_oneoff as oneoff
+from catalpa_tooling.db_password import PGPASSWORD_EXPORT
 from catalpa_tooling.pgbackrest_env import pgbackrest_read_env
 from catalpa_tooling.pgbackrest_volume_config import (
     _pgdata_has_control_file,
@@ -612,7 +613,7 @@ def _pg_restore_compose_inner_script(
         # pg_restore's own status wins when it failed.
         return (
             f"{shell_vars}\n"
-            'export PGPASSWORD="$POSTGRES_PASSWORD"\n'
+            f"{PGPASSWORD_EXPORT}\n"
             f"{_pg_restore_run_shell(pg_restore_cmd)}"
             f"{_reassign_restored_objects_shell()}"
             "_owner_rc=$?\n"
@@ -623,14 +624,14 @@ def _pg_restore_compose_inner_script(
     if not promote_app_superuser:
         return (
             f"{shell_vars}\n"
-            'export PGPASSWORD="$POSTGRES_PASSWORD"\n'
+            f"{PGPASSWORD_EXPORT}\n"
             + _pg_restore_run_shell(pg_restore_cmd)
             + 'exit "$_restore_rc"\n'
         )
 
     return f"""set -eu
 {shell_vars}
-export PGPASSWORD="$POSTGRES_PASSWORD"
+{PGPASSWORD_EXPORT}
 _promoted=0
 demote_app_user() {{
   if [ "$_promoted" -eq 1 ]; then
@@ -707,7 +708,7 @@ def _pg_dump_inner_script(
     db_arg = '"$APP_DB"' if database is None else shlex.quote(database)
     inner = (
         _DJANGO_APP_SHELL_VARS
-        + 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
+        + PGPASSWORD_EXPORT
         + f"exec pg_dump -h 127.0.0.1 -p 5432 -U postgres -d {db_arg} -Fc"
     )
     if extras:
@@ -849,7 +850,7 @@ def drop_create_app_database_script(*, postgis: bool, target: DbRestoreTarget = 
     shell_vars = _db_shell_vars(target)
     return f"""set -eu
 {shell_vars}
-export PGPASSWORD="$POSTGRES_PASSWORD"
+{PGPASSWORD_EXPORT}
 dropdb -h 127.0.0.1 -p 5432 -U postgres --if-exists --force "$APP_DB"
 createdb -h 127.0.0.1 -p 5432 -U postgres -O "$APP_USER" "$APP_DB"
 psql -h 127.0.0.1 -p 5432 -U postgres -d "$APP_DB" -v ON_ERROR_STOP=1 <<EOF

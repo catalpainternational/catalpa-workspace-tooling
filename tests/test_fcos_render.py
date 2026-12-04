@@ -1402,3 +1402,77 @@ def test_quadlet_read_mode_already_passes_the_read_settings_as_variables_not_the
     assert "Secret=pgbr_s3_read_secret,type=env,target=PGBACKREST_REPO1_S3_KEY_SECRET" in lines
     assert "Environment=PGBACKREST_REPO1_TYPE=s3" in lines
     assert not any("pgbackrest-secret-conf" in ln for ln in lines)
+
+
+# --- the Postgres superuser password as a file (#149 slice 7) ----------------------------------
+
+
+def _bero_with_postgres_password_secret(tmp_path: Path, *, required_override: bool = False) -> Path:
+    """The bero fixture migrated as Bero's slice 7 does: ``db`` has ``POSTGRES_PASSWORD_FILE`` and the
+    compose secret ``postgres_password`` (sourced from ``POSTGRES_PASSWORD``), no variable."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    compose = root / "base" / "compose.yaml"
+    text = compose.read_text()
+    old = "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}\n"
+    assert old in text and "    shm_size: 256mb\n" in text
+    text = text.replace(old, "      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password\n", 1)
+    text = text.replace("    shm_size: 256mb\n", "    shm_size: 256mb\n    secrets:\n      - postgres_password\n", 1)
+    compose.write_text(text + "\nsecrets:\n  postgres_password:\n    environment: POSTGRES_PASSWORD\n")
+    req = root / "base" / "compose.secrets.required.yaml"
+    req_text = req.read_text()
+    if not required_override:
+        # The migrated base no longer needs the variable on db: the secret declaration is the requirement.
+        req_text = req_text.replace(
+            "  db:\n    environment:\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}\n", ""
+        )
+        req.write_text(req_text)
+    return root
+
+
+@needs_compose
+def test_postgres_password_is_a_mount_not_an_environment_secret(tmp_path: Path) -> None:
+    root = _bero_with_postgres_password_secret(tmp_path)
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter())
+    db = render.files["quadlets/db.container"].splitlines()
+    # One Podman secret, mounted: not also type=env, no POSTGRES_PASSWORD variable, no name clash.
+    assert [ln for ln in db if ln.startswith("Secret=postgres_password,")] == [
+        "Secret=postgres_password,type=mount,target=/run/secrets/postgres_password"
+    ]
+    assert not [ln for ln in db if "POSTGRES_PASSWORD=" in ln and "POSTGRES_PASSWORD_FILE" not in ln]
+    # The plain setting is in db's env file; the password variable is nowhere.
+    envfile = render.files["envfiles/db.env"].splitlines()
+    assert "POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password" in envfile
+    assert not [ln for ln in envfile if ln.startswith("POSTGRES_PASSWORD=")]
+    assert json.loads(render.files["manifest.json"])["secrets"]["postgres_password"].upper() == "POSTGRES_PASSWORD"
+    # The credential is still a required secret (`check`, `secrets push`): declared secrets are probed.
+    assert required_secret_problems(config, render) == []
+    from catalpa_tooling.fcos.render import declared_secret_problems
+
+    assert declared_secret_problems(config, render.compose_file, render.env, allow_file=False) == []
+    # And it is still required: without the credential the declared-secret check names it.
+    without = {k: v for k, v in render.env.items() if k.upper() != "POSTGRES_PASSWORD"}
+    missing = declared_secret_problems(config, render.compose_file, without, allow_file=False)
+    assert len(missing) == 1 and "POSTGRES_PASSWORD" in missing[0]
+
+
+@needs_compose
+def test_migrated_bero_base_resolves_with_no_password_variable_on_db(tmp_path: Path) -> None:
+    """Compose side of slice 7: `docker compose config` of the migrated base has the file setting and
+    the secret on `db`, and no `POSTGRES_PASSWORD` in its environment (so `docker inspect` has none)."""
+    from catalpa_tooling.fcos.render import declared_secret_problems, resolve_compose
+
+    root = _bero_with_postgres_password_secret(tmp_path)
+    config = load_project_config(root)
+    env = {**os.environ, "POSTGRES_PASSWORD": "dummy", "DJANGO_DB": "x", "PROJECT_NAME": "p", "DJANGO_SECRET_KEY": "k", "METABASE_DB_PASSWORD": "m"}
+    resolved = resolve_compose(config.repo_root, "compose.yaml", env)
+    db = resolved["services"]["db"]
+    assert "POSTGRES_PASSWORD" not in db["environment"]
+    assert db["environment"]["POSTGRES_PASSWORD_FILE"] == "/run/secrets/postgres_password"
+    assert [s["source"] for s in db["secrets"]] == ["postgres_password"]
+    assert resolved["secrets"]["postgres_password"]["environment"] == "POSTGRES_PASSWORD"
+    assert declared_secret_problems(config, "compose.yaml", env) == []
+    # unset: the slice-5 probe names it
+    no_pw = {k: v for k, v in env.items() if k != "POSTGRES_PASSWORD"}
+    assert declared_secret_problems(config, "compose.yaml", no_pw) != []
