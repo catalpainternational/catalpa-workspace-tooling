@@ -1402,3 +1402,12 @@ def test_quadlet_read_mode_already_passes_the_read_settings_as_variables_not_the
     assert "Secret=pgbr_s3_read_secret,type=env,target=PGBACKREST_REPO1_S3_KEY_SECRET" in lines
     assert "Environment=PGBACKREST_REPO1_TYPE=s3" in lines
     assert not any("pgbackrest-secret-conf" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("path", ["/var/home/deploy/data", "/home/deploy", "/var/home"])
+def test_a_data_folder_in_a_home_is_refused(path: str) -> None:
+    """vk-2547: root makes each volume's folder in the data folder; in a home, the account
+    could link the way to anywhere root writes."""
+    with pytest.raises(FcosConfigError, match="not in a home folder"):
+        parse_fcos_settings({"storage": {"data_volume": {"path": path}}})
+    assert parse_fcos_settings({"storage": {"data_volume": {"path": "/var/mnt/disk"}}}).data_mount == "/var/mnt/disk"

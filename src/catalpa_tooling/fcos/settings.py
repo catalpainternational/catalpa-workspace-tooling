@@ -245,6 +245,11 @@ def parse_fcos_settings(info: dict) -> FcosSettings:
     except StorageConfigError as exc:
         raise FcosConfigError(str(exc)) from exc
     data_mount = (data_volume.path if data_volume else DEFAULT_DATA_VOLUME_PATH).rstrip("/")
+    if data_mount == "/var/home" or data_mount.startswith(("/var/home/", "/home/")) or data_mount == "/home":
+        # Root makes each volume's folder in it: under a home, the account could point the way
+        # anywhere (vk-2547).
+        raise FcosConfigError(f"storage.data_volume.path {data_mount}: not in a home folder; root makes "
+                              "the data folders there, and an account could link them anywhere")
     if data_volume is None:  # the default: <hostname>-data
         block_volume: str | bool | None = None
         block_volume_size, block_volume_filesystem = DEFAULT_DATA_VOLUME_SIZE_GIB, DEFAULT_DATA_VOLUME_FILESYSTEM

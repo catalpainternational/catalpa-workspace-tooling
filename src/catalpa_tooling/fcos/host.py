@@ -226,73 +226,103 @@ def _unit_path(unit: str) -> str:
 
 
 #: Print a file the way ``parse_state`` reads it. A link counts as missing: apply then puts the
-#: real file in its place, and nothing is read from wherever it points.
+#: real file in its place, and nothing is read from wherever it points. One it can't read is
+#: missing too, never a half-printed line.
 READ_FILE = (
-    "f() { if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" "
-    "\"$(stat -c %a \"$1\")\" \"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; "
+    "f() { if [ -f \"$1\" ] && [ ! -L \"$1\" ] && b=$(base64 -w0 \"$1\"); then "
+    "printf 'F\\t%s\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" \"$(stat -c %U \"$1\")\" \"$b\"; "
     "else printf 'M\\t%s\\n' \"$1\"; fi; }"
 )
 
+#: Text the account chose (a link's target, a file's name) printed as one field: no control
+#: character, so it can't end the line or the field.
+ONE_FIELD = "s() { printf %s \"$1\" | tr '\\001-\\037\\177' '?'; }"
+
 
 def state_script(c: Committed) -> str:
+    """What root reads: everything but the account's own files (``account_state_script``)."""
     q = shlex.quote
     lines = [
         "set -u",
         READ_FILE,
+        ONE_FIELD,
         "d() { if [ -d \"$1\" ]; then printf 'D\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" "
         "\"$(stat -c %u \"$1\")\"; else printf 'N\\t%s\\n' \"$1\"; fi; }",
-        # A link's target is the account's to choose: a line break in it would start a line.
-        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(printf %s \"$(readlink \"$1\")\" | tr '\\n\\t' '??')\"; "
+        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(s \"$(readlink \"$1\")\")\"; "
         "else printf 'X\\t%s\\n' \"$1\"; fi; }",
         "k() { [ -d \"$1\" ] || return 0; for x in \"$1\"/* \"$1\"/.[!.]*; do "
-        "[ -e \"$x\" ] && printf 'K\\t%s\\n' \"$x\"; done; return 0; }",
+        "[ -e \"$x\" ] && printf 'K\\t%s/%s\\n' \"$1\" \"$(s \"${x##*/}\")\"; done; return 0; }",
     ]
-    dests = [e["dest"] for e in c.manifest["install"]]
-    lines += [f"f {q(d)}" for d in dests if not in_home(c, d)]
-    # The account's own files are read as the account: root reading through a folder it had
-    # linked elsewhere would print another account's secrets in dk's diff.
-    mine = [f"f {q(d)}" for d in dests if in_home(c, d)]
-    if mine:
-        # Anything running as the account can write to that shell's output: only lines for its
-        # own files are kept.
-        tab, home = "$(printf '\\t')", q(c.home + "/")
-        keep = (f'{{ t={tab}; while IFS= read -r x; do case $x in "F$t"{home}*|"M$t"{home}*) '
-                'printf "%s\\n" "$x";; esac; done; }')
-        lines.append(as_account(c, "; ".join([READ_FILE, *mine])) + " | " + keep)
+    lines += [f"f {q(d)}" for d in _asked(c, account=False).files]
     lines += [f"d {q(v['path'])}" for v in (c.manifest.get("bind_volumes") or {}).values()]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [f"l {q(_unit_path(u))}" for u in c.masked_units]
     lines += [f"k {q(d)}" for d in c.key_dirs]
     if c.manifest.get("system_secrets"):
-        lines.append("podman secret ls --format '{{.Name}}' | while read -r s; do printf 'S\\t%s\\n' \"$s\"; done")
+        lines.append("podman secret ls --format '{{.Name}}' | while read -r x; do printf 'S\\t%s\\n' \"$(s \"$x\")\"; done")
     return "\n".join(lines) + "\n"
 
 
-def parse_state(out: str) -> HostState:
-    s = HostState()
-    for line in out.splitlines():
-        parts = line.split("\t")
-        kind = parts[0]
-        if kind == "F" and len(parts) == 5:
-            s.files[parts[1]] = HostFile(
-                mode=int(parts[2], 8),
-                owner=parts[3],
-                text=base64.b64decode(parts[4]).decode("utf-8", errors="replace"),
-            )
-        elif kind == "M":
-            s.files[parts[1]] = None
-        elif kind == "D":
-            s.dirs[parts[1]] = (int(parts[2], 8), int(parts[3]))
-        elif kind == "N":
-            s.dirs[parts[1]] = None
-        elif kind == "L":
-            s.links[parts[1]] = parts[2]
-        elif kind == "X":
-            s.links[parts[1]] = None
-        elif kind == "K":
-            s.key_files.add(parts[1])
-        elif kind == "S" and len(parts) == 2:
-            s.system_secrets.add(parts[1])
+def account_state_script(c: Committed) -> str:
+    """The account's own files, read over its own login: root never reads through a folder it
+    may have linked elsewhere, and nothing it prints is mixed into root's answer."""
+    return "\n".join(["set -u", READ_FILE, *(f"f {shlex.quote(d)}" for d in _asked(c, account=True).files)]) + "\n"
+
+
+@dataclass(frozen=True)
+class Asked:
+    """What one script was asked about. ``parse_state`` keeps only lines about these, each with
+    exactly its fields: a line about anything else came from someone else."""
+
+    files: tuple[str, ...] = ()
+    dirs: frozenset[str] = frozenset()
+    links: frozenset[str] = frozenset()
+    key_dirs: frozenset[str] = frozenset()
+    secrets: bool = False
+
+
+def _asked(c: Committed, *, account: bool) -> Asked:
+    files = tuple(e["dest"] for e in c.manifest["install"] if in_home(c, e["dest"]) == account)
+    if account:
+        return Asked(files=files)
+    return Asked(
+        files=files,
+        dirs=frozenset(v["path"] for v in (c.manifest.get("bind_volumes") or {}).values()),
+        links=frozenset([*_timer_links(c), *(_unit_path(u) for u in c.masked_units)]),
+        key_dirs=frozenset(c.key_dirs),
+        secrets=bool(c.manifest.get("system_secrets")),
+    )
+
+
+def parse_state(out: str, asked: Asked, into: HostState | None = None) -> HostState:
+    s = into or HostState()
+    files = set(asked.files)
+    # Only a line feed ends a line: str.splitlines() also splits at \r and others, which a
+    # line can carry through the shell.
+    for line in out.split("\n"):
+        kind, *rest = line.split("\t")
+        n = len(rest)
+        if kind == "F" and n == 4 and rest[0] in files and re.fullmatch(r"[0-7]{3,4}", rest[1]):
+            try:
+                text = base64.b64decode(rest[3], validate=True).decode("utf-8", errors="replace")
+            except ValueError:
+                continue
+            s.files[rest[0]] = HostFile(mode=int(rest[1], 8), owner=rest[2], text=text)
+        elif kind == "M" and n == 1 and rest[0] in files:
+            s.files[rest[0]] = None
+        elif kind == "D" and n == 3 and rest[0] in asked.dirs and re.fullmatch(r"[0-7]{3,4}", rest[1]) \
+                and rest[2].isdigit():
+            s.dirs[rest[0]] = (int(rest[1], 8), int(rest[2]))
+        elif kind == "N" and n == 1 and rest[0] in asked.dirs:
+            s.dirs[rest[0]] = None
+        elif kind == "L" and n == 2 and rest[0] in asked.links:
+            s.links[rest[0]] = rest[1]
+        elif kind == "X" and n == 1 and rest[0] in asked.links:
+            s.links[rest[0]] = None
+        elif kind == "K" and n == 1 and posixpath.dirname(rest[0]) in asked.key_dirs:
+            s.key_files.add(rest[0])
+        elif kind == "S" and n == 1 and asked.secrets and re.fullmatch(r"[A-Za-z0-9_.-]+", rest[0]):
+            s.system_secrets.add(rest[0])
     return s
 
 
@@ -318,7 +348,11 @@ def check_account(host: Host, c: Committed) -> None:
 
 
 def read_host(host: Host, c: Committed) -> HostState:
-    state = parse_state(host.root_script(state_script(c)))
+    state = parse_state(host.root_script(state_script(c)), _asked(c, account=False))
+    mine = _asked(c, account=True)
+    if mine.files:
+        parse_state(host.ssh(c.user, "sh -s", input=account_state_script(c).encode()).stdout.decode(errors="replace"),
+                    mine, into=state)
     if c.manifest.get("secrets") or c.manifest.get("composed_secrets"):
         out = host.ssh(c.user, "podman secret ls --format '{{.Name}}'").stdout.decode()
         state.secrets = {s.strip() for s in out.splitlines() if s.strip()}
