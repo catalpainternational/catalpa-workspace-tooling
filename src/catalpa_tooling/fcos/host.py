@@ -225,12 +225,20 @@ def _unit_path(unit: str) -> str:
     return f"/etc/systemd/system/{unit}"
 
 
+#: Print a file the way ``parse_state`` reads it. A link counts as missing: apply then puts the
+#: real file in its place, and nothing is read from wherever it points.
+READ_FILE = (
+    "f() { if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" "
+    "\"$(stat -c %a \"$1\")\" \"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; "
+    "else printf 'M\\t%s\\n' \"$1\"; fi; }"
+)
+
+
 def state_script(c: Committed) -> str:
     q = shlex.quote
     lines = [
         "set -u",
-        "f() { if [ -f \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" \"$(stat -c %a \"$1\")\" "
-        "\"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; else printf 'M\\t%s\\n' \"$1\"; fi; }",
+        READ_FILE,
         "d() { if [ -d \"$1\" ]; then printf 'D\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" "
         "\"$(stat -c %u \"$1\")\"; else printf 'N\\t%s\\n' \"$1\"; fi; }",
         "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; "
@@ -238,7 +246,13 @@ def state_script(c: Committed) -> str:
         "k() { [ -d \"$1\" ] || return 0; for x in \"$1\"/* \"$1\"/.[!.]*; do "
         "[ -e \"$x\" ] && printf 'K\\t%s\\n' \"$x\"; done; return 0; }",
     ]
-    lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
+    dests = [e["dest"] for e in c.manifest["install"]]
+    lines += [f"f {q(d)}" for d in dests if not in_home(c, d)]
+    # The account's own files are read as the account: root reading through a folder it had
+    # linked elsewhere would print another account's secrets in dk's diff.
+    mine = [f"f {q(d)}" for d in dests if in_home(c, d)]
+    if mine:
+        lines.append(as_account(c, "; ".join([READ_FILE, *mine])))
     lines += [f"d {q(v['path'])}" for v in (c.manifest.get("bind_volumes") or {}).values()]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [f"l {q(_unit_path(u))}" for u in c.masked_units]
@@ -632,7 +646,17 @@ def apply_script(c: Committed, p: Plan) -> str:
         # The data folder is the account's: a link it put where a volume's folder goes would
         # have root make (and give away) a folder wherever it points.
         lines.append(f"if [ -L {q(path)} ]; then echo {q(path + ' is a symlink: refused')} >&2; exit 1; fi")
-        lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
+        if c.shared_host:
+            # On a shared server the folders above it are the account's too, and a link there
+            # (or one swapped in after the check) would still send root elsewhere. So the
+            # account makes it, inside its own ID range, and reaches only what it could anyway.
+            inner = uid - int(c.manifest["subuid"]["start"]) + 1
+            lines.append(as_account(
+                c, f"XDG_RUNTIME_DIR=/run/user/{c.uid} podman unshare "
+                   f"install -d -m {mode:o} -o {inner} -g {inner} {q(path)}"))
+        else:
+            # A dedicated server's data folder is root's, so nothing above it can be a link.
+            lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for link, target in p.links:
         cmd = f"[ -d {q(posixpath.dirname(link))} ] || install -d -m 0755 {q(posixpath.dirname(link))}; ln -sfn {q(target)} {q(link)}"
         if in_home(c, link):

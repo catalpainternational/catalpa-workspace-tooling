@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import shutil
 import subprocess
 from dataclasses import replace
@@ -627,3 +628,111 @@ def test_a_link_the_account_planted_never_has_root_write_through_it(plant: str) 
     out = r.stdout.decode()
     assert "rc=0" not in out, (out, r.stderr.decode())  # refused, not carried on
     assert "IN-TARGET" not in out, out  # and nothing landed where the link points
+
+
+def _in_fedora(script: str) -> str:
+    r = subprocess.run(["docker", "run", "--rm", "-i", FEDORA, "sh", "-s"], input=script.encode(),
+                       capture_output=True, timeout=600, check=False)  # fmt: skip
+    if r.returncode != 0 and b"Cannot connect to the Docker daemon" in r.stderr:
+        pytest.skip("no Docker daemon")
+    return r.stdout.decode() + r.stderr.decode()
+
+
+#: No user namespaces in the container: ``podman unshare`` runs the command as the account,
+#: without the owner it would give inside the range.
+FAKE_UNSHARE = (
+    "cat > /usr/local/bin/podman <<'P'\n#!/bin/sh\n[ \"$1\" = unshare ] || exit 9; shift\n"
+    "a=''; skip=0; for x in \"$@\"; do if [ $skip = 1 ]; then skip=0; continue; fi; "
+    "case $x in -o|-g) skip=1; continue;; esac; a=\"$a '$x'\"; done; eval \"exec $a\"\nP\n"
+    "chmod +x /usr/local/bin/podman\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", [False, True])
+def test_on_a_shared_server_the_account_makes_its_data_folders(plant: bool) -> None:
+    """vk-2547 review: on a shared server every folder above a volume's is the account's, so a
+    link one level up (a copy's folder) sent root's ``install -d`` anywhere, and gave the folder
+    to the account's range: one under ``/etc/containers/systemd`` is read for root's units. The account
+    makes them now, so it reaches only what it could reach anyway."""
+    base = committed("site")
+    manifest = json.loads(json.dumps(base.manifest))
+    manifest["host"] = "shared-1"
+    for v in manifest["bind_volumes"].values():
+        v["path"] = v["path"].replace("/var/mnt/data/", f"/var/mnt/data/{base.user}/copy/")
+    c = h.Committed(manifest=manifest, files=base.files)
+    plan = h.make_plan(c, h.HostState())
+    target = "/etc/systemd/system-generators"
+    plant_cmd = f"sudo -u {c.user} ln -s {target} /var/mnt/data/{c.user}/copy\n" if plant else ""
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home " + target + "\n"
+        "useradd -u 1000 -m -d /var/home/core core >/dev/null 2>&1\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"install -d -m 700 -o {c.user} -g {c.user} /var/mnt/data/{c.user}\n" + FAKE_UNSHARE
+        + "command -v systemctl >/dev/null || { printf '#!/bin/sh\\n' > /usr/local/bin/systemctl; "
+        "chmod +x /usr/local/bin/systemctl; }\n"
+        + plant_cmd
+        + "set +e\n(\n" + h.apply_script(c, plan) + ")\necho rc=$?\n"
+        f"find {target} -mindepth 1 | sed 's/^/IN-TARGET /'\n"
+        f"stat -c 'MADE %U %a %n' /var/mnt/data/{c.user}/copy/* 2>/dev/null\n"
+    )
+    assert "IN-TARGET" not in out, out
+    if plant:
+        assert "rc=0" not in out, out
+    else:
+        assert "rc=0" in out, out
+        made = sorted(line for line in out.splitlines() if line.startswith("MADE"))
+        wanted = [v for v in manifest["bind_volumes"].values() if "owner_uid" in v]
+        assert made == sorted(f"MADE {c.user} {int(v['mode'], 8):o} {v['path']}" for v in wanted), out
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.parametrize("plant", ["file", "folder"])
+def test_reading_the_host_never_prints_what_an_accounts_link_points_at(plant: str) -> None:
+    """vk-2547 review: root read each of the account's files itself, through any link, and dk's
+    diff printed it: a link to another account's secrets put them in a CI log. They are read
+    as the account now, and a link counts as missing (apply puts the real file there)."""
+    c = committed("site")
+    dest = f"{c.user_unit_dir}/caddy.socket"
+    assert any(e["dest"] == dest for e in c.manifest["install"])
+    if plant == "file":
+        # One the account can read: still not its file, so apply must put the real one there.
+        link, mode = f"ln -s /etc/other/caddy.socket {dest}", "644"
+    else:
+        link, mode = f"rmdir {c.user_unit_dir}; ln -s /etc/other {c.user_unit_dir}", "600"
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home /etc/other\n"
+        "echo PROD_DB_PASSWORD=hunter2 > /etc/other/caddy.socket; chmod " + mode + " /etc/other/caddy.socket\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"sudo -u {c.user} sh -c {shlex.quote(f'mkdir -p {c.user_unit_dir}; {link}')}\n"
+        "set +e\n" + h.state_script(c)
+    )
+    state = h.parse_state(out)
+    assert state.files.get(dest) is None, out
+    if mode == "600":
+        assert base64.b64encode(b"PROD_DB_PASSWORD=hunter2\n").decode() not in out, out
+
+
+def test_files_in_the_accounts_home_are_removed_by_the_account() -> None:
+    """vk-2547: root removing a path in the account's home would follow a folder the account
+    linked elsewhere, and delete a file of root's."""
+    c = committed("site")
+    plan = h.make_plan(c, in_sync_state(c))
+    mine, roots = f"{c.user_unit_dir}/old.timer", "/etc/site/old.env"
+    plan.remove = [mine, roots]
+    script = h.apply_script(c, plan).splitlines()
+    [by_account] = [line for line in script if mine in line]
+    assert by_account.startswith(f"(cd / && sudo -n -u {c.user} -- sh -c ") and "rm -f" in by_account
+    assert f"rm -f {roots}" in script
+
+
+def test_a_file_in_the_accounts_home_owned_by_root_is_refused() -> None:
+    """The account writes everything in its home; a render asking root for a file there would
+    need root to write through a folder the account controls, so apply refuses it."""
+    c = committed("site")
+    manifest = json.loads(json.dumps(c.manifest))
+    [entry] = [e for e in manifest["install"] if e["dest"] == f"{c.user_unit_dir}/caddy.socket"]
+    entry["owner"] = "root"
+    c = h.Committed(manifest=manifest, files=c.files)
+    with pytest.raises(h.HostError, match="home but owned by root"):
+        h.apply_script(c, h.make_plan(c, h.HostState()))
