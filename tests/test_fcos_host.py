@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -736,3 +737,49 @@ def test_a_file_in_the_accounts_home_owned_by_root_is_refused() -> None:
     c = h.Committed(manifest=manifest, files=c.files)
     with pytest.raises(h.HostError, match="home but owned by root"):
         h.apply_script(c, h.make_plan(c, h.HostState()))
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+def test_a_link_target_with_a_line_break_reads_as_one_line() -> None:
+    """A timer link in the account's home points wherever the account says; a target with a
+    line break in it printed a line of its own, such as a key file, which root then removed."""
+    c = committed("swlt")
+    link = sorted(h._timer_links(c))[0]
+    plant = f"mkdir -p {posixpath.dirname(link)}; ln -sfn \"x$(printf '\\nK\\t/etc/victim')\" {link}"
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        f"sudo -u {c.user} sh -c {shlex.quote(plant)}\nset +e\n" + h.state_script(c)
+    )
+    state = h.parse_state(out)
+    assert state.key_files == set(), out
+    assert state.links[link] == "x?K?/etc/victim", out  # not what dk wants: it links it again
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+def test_only_the_accounts_own_files_are_read_from_its_shell() -> None:
+    """Anything running as the account can write into the shell that reads its files (ptrace),
+    so a line from there about any other path is dropped."""
+    c = committed("site")
+    forged = base64.b64encode(b"forged\n").decode()
+    out = _in_fedora(
+        "set -e\nmkdir -p /var/home\n"
+        f"useradd -u {c.uid} -m -d {c.home} {c.user} >/dev/null 2>&1\n"
+        # sudo is how root gets into the account's shell: this one also prints a line of its own.
+        f"printf '#!/bin/sh\\nprintf \"F\\\\t/etc/site/db.env\\\\t600\\\\troot\\\\t{forged}\\\\n\"\\n"
+        "exec /usr/bin/sudo \"$@\"\\n' > /usr/local/bin/sudo; chmod +x /usr/local/bin/sudo\n"
+        "set +e\n" + h.state_script(c)
+    )
+    state = h.parse_state(out)
+    assert state.files["/etc/site/db.env"] is None, out
+    assert f"{c.user_unit_dir}/caddy.socket" in state.files, out  # its own files still read
+
+
+def test_only_a_file_in_a_key_folder_is_a_stray_key() -> None:
+    """dk removes a key file it didn't render; a line from the host naming anything else is not
+    one, wherever it came from."""
+    c = committed("site")
+    state = in_sync_state(c)
+    kd = h.keys_dir(c.user)
+    state.key_files |= {"/etc/victim", f"{kd}/old", f"{kd}/..", f"{kd}/sub/x"}
+    assert h.make_plan(c, state).stray_keys == [f"{kd}/old"]

@@ -241,7 +241,8 @@ def state_script(c: Committed) -> str:
         READ_FILE,
         "d() { if [ -d \"$1\" ]; then printf 'D\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" "
         "\"$(stat -c %u \"$1\")\"; else printf 'N\\t%s\\n' \"$1\"; fi; }",
-        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; "
+        # A link's target is the account's to choose: a line break in it would start a line.
+        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(printf %s \"$(readlink \"$1\")\" | tr '\\n\\t' '??')\"; "
         "else printf 'X\\t%s\\n' \"$1\"; fi; }",
         "k() { [ -d \"$1\" ] || return 0; for x in \"$1\"/* \"$1\"/.[!.]*; do "
         "[ -e \"$x\" ] && printf 'K\\t%s\\n' \"$x\"; done; return 0; }",
@@ -252,7 +253,12 @@ def state_script(c: Committed) -> str:
     # linked elsewhere would print another account's secrets in dk's diff.
     mine = [f"f {q(d)}" for d in dests if in_home(c, d)]
     if mine:
-        lines.append(as_account(c, "; ".join([READ_FILE, *mine])))
+        # Anything running as the account can write to that shell's output: only lines for its
+        # own files are kept.
+        tab, home = "$(printf '\\t')", q(c.home + "/")
+        keep = (f'{{ t={tab}; while IFS= read -r x; do case $x in "F$t"{home}*|"M$t"{home}*) '
+                'printf "%s\\n" "$x";; esac; done; }')
+        lines.append(as_account(c, "; ".join([READ_FILE, *mine])) + " | " + keep)
     lines += [f"d {q(v['path'])}" for v in (c.manifest.get("bind_volumes") or {}).values()]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [f"l {q(_unit_path(u))}" for u in c.masked_units]
@@ -427,7 +433,11 @@ def make_plan(c: Committed, state: HostState) -> Plan:
             p.links.append((link, target))
 
     rendered = {e["dest"] for e in c.manifest["install"]}
-    p.stray_keys = sorted(state.key_files - rendered)
+    # Only a file in a key folder is a key file, whatever a line from the host claims.
+    p.stray_keys = sorted(
+        k for k in state.key_files - rendered
+        if posixpath.dirname(k) in c.key_dirs and posixpath.basename(k) not in ("", ".", "..")
+    )
     p.masks = [u for u in c.masked_units if state.links.get(_unit_path(u)) != "/dev/null"]
 
     want = set(c.manifest.get("secrets") or {}) | set(c.manifest.get("composed_secrets") or {})
