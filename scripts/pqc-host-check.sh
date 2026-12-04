@@ -243,11 +243,17 @@ for target in "${targets[@]}"; do
   nginx=$(sed -n 's/^nginx=//p' <<<"$probe" | head -1)
   if [[ -n "$nginx" ]]; then
     IFS='|' read -r nver ncurve <<<"$nginx"
-    nminor=$(sed -n 's/^3\.\([0-9][0-9]*\)\..*/\1/p' <<<"$nver")
-    if [[ -z "$nminor" ]]; then
+    # nver looks like 3.0.13, 1.1.1 or 1.0.2n: compare major.minor against 3.$MIN_OPENSSL_MINOR.
+    nmajor=${nver%%.*}
+    nrest=${nver#*.}
+    nminor=${nrest%%.*}
+    if ! [[ "$nmajor" =~ ^[0-9]+$ && "$nminor" =~ ^[0-9]+$ ]]; then
       echo "WARN  nginx: built-with OpenSSL version unknown ($nver)"; host_warn=1
-    elif (( nminor >= MIN_OPENSSL_MINOR )); then
+    elif (( nmajor > 3 || (nmajor == 3 && nminor >= MIN_OPENSSL_MINOR) )); then
       echo "PASS  nginx: built with OpenSSL $nver (hybrid key exchange available)"
+    elif (( nmajor < 3 )); then
+      echo "WARN  nginx: built with OpenSSL $nver (< 3.$MIN_OPENSSL_MINOR, no ML-KEM; this OpenSSL series is also end-of-life)"
+      host_warn=1
     else
       echo "WARN  nginx: built with OpenSSL $nver (< 3.$MIN_OPENSSL_MINOR, no ML-KEM; HTTPS key exchange is classical)"
       host_warn=1
