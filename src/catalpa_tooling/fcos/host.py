@@ -287,14 +287,22 @@ def check_account(host: Host, c: Committed) -> None:
     server's first boot, and dk never adds one to a running server."""
     if not c.shared_host:
         return
-    r = host.ssh("core", f"id -u {shlex.quote(c.user)}", check=False)
+    # The hostname too: slot 1's uid is also a dedicated server's own account's, so a docker_host
+    # copied from production would pass on the uid alone (rev's finding, vk-2539).
+    r = host.ssh("core", f"id -u {shlex.quote(c.user)} && cat /etc/hostname", check=False)
     if r.returncode != 0:
         raise HostError(
             f"{host.address} has no account {c.user}: accounts are made only at a server's first "
             f"boot (host.yaml of {c.shared_host}), never added to a running one. Build a new "
             "server with it"
         )
-    uid = (r.stdout or b"").decode().strip()
+    uid, _, hostname = (r.stdout or b"").decode().strip().partition("\n")
+    expected = c.manifest.get("hostname")
+    if hostname.strip() != expected:
+        raise HostError(
+            f"{host.address} is {hostname.strip() or '?'}, but host.yaml of {c.shared_host} names "
+            f"its server {expected}: is docker_host the right server?"
+        )
     if uid != str(c.uid):
         # Another server's account of the same name (docker_host pointing at the wrong one).
         raise HostError(

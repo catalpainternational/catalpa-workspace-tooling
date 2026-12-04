@@ -7,6 +7,8 @@ subordinate IDs and loopback ports (docs/MULTI_ENV_HOST.md).
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -275,26 +277,26 @@ def test_the_edge_has_no_admin_api_on_the_hosts_loopback(tmp_path):
 
 
 class _Host:
-    """``Host.ssh`` that answers ``getent passwd`` as told."""
+    """``Host.ssh`` that answers ``id -u`` and ``cat /etc/hostname`` as told."""
 
     address = "shared-1.example"
 
-    def __init__(self, exists: bool, uid: int = 1005):
-        self.exists, self.uid, self.calls = exists, uid, []
+    def __init__(self, exists: bool, uid: int = 1005, hostname: str = "shared-1"):
+        self.exists, self.uid, self.hostname, self.calls = exists, uid, hostname, []
 
     def ssh(self, login, command, *, input=None, check=True):  # noqa: ARG002
         self.calls.append((login, command))
-        import subprocess
-
         if not self.exists:
             return subprocess.CompletedProcess([], 1, b"", b"id: 'training': no such user")
-        return subprocess.CompletedProcess([], 0, f"{self.uid}\n".encode(), b"")
+        # Answer only the command dk sends, so dropping either half of it fails a test.
+        assert re.fullmatch(r"id -u [a-z_][a-z0-9_-]* && cat /etc/hostname", command), command
+        return subprocess.CompletedProcess([], 0, f"{self.uid}\n{self.hostname}\n".encode(), b"")
 
 
 def test_dk_refuses_an_env_whose_account_the_server_lacks():
     from catalpa_tooling.fcos.host import Committed, HostError, check_account
 
-    shared = Committed(manifest={"user": "training", "uid": 1005, "host": "shared-1"}, files={})
+    shared = Committed(manifest={"user": "training", "uid": 1005, "host": "shared-1", "hostname": "shared-1"}, files={})
     with pytest.raises(HostError, match="first boot"):
         check_account(_Host(exists=False), shared)
     check_account(_Host(exists=True), shared)
@@ -303,6 +305,17 @@ def test_dk_refuses_an_env_whose_account_the_server_lacks():
     own = _Host(exists=False)
     check_account(own, Committed(manifest={"user": "deploy", "uid": 1001}, files={}))
     assert own.calls == []  # a server of its own: nothing to check
+
+
+def test_dk_refuses_a_production_server_whose_account_has_the_same_uid():
+    """rev's finding (vk-2539): slot 1 is deploy/1001, as on a dedicated server, so a docker_host
+    copied from production passed the uid check and staging's units went into production's."""
+    from catalpa_tooling.fcos.host import Committed, HostError, check_account
+
+    staging = Committed(manifest={"user": "deploy", "uid": 1001, "host": "shared-1", "hostname": "shared-1"}, files={})
+    prod = _Host(exists=True, uid=1001, hostname="catalpa-site-prod")
+    with pytest.raises(HostError, match="is catalpa-site-prod, but host.yaml of shared-1 names its server shared-1"):
+        check_account(prod, staging)
 
 
 @pytest.mark.parametrize(
