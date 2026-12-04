@@ -98,6 +98,7 @@ def _host_command(ns, config: ProjectConfig, env_name: str, command: str, gen_di
         return h.push_secret_files(
             target, c, credentials_for_env(config, env_name),
             dry_run=dry_run, restart=bool(getattr(ns, "restart", False)),
+            env=info.get("env") if isinstance(info.get("env"), dict) else None,
         )
     state = h.read_host(target, c)
     plan = h.make_plan(c, state)

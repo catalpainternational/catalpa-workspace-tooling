@@ -165,6 +165,26 @@ def test_secret_env_text_needs_the_credentials() -> None:
     assert "line break" in problems[0]
 
 
+def test_secret_env_text_stanza_falls_back_to_info_env() -> None:
+    # A fresh host: credentials has no stanza yet (stanza-create needs a running db), info.yaml does.
+    text, problems = secret_env_text("pgbackrest", {}, env={"PGBR_S3_WRITE_STANZA": "app"})
+    assert problems == [] and "PGBR_STANZA=app" in text
+    text, problems = secret_env_text("pgbackrest", {}, env={"pgbr_s3_write_stanza": "app"})
+    assert problems == [] and "PGBR_STANZA=app" in text
+
+
+def test_secret_env_text_credentials_stanza_wins_over_info_env() -> None:
+    text, problems = secret_env_text(
+        "pgbackrest", {"pgbr_s3_write_stanza": "from-creds"}, env={"PGBR_S3_WRITE_STANZA": "from-info"}
+    )
+    assert problems == [] and "PGBR_STANZA=from-creds" in text and "from-info" not in text
+
+
+def test_secret_env_text_no_stanza_anywhere_names_both_places() -> None:
+    _t, problems = secret_env_text("pgbackrest", {}, env={"OTHER": "x"})
+    assert len(problems) == 1 and "credentials.yaml" in problems[0] and "info.yaml" in problems[0]
+
+
 def _committed(bero) -> ch.Committed:
     render = render_compose_env(bero, "staging")
     gen = generated_dir(bero, "staging")

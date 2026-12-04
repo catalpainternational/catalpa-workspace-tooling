@@ -91,9 +91,15 @@ def restic_env_text(config: ProjectConfig, env: dict[str, str], project: str, se
     return "\n".join(lines) + "\n"
 
 
-def secret_env_text(kind: str, credentials: dict, keys: list[str] | None = None) -> tuple[str, list[str]]:
+def secret_env_text(
+    kind: str, credentials: dict, keys: list[str] | None = None, env: dict | None = None
+) -> tuple[str, list[str]]:
     """(the ``*.secret.env`` text, problems) from the decrypted credentials, for the kinds that
-    are an env file (pgBackRest, Zabbix). Never printed. restic's files: ``secret_file_text``."""
+    are an env file (pgBackRest, Zabbix). Never printed. restic's files: ``secret_file_text``.
+
+    ``env``: the env's ``info.yaml`` ``env:`` block. pgBackRest's stanza (not a secret) falls back
+    to it when the credentials have none, so a fresh host can ``secrets push`` before
+    ``db configure stanza-create`` has written the stanza into ``credentials.yaml``."""
     by_key = {str(k).upper(): str(v) for k, v in credentials.items() if k != "sops" and not isinstance(v, dict | list)}
     if kind == "zabbix-psk":
         # The whole file is the PSK (hex), nothing else: the agent reads it with ZBX_TLSPSKFILE.
@@ -112,7 +118,13 @@ def secret_env_text(kind: str, credentials: dict, keys: list[str] | None = None)
     elif kind == "pgbackrest":
         stanza = _clean(by_key.get("PGBR_S3_WRITE_STANZA") or by_key.get("PGBR_STANZA"))
         if not stanza:
-            return "", ["credentials.yaml has no pgbr_s3_write_stanza (`db configure stanza-create` makes it)"]
+            env_by_key = {str(k).upper(): str(v) for k, v in (env or {}).items() if v is not None}
+            stanza = _clean(env_by_key.get("PGBR_S3_WRITE_STANZA") or env_by_key.get("PGBR_STANZA"))
+        if not stanza:
+            return "", [
+                "no pgbr_s3_write_stanza in credentials.yaml or in the env: block of info.yaml "
+                "(set it in either; `db configure stanza-create` needs a running db, so it can't come first)"
+            ]
         lines.append(f"PGBR_STANZA={stanza}")
     else:
         return "", [f"unknown secret file kind {kind!r}"]
@@ -216,9 +228,9 @@ def _made_by_hint(key: str) -> str:
     return " (`files init` makes it)" if key.upper().startswith(("RESTIC_WRITE_", "RESTIC_")) else ""
 
 
-def secret_file_text(spec: dict, credentials: dict) -> tuple[str, list[str]]:
+def secret_file_text(spec: dict, credentials: dict, env: dict | None = None) -> tuple[str, list[str]]:
     """(the file's text, problems) for one manifest ``secret_files`` entry, from the decrypted
-    credentials. Never printed. Env-file kinds go to ``secret_env_text``."""
+    credentials (``env``: the info.yaml ``env:`` block, for the non-secret fallbacks). Never printed. Env-file kinds go to ``secret_env_text``."""
     kind = spec["kind"]
     by_key = {str(k).upper(): v for k, v in credentials.items() if k != "sops"}
     if kind in ("value", "env-value"):
@@ -236,7 +248,7 @@ def secret_file_text(spec: dict, credentials: dict) -> tuple[str, list[str]]:
 
         text, problem = compose_aws_credentials(RESTIC_AWS_FILE, spec["from"], by_key, _made_by_hint)
         return text, [problem] if problem else []
-    return secret_env_text(kind, credentials, spec.get("keys"))
+    return secret_env_text(kind, credentials, spec.get("keys"), env)
 
 
 def _with_secret_env(unit_text: str, config_dir: str, env_file: str) -> str:
