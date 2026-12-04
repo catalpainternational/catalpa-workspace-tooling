@@ -122,6 +122,15 @@ def test_quadlet_folders_are_readable_only_by_their_account(tmp_path):
     assert d["mode"] == 0o750 and d["group"] == {"name": "blue"} and "user" not in d
 
 
+def test_each_accounts_data_folder_is_closed_to_the_others(tmp_path):
+    """rev's finding (vk-2539): another account could list and read an env's uploaded media."""
+    host = load_host(_host(tmp_path))
+    dirs = {d["path"]: d for d in yaml.safe_load(render_host(host)["host.bu"])["storage"]["directories"]}
+    for a in host.accounts:
+        d = dirs[host.data_dir(a)]
+        assert (d["mode"], d.get("user"), d.get("group")) == (0o700, {"name": a.name}, {"name": a.name})
+
+
 def test_edge_routes_each_name_to_its_account(tmp_path):
     files = render_host(load_host(_host(tmp_path)))
     caddy = json.loads(files["edge/caddy.json"])

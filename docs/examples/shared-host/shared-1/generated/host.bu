@@ -26,13 +26,29 @@ storage:
     - path: /var/mnt/data
       mode: 0755
     - path: /var/mnt/data/deploy
-      mode: 0755
+      mode: 0700
+      user:
+        name: deploy
+      group:
+        name: deploy
     - path: /var/mnt/data/site
-      mode: 0755
+      mode: 0700
+      user:
+        name: site
+      group:
+        name: site
     - path: /var/mnt/data/blue
-      mode: 0755
+      mode: 0700
+      user:
+        name: blue
+      group:
+        name: blue
     - path: /var/mnt/data/green
-      mode: 0755
+      mode: 0700
+      user:
+        name: green
+      group:
+        name: green
     # deploy's quadlets: root's, readable by deploy only.
     - path: /etc/containers/systemd/users/1001
       mode: 0750

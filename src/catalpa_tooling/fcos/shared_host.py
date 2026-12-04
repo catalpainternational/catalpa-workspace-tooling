@@ -482,7 +482,17 @@ def host_bu(host: HostConfig, header: str) -> str:
         out += [f"    - name: {a.name}", f"      uid: {a.uid}"]
     out += ["", "storage:", "  directories:", f"    - path: {host.data_mount}", "      mode: 0755"]
     for a in host.accounts:
-        out += [f"    - path: {host.data_dir(a)}", "      mode: 0755"]
+        # The account's own and closed to every other account. Its containers still reach their
+        # volumes: Podman mounts them as the account, and a mounted volume is not reached
+        # through this folder.
+        out += [
+            f"    - path: {host.data_dir(a)}",
+            "      mode: 0700",
+            "      user:",
+            f"        name: {a.name}",
+            "      group:",
+            f"        name: {a.name}",
+        ]
     for a in everyone:
         out += [
             f"    # {a.name}'s quadlets: root's, readable by {a.name} only.",
