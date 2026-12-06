@@ -276,6 +276,31 @@ newlines); `tests/test_fcos_render.py` has the quadlet and compose render checks
 `postgres`), dk's drop/create and `pg_dump` work, and the old variable-only stack still works. Not
 tested: the Bero `db` image, a real quadlet host, `pg_restore` of a real dump.
 
+## Slice 8: the Django secret key as a file (dk half)
+
+Verified, no code change; pinned by tests. The Bero half is draft bero PR #2058 (stacked on #2057 and #2055):
+`DJANGO_SECRET_KEY` becomes the compose secret `django_secret_key` (source variable `DJANGO_SECRET_KEY`), mounted at
+`/run/secrets/django_secret_key` on `django`, `migrate`, `collectstatic`, `rq_worker` and `rq_worker_transcoding`
+through one shared YAML anchor, with `DJANGO_SECRET_KEY_FILE` set instead of the variable; Django's settings read the
+file and fail closed. `compose.secrets.required.yaml` becomes `services: {}`.
+
+| What | Result |
+|---|---|
+| Quadlet render | each of the five units **and the generated `django-task` one-shot** (it reuses the web service's `Secret=` lines) has exactly one `Secret=django_secret_key,type=mount,target=/run/secrets/django_secret_key` (Q1 default mode); no `type=env` for it; no `DJANGO_SECRET_KEY` in any `*.env`; `DJANGO_SECRET_KEY_FILE=/run/secrets/django_secret_key` is in the env file. No other unit gets it. No clash with the credential mapping: `django_secret_key` is the one Podman name for the credential |
+| `check`, `secrets push` | `django_secret_key` stays in the manifest's secrets, required, never printed; `check` names `DJANGO_SECRET_KEY` when the credential is missing |
+| Compose | every dk compose call gets the credential as `DJANGO_SECRET_KEY` in the process environment (`env_add`), which Compose reads as the secret's source: `dk <env>` up, `compose ...`, `run --rm --no-deps` one-offs (`manage_run_args`, `post_db_restore`). `exec` needs nothing (the container already has the file). Real `docker compose` (v5.6.0, dummy value): the file is present, 0 variables named `DJANGO_SECRET_KEY` in the container |
+| Unset | the `up` preflight and `check` name `DJANGO_SECRET_KEY` (the migrated base has no `${...:?}` line left, so this probe is the only early refusal; `up --dry-run` does not refuse, a real `up` or `run` does, after creating the container) |
+| Empty | Compose treats empty as defined and **mounts no file** (`/run/secrets` does not exist); the probe accepts it, and Django's settings stop with a message naming `DJANGO_SECRET_KEY_FILE` and this cause. On a quadlet host an empty credential cannot become a Podman secret at all |
+| Not migrated | a project that still passes the variable renders `type=env` and is unchanged (tested) |
+
+Other mentions of the variable in dk: `DEFAULT_BUILD_PLACEHOLDERS["DJANGO_SECRET_KEY"]` (`config.py`) is applied only to
+the environment of `compose build` and the smoke/build-only compose resolution, so interpolation of the compose file
+works without real credentials; it never reaches a running container and is harmless with the file secret.
+`remote_deploy.py` only mentions it in a comment. dk's host-run paths (`native start`, `uv run tests ...`) do not set
+a key and do not invent one: a project whose settings fail closed exports a throwaway `DJANGO_SECRET_KEY` itself (Bero
+documents this in `README_TESTING.md`), and `dk dev` gets its dummy from the project's `compose.dev.yaml`. Not
+tested: a real quadlet host or compose droplet running Bero's draft, and Bero's image.
+
 ## Quadlet hosts (Fedora CoreOS)
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach

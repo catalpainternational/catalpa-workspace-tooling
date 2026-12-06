@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Django secret key as a file (#149 slice 8, dk half): nothing to change, now pinned by tests.** Bero's draft
+  PR #2058 makes `DJANGO_SECRET_KEY` a compose secret `django_secret_key` mounted at
+  `/run/secrets/django_secret_key` with `DJANGO_SECRET_KEY_FILE` set, on `django`, `migrate`, `collectstatic`,
+  `rq_worker` and `rq_worker_transcoding`. dk already handled it: the quadlet render gives each of those units, and
+  the generated `django-task` one-shot, one `Secret=django_secret_key,type=mount,target=/run/secrets/django_secret_key`
+  (no `type=env`, no variable in any `*.env`); `check` and `secrets push` still treat it as a required, never-printed
+  credential; the slice-5 probe names it when unset; compose passes the secret to `up` and `run` one-offs
+  (checked against a real `docker compose` with a dummy value: file present, 0 environment hits). A project that
+  still passes the variable is unchanged. Tests: three on a migrated Bero fixture in `tests/test_fcos_render.py`.
+  Not changed on purpose: the `DJANGO_SECRET_KEY` build placeholder in `config.py` (compose build/smoke only, never
+  runtime) and dk's host-run paths (`native`, `tests`), which leave the key to the project.
 - **dk's own `db` commands read the Postgres superuser password from `/run/secrets/postgres_password` (#149
   slice 7, dk half).** `db pgdump`, `db restore`, the app-database drop/create, and the `db_psql` post-restore
   hooks (compose and quadlet) did `export PGPASSWORD="$POSTGRES_PASSWORD"` inside `db`, which breaks once a project
