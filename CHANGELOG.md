@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Optional compose secrets: `x-dk-optional: true` (#149 slice 9, dk half).** A compose secret the base marks
+  with `x-dk-optional: true` is off when an env has no credential for its source variable: dk defines the variable
+  empty for `up` (never over the operator's shell value or a credential), a quadlet host mounts nothing for it,
+  and `up`, `check`, `render`, `secrets push` and `host create` stop asking for it. An unmarked secret with an
+  undefined source is refused as before (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`). Replaces five empty lines in
+  every Bero env's `info.yaml env:`. The marker needs a line in the base compose file (Bero #2061). On a quadlet
+  host an empty credential value is still not "off" (remove the key). Unit-tested, plus real `docker compose
+  config`; not run on a real host. See `docs/COMPOSE_SECRETS.md`.
 - **dk's own `db` commands read the Postgres superuser password from `/run/secrets/postgres_password` (#149
   slice 7, dk half).** `db pgdump`, `db restore`, the app-database drop/create, and the `db_psql` post-restore
   hooks (compose and quadlet) did `export PGPASSWORD="$POSTGRES_PASSWORD"` inside `db`, which breaks once a project

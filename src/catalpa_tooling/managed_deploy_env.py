@@ -530,6 +530,11 @@ def load_managed_deploy_context(
         from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
 
         apply_pgbackrest_env_from_compose(config, compose_file, env_add)
+        # Same reasoning: secrets the base marks `x-dk-optional: true` get an empty source here
+        # when the env has no credential for them, so `up` doesn't refuse (#149 slice 9).
+        from catalpa_tooling.optional_secrets import apply_optional_secret_sources
+
+        apply_optional_secret_sources(config, compose_file, env_add)
 
     return ManagedDeployContext(
         env_name=env_name,

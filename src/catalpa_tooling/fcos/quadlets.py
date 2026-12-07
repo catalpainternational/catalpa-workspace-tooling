@@ -34,6 +34,7 @@ from catalpa_tooling.fcos.settings import (
     SUBUID_START,
     FcosSettings,
 )
+from catalpa_tooling.optional_secrets import secret_is_optional
 
 #: How a credential is written into compose's environment before it resolves, so the resolved
 #: file names a secret and never holds its value.
@@ -665,6 +666,8 @@ def _compose_secret_mounts(
                 continue
             source = str(source)
             if source.upper() not in credentials:
+                if source not in inputs.compose_env and secret_is_optional(decl):
+                    continue  # marked optional (slice 9) and no credential: off here, no mount
                 if source not in inputs.compose_env:
                     problems.append(
                         f"{where}: secret `{key}`: its source variable {source} is neither a "

@@ -33,6 +33,7 @@ from catalpa_tooling.fcos.quadlets import (
     quadlets_from_compose,
 )
 from catalpa_tooling.fcos.settings import FcosConfigError, FcosSettings, parse_fcos_settings
+from catalpa_tooling.optional_secrets import secret_is_optional
 
 #: Under ``docker/envs/<env>/``; ``generated/`` leaves room for renders for other targets.
 GENERATED_DIR = "generated/fcos"
@@ -96,7 +97,35 @@ def resolve_compose(repo_root: Path, compose_file: str, env: dict[str, str]) -> 
     )
     if r.returncode != 0:
         raise RenderError(f"docker compose config failed: {r.stderr.strip()[-800:]}")
-    return json.loads(r.stdout)
+    resolved = json.loads(r.stdout)
+    if resolved.get("secrets"):
+        _keep_optional_markers(repo_root, compose_file, run_env, resolved)
+    return resolved
+
+
+def _keep_optional_markers(repo_root: Path, compose_file: str, run_env: dict[str, str], resolved: dict) -> None:
+    """Put ``x-dk-optional`` back on the resolved secrets that had it: ``config --format json``
+    drops extension keys once interpolated, but ``--no-interpolate`` keeps them (slice 9)."""
+    from catalpa_tooling.optional_secrets import OPTIONAL_KEY
+
+    r = subprocess.run(
+        ["docker", "compose", "-f", compose_file, "config", "--no-interpolate", "--format", "json"],
+        cwd=repo_root,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if r.returncode != 0:
+        return
+    try:
+        declared = (json.loads(r.stdout).get("secrets") or {})
+    except json.JSONDecodeError:
+        return
+    for name, spec in resolved["secrets"].items():
+        if isinstance(spec, dict) and secret_is_optional(declared.get(name)):
+            spec[OPTIONAL_KEY] = True
 
 
 def default_bind_volumes(config: ProjectConfig, settings: FcosSettings) -> tuple[str, ...]:
@@ -497,6 +526,9 @@ def declared_secret_problems(
     ``exempt`` replaces that list: the ``up`` preflight passes ``()``, because by then dk has really
     defined them in ``env`` and a missing one is a bug worth reporting.
 
+    A secret marked ``x-dk-optional: true`` (slice 9, ``optional_secrets``) is never reported: dk
+    defines its source empty when the env has no credential for it.
+
     ``allow_file=False`` (a quadlet host, #149 slice Q2) also reports a ``file:`` source: a rendered
     host keeps credentials in ``credentials.yaml``, not in files of the repository, and the render
     refuses it too.
@@ -515,7 +547,7 @@ def declared_secret_problems(
             )
             continue
         source = spec.get("environment") if isinstance(spec, dict) else None
-        if not source or source in exempt or source in env:
+        if not source or source in exempt or source in env or secret_is_optional(spec):
             continue
         problems.append(
             f"secret {name}: its source variable {source} is not defined, so `docker compose up` "
