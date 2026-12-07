@@ -232,7 +232,7 @@ the PSK (it needs server-side host rules, never provable in earlier hand-tests);
 
 ## Slice 7: the Postgres superuser password as a file (dk half)
 
-Built, not hand-tested; the dk half is merged (#304), the Bero half is draft bero PR #2057 (stacked on
+Built and hand-tested on 2026-12-07 together with slices 6 and 8 (compose upgrade on Ubuntu, fresh Fedora CoreOS; results on draft bero PR #2058; the host-side environment check found the password in 0 process environments on both, with a positive control; `db restore` through dk's helper worked on both). Not hand-tested: key rotation, an upgrade of an existing Fedora CoreOS host. The dk half is merged (#304), the Bero half is draft bero PR #2057 (stacked on
 #2055, which pins the PG 18.7 base digest: see the Postgres bullet under Design). The Bero base declares a compose secret `postgres_password` (sourced from
 `POSTGRES_PASSWORD`), mounts it in `db` and sets `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`
 on the stock image, with no `POSTGRES_PASSWORD` variable in `db`. That is the maintainer's half. dk's half
@@ -838,3 +838,16 @@ Status after the 2026-12-02 spike (local `docker compose`, dummy values; Docker 
    helper)? Agents here don't edit consumer projects, so every slice after dk's own needs an owner and
    a hand-test. Recommendation: the maintainer for the Bero base (one place, then a version bump),
    each project's owner for its own settings and `db` image.
+
+## Slice 8: `DJANGO_SECRET_KEY` as a file
+
+The Bero half is draft bero PR #2058 (`file_secrets.py` `secret()`, fail closed, compose secret
+`django_secret_key` shared by `django`, `migrate`, `collectstatic` and both rq workers). The dk half needed
+no code (draft #308 adds tests and docs): dk's render already maps the compose secret to a `type=mount` Podman
+secret on every unit, including the `django-task` one-shot, and sets `DJANGO_SECRET_KEY_FILE`.
+Hand-tested on 2026-12-07 with slices 6 and 7: the key is a file in each Django container, in 0 process
+environments (compose, 2 processes; Fedora CoreOS, 2 processes; positive control found), a missing file stops
+the app with `ImproperlyConfigured`, and `manage check` through the `django-task` one-shot works. Sessions
+survive an upgrade only if the key's value is unchanged: not tested (Django did not run before the
+upgrade). A fresh Bero checkout needs `git submodule update --init --recursive` inside `bero/` for the Django
+image to build.
