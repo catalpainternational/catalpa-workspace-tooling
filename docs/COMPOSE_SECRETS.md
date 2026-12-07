@@ -104,7 +104,8 @@ By consumer:
 - **Metabase, Caddy and other images we don't build**: probed locally on 2026-12-04 (see slice 10 in
   [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)). **Metabase v0.62.x reads `MB_DB_PASS_FILE` and
   `MB_EMAIL_SMTP_PASSWORD_FILE`** (a wrong password in the file fails authentication, so the file is
-  the source). **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
+  the source), **but its `run_metabase.sh` exports the value into the JVM's environment** (found
+  2026-12-07), so the value is in Metabase's `/proc/1/environ`, not in compose config or `inspect`. **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
   we don't build stay unverified; one that can't read a file stays an open exposure, not hidden by a shim.
 
 **A shim is the fallback, and weaker.** For software that can only read an environment variable, an
@@ -232,7 +233,7 @@ the PSK (it needs server-side host rules, never provable in earlier hand-tests);
 
 ## Slice 7: the Postgres superuser password as a file (dk half)
 
-Built, not hand-tested; the dk half is merged (#304), the Bero half is draft bero PR #2057 (stacked on
+Built and hand-tested on 2026-12-07 together with slices 6 and 8 (compose upgrade on Ubuntu, fresh Fedora CoreOS; results on draft bero PR #2058; the host-side environment check found the password in 0 process environments on both, with a positive control; `db restore` through dk's helper worked on both). Not hand-tested: key rotation, an upgrade of an existing Fedora CoreOS host. The dk half is merged (#304), the Bero half is draft bero PR #2057 (stacked on
 #2055, which pins the PG 18.7 base digest: see the Postgres bullet under Design). The Bero base declares a compose secret `postgres_password` (sourced from
 `POSTGRES_PASSWORD`), mounts it in `db` and sets `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password`
 on the stock image, with no `POSTGRES_PASSWORD` variable in `db`. That is the maintainer's half. dk's half
@@ -299,7 +300,16 @@ works without real credentials; it never reaches a running container and is harm
 `remote_deploy.py` only mentions it in a comment. dk's host-run paths (`native start`, `uv run tests ...`) do not set
 a key and do not invent one: a project whose settings fail closed exports a throwaway `DJANGO_SECRET_KEY` itself (Bero
 documents this in `README_TESTING.md`), and `dk dev` gets its dummy from the project's `compose.dev.yaml`. Not
-tested: a real quadlet host or compose droplet running Bero's draft, and Bero's image.
+tested at the time: a real quadlet host or compose droplet running Bero's draft, and Bero's image.
+
+**Hand-tested on 2026-12-07** with slices 6 and 7, and again at slice 9 (results on draft bero PR #2058 and #2061, and
+in "Combined hand-test of slices 6, 7 and 8" and "Final hand-test of slices 6 to 9" in
+[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)): the key is a file in each Django container, in 0 process
+environments (compose, 2 processes; Fedora CoreOS, 2 processes; positive control found); a missing file stops the
+app with `ImproperlyConfigured`; `manage check` through the `django-task` one-shot works. Sessions survive an
+upgrade only if the key's value is unchanged: a token signed by the slice 8 image verified after the upgrade to
+slice 9 on a compose host (a real session cookie was not tested). A fresh Bero checkout needs
+`git submodule update --init --recursive` inside `bero/` for the Django image to build.
 
 ## Quadlet hosts (Fedora CoreOS)
 
@@ -863,3 +873,22 @@ Status after the 2026-12-02 spike (local `docker compose`, dummy values; Docker 
    helper)? Agents here don't edit consumer projects, so every slice after dk's own needs an owner and
    a hand-test. Recommendation: the maintainer for the Bero base (one place, then a version bump),
    each project's owner for its own settings and `db` image.
+## Slice 9: the remaining app secrets as files
+
+The Bero half is draft bero PR #2061 (stacked on #2058): `DJANGO_DB_PASSWORD` and `METABASE_DB_PASSWORD`
+(read by `01-init.sh` and by `secret()`; init only, a changed file does not change a running cluster, so the
+role password is rotated by hand with `ALTER USER`), `SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `VAPID_PRIVATE_KEY`,
+and Metabase's `MB_DB_PASS_FILE` and `MB_EMAIL_SMTP_PASSWORD_FILE`. `MB_ENCRYPTION_SECRET_KEY` is left out of
+2.0 (Metabase has no `_FILE` form for it, bero#2060).
+
+The dk half is draft #309: a compose secret marked `x-dk-optional: true` is optional. On compose, dk defines
+its source variable as empty when the credential is missing, so `docker compose up` accepts it and mounts
+nothing; on quadlet nothing is mounted. Required secrets are still refused when undefined. The marker is on
+exactly the five optional secrets above. Without it a project would need empty `.env` lines (the Bero README
+still documents them for projects that run plain `docker compose up`).
+
+Hand-tested on 2026-12-07 (compose upgrade from slice 8 to slice 9, then the role passwords added; a fresh
+Fedora CoreOS host): see "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md).
+Worth knowing: a credential that changes from empty to a value does not recreate a running container
+(`up --force-recreate`); and the optional secrets on quadlet are simply not mounted, so the app sees an absent
+file (treated as unset), never an empty one.
