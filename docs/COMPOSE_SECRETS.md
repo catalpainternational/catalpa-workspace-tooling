@@ -104,7 +104,8 @@ By consumer:
 - **Metabase, Caddy and other images we don't build**: probed locally on 2026-12-04 (see slice 10 in
   [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)). **Metabase v0.62.x reads `MB_DB_PASS_FILE` and
   `MB_EMAIL_SMTP_PASSWORD_FILE`** (a wrong password in the file fails authentication, so the file is
-  the source). **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
+  the source), **but its `run_metabase.sh` exports the value into the JVM's environment** (found
+  2026-12-07), so the value is in Metabase's `/proc/1/environ`, not in compose config or `inspect`. **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
   we don't build stay unverified; one that can't read a file stays an open exposure, not hidden by a shim.
 
 **A shim is the fallback, and weaker.** For software that can only read an environment variable, an
