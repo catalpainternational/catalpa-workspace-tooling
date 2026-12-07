@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`dk <env> compose config` no longer contacts the env's server (vk-2633).** Printing the merged compose file
+  needs no connection (compose itself doesn't open one), but dk registered the server's SSH host key first, which
+  probes port 22 and retries; for Bilum's staging env it reached the real server and timed out. `compose config`
+  now loads the env's settings without that step. Measured on a test project pointing at an unreachable
+  address: before, hung past 60 s in the host-key step; after, 0.74 s with no `ssh`/`ssh-keyscan` call.
 - **Optional compose secrets: `x-dk-optional: true` (#149 slice 9, dk half).** A compose secret the base marks
   with `x-dk-optional: true` is off when an env has no credential for its source variable: dk defines the variable
   empty for `up` (never over the operator's shell value or a credential), a quadlet host mounts nothing for it,

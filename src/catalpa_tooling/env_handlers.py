@@ -211,6 +211,16 @@ def _storage_ensure_rendered(
     return ensure_do_block_volumes_for_specs(config, env_name, info, do_specs, dry_run=dry_run)
 
 
+def _compose_renders_only(env_command: str | None, compose_args: list[str]) -> bool:
+    """True for ``dk <env> compose config``: compose prints the merged file and never connects.
+
+    Such a command must not open a connection to the env's server either. Registering its host key
+    probes port 22 and retries for a while, which reached a real staging server and hung for an
+    agent that only wanted to read the config (vk-2633).
+    """
+    return env_command in (None, "compose") and bool(compose_args) and compose_args[0] == "config"
+
+
 def _compose_args_may_build(compose_args: list[str]) -> bool:
     """True when this compose invocation can build images (and so should stamp labels)."""
     if not compose_args:
@@ -585,6 +595,7 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         info=info,
         compose_file=compose_file or "",
         tag_override=tag_override,
+        register_host_key=not _compose_renders_only(env_command, compose_args),
     )
     if ctx is None:
         return 1
