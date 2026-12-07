@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A code-only redeploy builds once and leaves the database running (vk-2626).** When HEAD has moved, the
+  stale-stack check now builds every service with a `build:` itself and the `up` that follows runs with
+  `--no-build`, instead of building all of it a second time. Only web's image (and anything else building web's
+  tag) carries the `catalpa.git_sha` label; db and proxy carry the branch label alone, so an unchanged db image keeps
+  its id across commits and `up` no longer recreates postgres for a code change. The check compares the commit on
+  web and the branch on every role. The images that `up` runs are built from the same environment as that `up`,
+  without build placeholders. Upgrading recreates db once, because images built before carry the commit label.
 - **Optional compose secrets: `x-dk-optional: true` (#149 slice 9, dk half).** A compose secret the base marks
   with `x-dk-optional: true` is off when an env has no credential for its source variable: dk defines the variable
   empty for `up` (never over the operator's shell value or a credential), a quadlet host mounts nothing for it,
