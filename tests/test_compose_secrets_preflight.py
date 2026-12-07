@@ -166,3 +166,80 @@ def test_other_compose_verbs_are_not_preflighted(tmp_path, monkeypatch) -> None:
     call, runs = _handler(tmp_path, monkeypatch, extra_secret=True, token=None, argv=["ps"])
     assert call() == 0
     assert [a[0] for a in runs] == ["ps"]
+
+
+# --- optional secrets (#149 slice 9) ------------------------------------------------------------
+
+
+def test_optional_marked_secret_with_no_source_passes_the_preflight(config, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("SMTP_PASS", raising=False)
+    secrets = {"smtp": {"environment": "SMTP_PASS", "x-dk-optional": True}}
+    assert _preflight(config, secrets, {}, monkeypatch) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_required_secret_still_refused_next_to_an_optional_one(config, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("SMTP_PASS", raising=False)
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    secrets = {
+        "smtp": {"environment": "SMTP_PASS", "x-dk-optional": True},
+        "pw": {"environment": "POSTGRES_PASSWORD"},
+    }
+    assert _preflight(config, secrets, {}, monkeypatch) == 1
+    err = capsys.readouterr().err
+    assert "POSTGRES_PASSWORD" in err and "SMTP_PASS" not in err
+
+
+def _declared_config(secrets):
+    return {"secrets": secrets}
+
+
+def _apply(config, secrets, env_add, monkeypatch) -> None:
+    from catalpa_tooling import optional_secrets, pgbackrest_env
+
+    monkeypatch.setattr(pgbackrest_env, "_declared_compose_config", lambda *_a, **_k: _declared_config(secrets))
+    optional_secrets.apply_optional_secret_sources(config, "compose.yml", env_add)
+
+
+def test_dk_defines_an_unset_optional_source_empty(config, monkeypatch) -> None:
+    monkeypatch.delenv("SMTP_PASS", raising=False)
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    env_add = {"OTHER": "x"}
+    secrets = {
+        "smtp": {"environment": "SMTP_PASS", "x-dk-optional": True},
+        "pw": {"environment": "POSTGRES_PASSWORD"},
+    }
+    _apply(config, secrets, env_add, monkeypatch)
+    assert env_add == {"OTHER": "x", "SMTP_PASS": ""}  # never the required one
+
+
+def test_dk_keeps_a_credential_and_the_operators_value(config, monkeypatch) -> None:
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "from-the-shell")
+    env_add = {"SMTP_PASS": "from-credentials"}
+    secrets = {
+        "smtp": {"environment": "SMTP_PASS", "x-dk-optional": True},
+        "g": {"environment": "GOOGLE_CLIENT_SECRET", "x-dk-optional": True},
+    }
+    _apply(config, secrets, env_add, monkeypatch)
+    assert env_add == {"SMTP_PASS": "from-credentials"}  # the shell's value is not shadowed by ""
+
+
+@needs_compose
+def test_resolve_compose_keeps_the_marker_and_the_preflight_follows_it(config, tmp_path: Path, monkeypatch, capsys) -> None:
+    """Real `docker compose config`: the interpolated JSON drops `x-dk-optional`, so dk puts it back."""
+    from catalpa_tooling.fcos.render import resolve_compose
+    from catalpa_tooling.optional_secrets import secret_is_optional
+
+    f = tmp_path / "c.yml"
+    f.write_text(
+        "services:\n  web:\n    image: x\n    secrets: [s, pw]\n"
+        "secrets:\n  s:\n    environment: SMTP_PASS\n    x-dk-optional: true\n"
+        "  pw:\n    environment: POSTGRES_PASSWORD\n"
+    )
+    for var in ("SMTP_PASS", "POSTGRES_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+    secrets = resolve_compose(tmp_path, str(f), {})["secrets"]
+    assert secret_is_optional(secrets["s"]) and not secret_is_optional(secrets["pw"])
+    assert compose_secret_preflight(config, str(f), {}) == 1
+    err = capsys.readouterr().err
+    assert "POSTGRES_PASSWORD" in err and "SMTP_PASS" not in err

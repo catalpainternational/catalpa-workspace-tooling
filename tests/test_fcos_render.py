@@ -754,6 +754,26 @@ def test_declared_secret_empty_or_defined_is_accepted() -> None:
     assert _declared(secrets, {"A_SRC": "", "B_SRC": SECRET_MARK.format(key="B_SRC")}) == []
 
 
+def test_optional_secret_without_a_credential_is_accepted_but_a_required_one_is_not() -> None:
+    """Slice 9: the base marks a secret `x-dk-optional: true`; an env with no credential for it runs."""
+    secrets = {
+        "smtp": {"environment": "SMTP_PASS", "x-dk-optional": True},
+        "pw": {"environment": "POSTGRES_PASSWORD"},
+    }
+    (problem,) = _declared(secrets, {})
+    assert problem.startswith("secret pw: its source variable POSTGRES_PASSWORD is not defined")
+
+
+def test_optional_marker_must_be_true_not_just_present() -> None:
+    (problem,) = _declared({"s": {"environment": "S_SRC", "x-dk-optional": False}}, {})
+    assert problem.startswith("secret s:")
+
+
+def test_marked_secret_with_a_credential_is_checked_as_before() -> None:
+    secrets = {"smtp": {"environment": "SMTP_PASS", "x-dk-optional": True}}
+    assert _declared(secrets, {"SMTP_PASS": SECRET_MARK.format(key="SMTP_PASS")}) == []
+
+
 def test_file_sourced_secret_is_ignored() -> None:
     assert _declared({"f": {"file": "./nowhere"}}, {}) == []
 
@@ -899,6 +919,54 @@ def test_optional_secret_defined_empty_is_not_mounted() -> None:
     )
     assert "type=mount" not in _web_unit(q)
     assert q.manifest["secrets"] == {}
+
+
+def test_marked_optional_secret_with_no_credential_and_no_env_entry_is_not_mounted() -> None:
+    q = _with_secrets(
+        [{"source": "o", "target": "/run/secrets/o"}],
+        {"o": {"environment": "SMTP_PASS", "x-dk-optional": True}},
+    )
+    assert "type=mount" not in _web_unit(q)
+    assert q.manifest["secrets"] == {}
+
+
+def test_marked_optional_secret_with_a_credential_is_mounted_as_any_secret() -> None:
+    q = _with_secrets(
+        [{"source": "o", "target": "/run/secrets/o", "uid": "999", "gid": "999"}],
+        {"o": {"environment": "SMTP_PASS", "x-dk-optional": True}},
+        credentials=frozenset({"SMTP_PASS"}),
+    )
+    assert "Secret=smtp_pass,type=mount,target=/run/secrets/o,uid=999,gid=999\n" in _web_unit(q)
+    assert q.manifest["secrets"] == {"smtp_pass": "SMTP_PASS"}
+
+
+def test_marked_optional_secret_still_refuses_a_value_committed_in_info_yaml() -> None:
+    with pytest.raises(ComposeNotSupported, match="has a value in info.yaml"):
+        _with_secrets(
+            [{"source": "o", "target": "/run/secrets/o"}],
+            {"o": {"environment": "SMTP_PASS", "x-dk-optional": True}},
+            compose_env={"SMTP_PASS": "x"},
+        )
+
+
+def test_unmarked_secret_with_no_credential_is_still_refused() -> None:
+    with pytest.raises(ComposeNotSupported, match="neither a credential"):
+        _with_secrets(
+            [{"source": "o", "target": "/run/secrets/o"}],
+            {"o": {"environment": "POSTGRES_PASSWORD"}},
+        )
+
+
+def test_db_role_password_mount_passes_uid_gid_and_adds_no_mode() -> None:
+    """Podman's own default (0444) applies unless the long form says `mode`; the Bero init script
+    reads these as `postgres`, so the base sets uid/gid (and a mode if it wants 0400)."""
+    q = _with_secrets(
+        [{"source": "django_db_password", "uid": "999", "gid": "999"}],
+        {"django_db_password": {"environment": "DJANGO_DB_PASSWORD", "x-dk-optional": True}},
+        credentials=frozenset({"DJANGO_DB_PASSWORD"}),
+    )
+    line = "Secret=django_db_password,type=mount,target=/run/secrets/django_db_password,uid=999,gid=999\n"
+    assert line in _web_unit(q)
 
 
 @pytest.mark.parametrize(

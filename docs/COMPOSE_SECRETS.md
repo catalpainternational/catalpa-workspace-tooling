@@ -873,22 +873,63 @@ Status after the 2026-12-02 spike (local `docker compose`, dummy values; Docker 
    helper)? Agents here don't edit consumer projects, so every slice after dk's own needs an owner and
    a hand-test. Recommendation: the maintainer for the Bero base (one place, then a version bump),
    each project's owner for its own settings and `db` image.
-## Slice 9: the remaining app secrets as files
 
-The Bero half is draft bero PR #2061 (stacked on #2058): `DJANGO_DB_PASSWORD` and `METABASE_DB_PASSWORD`
-(read by `01-init.sh` and by `secret()`; init only, a changed file does not change a running cluster, so the
-role password is rotated by hand with `ALTER USER`), `SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `VAPID_PRIVATE_KEY`,
-and Metabase's `MB_DB_PASS_FILE` and `MB_EMAIL_SMTP_PASSWORD_FILE`. `MB_ENCRYPTION_SECRET_KEY` is left out of
-2.0 (Metabase has no `_FILE` form for it, bero#2060).
+## Slice 9: optional secrets (`x-dk-optional`)
 
-The dk half is draft #309: a compose secret marked `x-dk-optional: true` is optional. On compose, dk defines
-its source variable as empty when the credential is missing, so `docker compose up` accepts it and mounts
-nothing; on quadlet nothing is mounted. Required secrets are still refused when undefined. The marker is on
-exactly the five optional secrets above. Without it a project would need empty `.env` lines (the Bero README
-still documents them for projects that run plain `docker compose up`).
+Bero's slice 9 (draft bero PR #2061) declares five compose secrets that most envs do not have a value
+for: `django_db_password`, `metabase_db_password`, `smtp_pass`, `google_client_secret`, `vapid_private_key`
+(source variables `DJANGO_DB_PASSWORD`, `METABASE_DB_PASSWORD`, `SMTP_PASS`, `GOOGLE_CLIENT_SECRET`,
+`VAPID_PRIVATE_KEY`). Until now dk refused an env that had no credential for a declared secret
+(`dk <env> up`, `check`, `secrets push`, `host create`), so every such env needed five empty lines in
+`info.yaml env:`. The two required ones (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`) must keep being refused.
 
-Hand-tested on 2026-12-07 (compose upgrade from slice 8 to slice 9, then the role passwords added; a fresh
-Fedora CoreOS host): see "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md).
-Worth knowing: a credential that changes from empty to a value does not recreate a running container
-(`up --force-recreate`); and the optional secrets on quadlet are simply not mounted, so the app sees an absent
-file (treated as unset), never an empty one.
+**The marker.** The base marks a secret optional with a compose extension key on the secret itself:
+
+```yaml
+secrets:
+  smtp_pass:
+    environment: SMTP_PASS
+    x-dk-optional: true      # the boolean true; nothing looser counts
+```
+
+Chosen over a list in `tooling.yaml` because the knowledge stays next to the declaration (adding a secret
+means writing one place, and a project cannot list a secret that does not exist or forget to list one it
+added), and it needs no new tooling setting. Compose accepts `x-` keys on a secret.
+
+What dk does with it:
+
+| | marked, credential present (non-empty) | marked, no credential | not marked, no credential |
+| --- | --- | --- | --- |
+| compose `up` (and every compose run from a dk context) | secret file with the value | dk defines `SMTP_PASS` empty in the env it runs compose with: an empty secret file, app reads empty as "off" | refused (`up` preflight, `check`) |
+| quadlet render, `secrets push`, `host create` | `Secret=…,type=mount` as for any compose secret (`uid`/`gid`/`mode` passed through) | no mount, no Podman secret, not in the manifest | refused (the render says the source is neither a credential nor defined empty) |
+
+- A value the operator exports in their shell is not shadowed by the empty default; a credential is not either.
+- An empty credential value on **compose** means off (compose mounts an empty file). On a **quadlet** host
+  an empty value is not "off": Podman cannot hold an empty secret, and the render only knows credential
+  names (it does not decrypt). Remove the key from `credentials.yaml`, re-render, commit; the message from
+  `secrets push` says so. A value in `info.yaml env:` for a credential-shaped source is still refused (it is committed).
+- `docker compose config --format json` drops `x-` keys once it interpolates (`--no-interpolate` keeps
+  them), so `resolve_compose` puts the marker back on the resolved secrets from the declared config (one extra
+  `docker compose config` call, only for a file that has secrets). Code: `catalpa_tooling/optional_secrets.py`.
+
+**The Bero side (text for the maintainer; dk does not edit the Bero repo).** In the base `compose.yaml`,
+add `x-dk-optional: true` under each of the five top-level secrets `django_db_password`,
+`metabase_db_password`, `smtp_pass`, `google_client_secret`, `vapid_private_key`, and leave
+`postgres_password` and `django_secret_key` without it. The five empty lines in project `.env` files are then
+unnecessary (harmless if present: an empty value in `info.yaml env:` still means off, and in `.env` it is
+just a defined empty variable). The app side already has to treat an empty or missing file as "off".
+
+**Other notes checked for slice 9, no code needed.**
+
+- Quadlet mode of the DB role-password secrets: dk renders a `Secret=<name>,type=mount,target=…` line and
+  appends `uid=`, `gid=`, `mode=` only when the compose long form sets them (tests:
+  `test_db_role_password_mount_passes_uid_gid_and_adds_no_mode`, `test_long_form_options_and_relative_target`).
+  With no `mode`, Podman's default applies (0444 on a real Fedora CoreOS host, seen for `postgres_password`),
+  so `django_db_password` and `metabase_db_password` come out world-readable inside the container unless the
+  base sets `mode: 0400` (or 0440 with a `gid`). The Bero init script reads them as `postgres`, so a long-form
+  entry with `uid: "999"`, `gid: "999"`, `mode: "0400"` works and is passed through. dk applies a default mode
+  only to the pgBackRest S3 pair (0400). Not run on a real host for the two role secrets.
+- Not run on a real host: the optional marker on compose (`up` with all five unset) and on Fedora CoreOS
+  (render, `secrets push`, `host create`). Tested with unit tests and real `docker compose config`.
+
+**Hand-tested on 2026-12-07** (Bero 2e9f914d, this marker at 67f0fa3): a compose host built at slice 8 with only the required secrets moved to slice 9 with `dk <env>` and was not refused; a fresh Fedora CoreOS host rendered nothing for `smtp_pass`, `google_client_secret` and `vapid_private_key`, and mounted `django_db_password` and `metabase_db_password` only because the credentials had them. Full results: "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md). Two things the hand-test found: a credential that changes from empty to a value does not recreate a running container (`up --force-recreate`), and on a fresh compose host `db` restart-loops until a stanza exists, so create it before `migrate`. This supersedes "not run on a real host" above for the marker.

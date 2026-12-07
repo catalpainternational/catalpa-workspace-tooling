@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Optional compose secrets: `x-dk-optional: true` (#149 slice 9, dk half).** A compose secret the base marks
+  with `x-dk-optional: true` is off when an env has no credential for its source variable: dk defines the variable
+  empty for `up` (never over the operator's shell value or a credential), a quadlet host mounts nothing for it,
+  and `up`, `check`, `render`, `secrets push` and `host create` stop asking for it. An unmarked secret with an
+  undefined source is refused as before (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`). Replaces five empty lines in
+  every Bero env's `info.yaml env:`. The marker needs a line in the base compose file (Bero #2061). On a quadlet
+  host an empty credential value is still not "off" (remove the key). Unit-tested, plus real `docker compose
+  config`; hand-tested on 2026-12-07 on a compose upgrade and a fresh Fedora CoreOS host. See `docs/COMPOSE_SECRETS.md`.
 - **Django secret key as a file (#149 slice 8, dk half): nothing to change, now pinned by tests.** Bero's draft
   PR #2058 makes `DJANGO_SECRET_KEY` a compose secret `django_secret_key` mounted at
   `/run/secrets/django_secret_key` with `DJANGO_SECRET_KEY_FILE` set, on `django`, `migrate`, `collectstatic`,

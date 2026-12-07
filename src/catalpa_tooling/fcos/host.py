@@ -657,8 +657,9 @@ def secret_values(
             problems.append(
                 f"{name}: {key.lower()} is present but empty in credentials.yaml, and Podman can't hold "
                 f"an empty secret. If it is an optional secret that is off here, remove "
-                f"{key.lower()} from credentials.yaml and define it empty in info.yaml `env:` "
-                f"({key.upper()}: \"\"), then `dk <env> render` and commit; otherwise give it a value"
+                f"{key.lower()} from credentials.yaml, then `dk <env> render` and commit (a secret the "
+                f"compose file marks `x-dk-optional: true` needs nothing more; for an unmarked one also "
+                f"define it empty in info.yaml `env:`, {key.upper()}: \"\"); otherwise give it a value"
             )
         else:
             out.append((name, str(value), system))
