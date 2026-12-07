@@ -852,3 +852,23 @@ the app with `ImproperlyConfigured`, and `manage check` through the `django-task
 survive an upgrade only if the key's value is unchanged: not tested (Django did not run before the
 upgrade). A fresh Bero checkout needs `git submodule update --init --recursive` inside `bero/` for the Django
 image to build.
+
+## Slice 9: the remaining app secrets as files
+
+The Bero half is draft bero PR #2061 (stacked on #2058): `DJANGO_DB_PASSWORD` and `METABASE_DB_PASSWORD`
+(read by `01-init.sh` and by `secret()`; init only, a changed file does not change a running cluster, so the
+role password is rotated by hand with `ALTER USER`), `SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `VAPID_PRIVATE_KEY`,
+and Metabase's `MB_DB_PASS_FILE` and `MB_EMAIL_SMTP_PASSWORD_FILE`. `MB_ENCRYPTION_SECRET_KEY` is left out of
+2.0 (Metabase has no `_FILE` form for it, bero#2060).
+
+The dk half is draft #309: a compose secret marked `x-dk-optional: true` is optional. On compose, dk defines
+its source variable as empty when the credential is missing, so `docker compose up` accepts it and mounts
+nothing; on quadlet nothing is mounted. Required secrets are still refused when undefined. The marker is on
+exactly the five optional secrets above. Without it a project would need empty `.env` lines (the Bero README
+still documents them for projects that run plain `docker compose up`).
+
+Hand-tested on 2026-12-07 (compose upgrade from slice 8 to slice 9, then the role passwords added; a fresh
+Fedora CoreOS host): see "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md).
+Worth knowing: a credential that changes from empty to a value does not recreate a running container
+(`up --force-recreate`); and the optional secrets on quadlet are simply not mounted, so the app sees an absent
+file (treated as unset), never an empty one.
