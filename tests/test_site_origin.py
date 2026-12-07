@@ -405,3 +405,26 @@ def test_remote_env_site_origin_error_helper(minimal_project) -> None:
         is None
     )
     assert remote_env_site_origin_error({"site_origin": ""}, minimal_project, "local") is None
+
+
+@pytest.mark.parametrize("register_host_key", [True, False])
+def test_only_callers_that_connect_share_docker_ssh(minimal_project, register_host_key: bool) -> None:
+    """vk-2628: a deploy shares one SSH connection; render (register_host_key=False) never connects."""
+    _write_info(
+        minimal_project,
+        "local",
+        "docker_host: ssh://deploy@203.0.113.5\nsite_origin: app.example.org\n",
+    )
+    with (
+        patch(
+            "catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host",
+            return_value=0,
+        ),
+        patch("catalpa_tooling.ssh_reuse.share_docker_ssh_connections") as share,
+    ):
+        ctx = load_managed_deploy_context(minimal_project, "local", register_host_key=register_host_key)
+    assert ctx is not None
+    if register_host_key:
+        share.assert_called_once_with("ssh://deploy@203.0.113.5")
+    else:
+        share.assert_not_called()
