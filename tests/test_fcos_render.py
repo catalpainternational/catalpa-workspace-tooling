@@ -1544,3 +1544,115 @@ def test_migrated_bero_base_resolves_with_no_password_variable_on_db(tmp_path: P
     # unset: the slice-5 probe names it
     no_pw = {k: v for k, v in env.items() if k != "POSTGRES_PASSWORD"}
     assert declared_secret_problems(config, "compose.yaml", no_pw) != []
+
+
+# --- the Django secret key as a file (#149 slice 8, bero PR #2058) -------------------------------
+
+_SK_SERVICES = ("django", "migrate", "collectstatic", "rq_worker", "rq_worker_transcoding")
+
+
+def _bero_with_django_secret_key_secret(tmp_path: Path, *, migrated: bool = True) -> Path:
+    """The bero fixture shaped like Bero's slice 8: one shared anchor gives ``django``, ``migrate``,
+    ``collectstatic``, ``rq_worker`` and ``rq_worker_transcoding`` the compose secret ``django_secret_key``
+    (source variable ``DJANGO_SECRET_KEY``) and ``DJANGO_SECRET_KEY_FILE``; ``compose.secrets.required.yaml``
+    is ``services: {}``. ``migrated=False`` keeps the old variable form (and adds the worker)."""
+    root = tmp_path / "bero"
+    shutil.copytree(FIXTURES / "bero", root, ignore=shutil.ignore_patterns("expected"))
+    compose = root / "base" / "compose.yaml"
+    text = compose.read_text()
+    transcoding = (
+        "\n  rq_worker_transcoding:\n    <<: *django\n    restart: unless-stopped\n"
+        "    command: python manage.py rqworker transcoding\n    depends_on:\n      - redis\n      - db\n"
+    )
+    text = text.replace("\n  metabase:\n", transcoding + "\n  metabase:\n", 1)
+    if migrated:
+        old = "  environment:\n    DJANGO_DB: ${DJANGO_DB}\n"
+        assert old in text
+        text = text.replace(
+            old,
+            "  secrets:\n    - django_secret_key\n  environment:\n"
+            "    DJANGO_SECRET_KEY_FILE: /run/secrets/django_secret_key\n    DJANGO_DB: ${DJANGO_DB}\n",
+            1,
+        )
+        text += "\nsecrets:\n  django_secret_key:\n    environment: DJANGO_SECRET_KEY\n"
+        (root / "base" / "compose.secrets.required.yaml").write_text(
+            "services:\n  db:\n    environment:\n"
+            "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}\n"
+        )
+    else:
+        req = root / "base" / "compose.secrets.required.yaml"
+        req.write_text(
+            req.read_text()
+            + "  rq_worker_transcoding:\n    environment:\n"
+            "      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set}\n"
+        )
+    compose.write_text(text)
+    return root
+
+
+@needs_compose
+def test_django_secret_key_is_a_mount_on_every_service_and_the_task_unit(tmp_path: Path) -> None:
+    root = _bero_with_django_secret_key_secret(tmp_path)
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter())
+    want = "Secret=django_secret_key,type=mount,target=/run/secrets/django_secret_key"
+    for name in (*_SK_SERVICES, "django-task"):
+        lines = render.files[f"quadlets/{name}.container"].splitlines()
+        # exactly one Podman secret line for it, a mount, never also type=env
+        assert [ln for ln in lines if ln.startswith("Secret=django_secret_key,")] == [want], name
+        assert not [ln for ln in lines if "target=DJANGO_SECRET_KEY" in ln], name
+        envfile = render.files[f"envfiles/{'django' if name == 'django-task' else name}.env"].splitlines()
+        assert "DJANGO_SECRET_KEY_FILE=/run/secrets/django_secret_key" in envfile, name
+        assert not [ln for ln in envfile if ln.startswith("DJANGO_SECRET_KEY=")], name
+    # no other unit (db, redis, metabase, caddy) gets it
+    for path, body in render.files.items():
+        if path.startswith("quadlets/") and path.endswith(".container"):
+            name = path.split("/")[1].removesuffix(".container")
+            if name not in (*_SK_SERVICES, "django-task"):
+                assert "django_secret_key" not in body, name
+    # the value is in no file of the render
+    assert not [p for p, b in render.files.items() if "DJANGO_SECRET_KEY=" in b and "_FILE=" not in b]
+    # still one required credential (`secrets push`, `check`), same Podman name: no clash
+    assert json.loads(render.files["manifest.json"])["secrets"]["django_secret_key"].upper() == "DJANGO_SECRET_KEY"
+    assert required_secret_problems(config, render) == []
+    without = {k: v for k, v in render.env.items() if k.upper() != "DJANGO_SECRET_KEY"}
+    missing = declared_secret_problems(config, render.compose_file, without, allow_file=False)
+    assert len(missing) == 1 and "DJANGO_SECRET_KEY" in missing[0]
+
+
+@needs_compose
+def test_not_migrated_django_secret_key_stays_an_environment_secret(tmp_path: Path) -> None:
+    root = _bero_with_django_secret_key_secret(tmp_path, migrated=False)
+    config = load_project_config(root)
+    render = render_env(config, "staging", adapter=_fake_adapter())
+    for name in (*_SK_SERVICES, "django-task"):
+        lines = render.files[f"quadlets/{name}.container"].splitlines()
+        assert "Secret=django_secret_key,type=env,target=DJANGO_SECRET_KEY" in lines, name
+        assert not [ln for ln in lines if "type=mount" in ln and "django_secret_key" in ln], name
+    assert not any("DJANGO_SECRET_KEY_FILE" in b for b in render.files.values())
+
+
+@needs_compose
+def test_migrated_bero_base_resolves_with_the_key_as_a_file_on_compose(tmp_path: Path) -> None:
+    """Compose side: `docker compose config` has the secret and the _FILE variable on all five services,
+    no ``DJANGO_SECRET_KEY`` in any environment; unset, the slice-5 probe names it (empty counts as set
+    for compose, so the probe is for unset only)."""
+    from catalpa_tooling.fcos.render import resolve_compose
+
+    root = _bero_with_django_secret_key_secret(tmp_path)
+    config = load_project_config(root)
+    env = {**os.environ, "POSTGRES_PASSWORD": "dummy", "DJANGO_DB": "x", "PROJECT_NAME": "p", "DJANGO_SECRET_KEY": "k", "METABASE_DB_PASSWORD": "m"}
+    resolved = resolve_compose(config.repo_root, "compose.yaml", env)
+    for name in _SK_SERVICES:
+        svc = resolved["services"][name]
+        assert "DJANGO_SECRET_KEY" not in svc["environment"], name
+        assert svc["environment"]["DJANGO_SECRET_KEY_FILE"] == "/run/secrets/django_secret_key", name
+        assert [s["source"] for s in svc["secrets"]] == ["django_secret_key"], name
+    assert resolved["secrets"]["django_secret_key"]["environment"] == "DJANGO_SECRET_KEY"
+    assert declared_secret_problems(config, "compose.yaml", env) == []
+    unset = {k: v for k, v in env.items() if k != "DJANGO_SECRET_KEY"}
+    problems = declared_secret_problems(config, "compose.yaml", unset)
+    assert problems and all("DJANGO_SECRET_KEY" in p for p in problems)
+    # Empty is "defined" for compose (it mounts NO file then; Django's settings refuse with a message naming the
+    # file and this cause), so the probe, which treats empty as an off switch for optional secrets, accepts it.
+    assert declared_secret_problems(config, "compose.yaml", {**env, "DJANGO_SECRET_KEY": ""}) == []

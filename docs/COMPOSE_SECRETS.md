@@ -277,6 +277,40 @@ newlines); `tests/test_fcos_render.py` has the quadlet and compose render checks
 `postgres`), dk's drop/create and `pg_dump` work, and the old variable-only stack still works. Not
 tested: the Bero `db` image, a real quadlet host, `pg_restore` of a real dump.
 
+## Slice 8: the Django secret key as a file (dk half)
+
+Verified, no code change; pinned by tests. The Bero half is draft bero PR #2058 (stacked on #2057 and #2055):
+`DJANGO_SECRET_KEY` becomes the compose secret `django_secret_key` (source variable `DJANGO_SECRET_KEY`), mounted at
+`/run/secrets/django_secret_key` on `django`, `migrate`, `collectstatic`, `rq_worker` and `rq_worker_transcoding`
+through one shared YAML anchor, with `DJANGO_SECRET_KEY_FILE` set instead of the variable; Django's settings read the
+file and fail closed. `compose.secrets.required.yaml` becomes `services: {}`.
+
+| What | Result |
+|---|---|
+| Quadlet render | each of the five units **and the generated `django-task` one-shot** (it reuses the web service's `Secret=` lines) has exactly one `Secret=django_secret_key,type=mount,target=/run/secrets/django_secret_key` (Q1 default mode); no `type=env` for it; no `DJANGO_SECRET_KEY` in any `*.env`; `DJANGO_SECRET_KEY_FILE=/run/secrets/django_secret_key` is in the env file. No other unit gets it. No clash with the credential mapping: `django_secret_key` is the one Podman name for the credential |
+| `check`, `secrets push` | `django_secret_key` stays in the manifest's secrets, required, never printed; `check` names `DJANGO_SECRET_KEY` when the credential is missing |
+| Compose | every dk compose call gets the credential as `DJANGO_SECRET_KEY` in the process environment (`env_add`), which Compose reads as the secret's source: `dk <env>` up, `compose ...`, `run --rm --no-deps` one-offs (`manage_run_args`, `post_db_restore`). `exec` needs nothing (the container already has the file). Real `docker compose` (v5.6.0, dummy value): the file is present, 0 variables named `DJANGO_SECRET_KEY` in the container |
+| Unset | the `up` preflight and `check` name `DJANGO_SECRET_KEY` (the migrated base has no `${...:?}` line left, so this probe is the only early refusal; `up --dry-run` does not refuse, a real `up` or `run` does, after creating the container) |
+| Empty | Compose treats empty as defined and **mounts no file** (`/run/secrets` does not exist); the probe accepts it, and Django's settings stop with a message naming `DJANGO_SECRET_KEY_FILE` and this cause. On a quadlet host an empty credential cannot become a Podman secret at all |
+| Not migrated | a project that still passes the variable renders `type=env` and is unchanged (tested) |
+
+Other mentions of the variable in dk: `DEFAULT_BUILD_PLACEHOLDERS["DJANGO_SECRET_KEY"]` (`config.py`) is applied only to
+the environment of `compose build` and the smoke/build-only compose resolution, so interpolation of the compose file
+works without real credentials; it never reaches a running container and is harmless with the file secret.
+`remote_deploy.py` only mentions it in a comment. dk's host-run paths (`native start`, `uv run tests ...`) do not set
+a key and do not invent one: a project whose settings fail closed exports a throwaway `DJANGO_SECRET_KEY` itself (Bero
+documents this in `README_TESTING.md`), and `dk dev` gets its dummy from the project's `compose.dev.yaml`. Not
+tested at the time: a real quadlet host or compose droplet running Bero's draft, and Bero's image.
+
+**Hand-tested on 2026-12-07** with slices 6 and 7, and again at slice 9 (results on draft bero PR #2058 and #2061, and
+in "Combined hand-test of slices 6, 7 and 8" and "Final hand-test of slices 6 to 9" in
+[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)): the key is a file in each Django container, in 0 process
+environments (compose, 2 processes; Fedora CoreOS, 2 processes; positive control found); a missing file stops the
+app with `ImproperlyConfigured`; `manage check` through the `django-task` one-shot works. Sessions survive an
+upgrade only if the key's value is unchanged: a token signed by the slice 8 image verified after the upgrade to
+slice 9 on a compose host (a real session cookie was not tested). A fresh Bero checkout needs
+`git submodule update --init --recursive` inside `bero/` for the Django image to build.
+
 ## Quadlet hosts (Fedora CoreOS)
 
 Status: spike done 2026-12-02 (catalpa-workspace-tooling#149, option A: the maintainer chose to teach
@@ -839,19 +873,6 @@ Status after the 2026-12-02 spike (local `docker compose`, dummy values; Docker 
    helper)? Agents here don't edit consumer projects, so every slice after dk's own needs an owner and
    a hand-test. Recommendation: the maintainer for the Bero base (one place, then a version bump),
    each project's owner for its own settings and `db` image.
-
-## Slice 8: `DJANGO_SECRET_KEY` as a file
-
-The Bero half is draft bero PR #2058 (`file_secrets.py` `secret()`, fail closed, compose secret
-`django_secret_key` shared by `django`, `migrate`, `collectstatic` and both rq workers). The dk half needed
-no code (draft #308 adds tests and docs): dk's render already maps the compose secret to a `type=mount` Podman
-secret on every unit, including the `django-task` one-shot, and sets `DJANGO_SECRET_KEY_FILE`.
-Hand-tested on 2026-12-07 with slices 6 and 7: the key is a file in each Django container, in 0 process
-environments (compose, 2 processes; Fedora CoreOS, 2 processes; positive control found), a missing file stops
-the app with `ImproperlyConfigured`, and `manage check` through the `django-task` one-shot works. Sessions
-survive an upgrade only if the key's value is unchanged: not tested (Django did not run before the
-upgrade). A fresh Bero checkout needs `git submodule update --init --recursive` inside `bero/` for the Django
-image to build.
 
 ## Slice 9: optional secrets (`x-dk-optional`)
 
