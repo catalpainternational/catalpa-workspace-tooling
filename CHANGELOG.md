@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Docker's `ssh://` connections to a deploy host share one SSH connection (vk-2628).** Docker and compose
+  run `ssh … docker system dial-stdio` once per API connection, and stock sshd's `MaxStartups 10:30:100`
+  dropped one of them mid-`dk wipe` on an Ubuntu VM. A `dk <env>` command with an `ssh://` `docker_host` now
+  puts a small `ssh` in `~/.ssh/dk-control/bin` first on its own `PATH`; it adds the `ControlMaster=auto` /
+  `ControlPersist=60` options dk's other SSH calls already use. Not set for `render` (it never connects),
+  nor with `DK_SSH_REUSE=0`, nor when the home directory is too long for a socket path (ssh would refuse to connect
+  at all), and never written into the compose environment. Past the server's `MaxSessions` (10 on stock Ubuntu) an
+  extra connection falls back to its own SSH login, as before.
 - **`dk <env> compose config` no longer contacts the env's server (vk-2633).** Printing the merged compose file
   needs no connection (compose itself doesn't open one), but dk registered the server's SSH host key first, which
   probes port 22 and retries; for Bilum's staging env it reached the real server and timed out. `compose config`

@@ -331,6 +331,11 @@ def load_managed_deploy_context(
             file=sys.stderr,
         )
         return None
+    if register_host_key:
+        # Callers that never connect (render) pass register_host_key=False and skip this too.
+        from catalpa_tooling.ssh_reuse import share_docker_ssh_connections
+
+        share_docker_ssh_connections(str(docker_host or ""))
 
     images_config = _load_images_config(config)
     image_registry = _resolve_image_registry(info, images_config, config)
