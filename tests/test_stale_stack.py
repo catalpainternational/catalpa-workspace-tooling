@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,13 @@ from catalpa_tooling.stale_stack import (
     LABEL_IMAGE_TAG,
     SKIP_ENV_VAR,
     _co_builders,
+    compose_args_after_stale_check,
     drop_no_build_when_stale,
     label_override_yaml,
     label_target_services,
     should_ensure_stack_checkout,
     stack_images_match_checkout,
+    up_after_rebuild,
     write_label_override,
 )
 from tests.helpers import write_minimal_tooling_tree
@@ -149,6 +152,34 @@ def test_label_override_covers_every_stack_build_service(config) -> None:
     assert text.count("build:") == 3
     assert f'{LABEL_GIT_SHA}: "${{VITE_GIT_SHA}}"' in text
     assert f'{LABEL_IMAGE_TAG}: "${{STACK_IMAGE_TAG}}"' in text
+
+
+def test_only_web_gets_the_commit_label(config) -> None:
+    """vk-2626: a commit label on db gives it a new image every commit, and up recreates it."""
+    text = label_override_yaml(config)
+    assert text.count(LABEL_GIT_SHA) == 1
+    assert text.count(LABEL_IMAGE_TAG) == 3
+    web_block = text.split(f"  {config.stack_service('web')}:")[1].split(f"  {config.stack_service('proxy')}:")[0]
+    assert LABEL_GIT_SHA in web_block
+
+
+def test_a_second_builder_of_the_web_tag_gets_the_commit_too(config) -> None:
+    """Both builders of one tag need the same labels, or the last build strips the commit (#99)."""
+    web = config.stack_service("web")
+    resolved = {
+        "services": {
+            web: _build_service(f"reg/web:{TAG}"),
+            "worker": _build_service(f"reg/web:{TAG}"),
+            config.stack_service("db"): _build_service(f"reg/db:{TAG}"),
+        }
+    }
+    assert set(stale_stack.commit_label_services(config, resolved)) == {web, "worker"}
+
+
+def test_up_after_rebuild_does_not_build_again() -> None:
+    assert up_after_rebuild(["up", "-d", "--build", "django"]) == ["up", "--no-build", "-d", "django"]
+    assert up_after_rebuild(["up", "-d", "--no-build"]) == ["up", "-d", "--no-build"]
+    assert up_after_rebuild(["exec", "web", "sh"]) == ["exec", "web", "sh"]
 
 
 def test_write_label_override_is_outside_the_repo(config, tmp_path: Path) -> None:
@@ -316,15 +347,46 @@ def test_tag_mismatch_is_stale(config, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_sha_mismatch_is_stale(config, monkeypatch: pytest.MonkeyPatch) -> None:
     """Same branch, HEAD moved — the tag alone cannot catch this."""
+    web = config.stack_service("web")
+    _fake_docker(
+        monkeypatch,
+        services={web: _build_service(f"reg/web:{TAG}")},
+        labels={f"reg/web:{TAG}": {LABEL_GIT_SHA: "0000000", LABEL_IMAGE_TAG: TAG}},
+    )
+    reason = stack_images_match_checkout(config, "compose.yml", _env())
+    assert reason is not None
+    assert reason.service == web
+    assert "0000000" in reason.detail
+
+
+def test_db_is_checked_on_the_branch_alone(config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """vk-2626: the db image carries no commit, so an old commit on it is not a reason to rebuild."""
+    db = config.stack_service("db")
+    web = config.stack_service("web")
+    _fake_docker(
+        monkeypatch,
+        services={
+            db: _build_service(f"reg/db:{TAG}"),
+            web: _build_service(f"reg/web:{TAG}"),
+        },
+        labels={
+            f"reg/db:{TAG}": {LABEL_IMAGE_TAG: TAG},
+            f"reg/web:{TAG}": _matching_labels(),
+        },
+    )
+    assert stack_images_match_checkout(config, "compose.yml", _env()) is None
+
+
+def test_db_on_another_branch_is_still_stale(config, monkeypatch: pytest.MonkeyPatch) -> None:
     db = config.stack_service("db")
     _fake_docker(
         monkeypatch,
         services={db: _build_service(f"reg/db:{TAG}")},
-        labels={f"reg/db:{TAG}": {LABEL_GIT_SHA: "0000000", LABEL_IMAGE_TAG: TAG}},
+        labels={f"reg/db:{TAG}": {LABEL_IMAGE_TAG: "other-branch"}},
     )
     reason = stack_images_match_checkout(config, "compose.yml", _env())
     assert reason is not None
-    assert "0000000" in reason.detail
+    assert reason.service == db
 
 
 def test_missing_labels_are_stale(config, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -465,6 +527,30 @@ def test_recreate_false_leaves_the_up_to_the_caller(
     assert actions == ["build"]
 
 
+@pytest.mark.parametrize("recreate,every_service", [(False, True), (True, False)])
+def test_the_caller_s_up_gets_every_image_built_here(
+    config, monkeypatch: pytest.MonkeyPatch, recreate: bool, every_service: bool
+) -> None:
+    """vk-2626: when the caller runs `up` next, build everything now so its `up` builds nothing.
+
+    Other commands (`db restore`, `manage`) keep building only the stack roles.
+    """
+    reason = stale_stack.StaleReason("web", "HEAD moved", containers_running=True)
+    _patch_rebuild(monkeypatch, reason)
+    import catalpa_tooling.remote_deploy as remote_deploy_mod
+
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(
+        remote_deploy_mod,
+        "_ensure_local_stack_images_built",
+        lambda *_a, **kw: seen.update(kw) or 0,
+    )
+    stale_stack.ensure_stack_matches_checkout(
+        config, "compose.yml", _env(), use_prepulled_registry=False, recreate=recreate
+    )
+    assert seen["every_service"] is every_service
+
+
 def test_failed_build_aborts(config, monkeypatch: pytest.MonkeyPatch) -> None:
     reason = stale_stack.StaleReason("db", "tag drift", containers_running=True)
     _patch_rebuild(monkeypatch, reason)
@@ -585,6 +671,26 @@ def test_compose_yml_build_uses_the_given_compose_file(
     assert cmd[cmd.index("-f") + 1] == expected
 
 
+@pytest.mark.parametrize("every_service", [False, True])
+def test_compose_yml_build_every_service_names_none(
+    config, monkeypatch: pytest.MonkeyPatch, every_service: bool
+) -> None:
+    """`build` with no names builds every service, gis's frontend and tiles included (vk-2626)."""
+    import catalpa_tooling.dk_stack as dk_stack
+
+    seen: dict[str, list[str]] = {}
+
+    class _Proc:
+        returncode = 0
+
+    monkeypatch.setattr(dk_stack, "run_cmd", lambda cmd, **_k: seen.update(cmd=list(cmd)) or _Proc())
+    monkeypatch.setattr(dk_stack, "restore_controlling_tty", lambda: None)
+
+    dk_stack.compose_yml_build(config, env_add={}, every_service=every_service)
+    after_build = seen["cmd"][seen["cmd"].index("build") + 1 :]
+    assert (after_build == []) is every_service
+
+
 def test_compose_path_stamps_labels_only_when_it_may_build() -> None:
     from catalpa_tooling.env_handlers import _compose_args_may_build
 
@@ -608,3 +714,74 @@ def test_no_build_untouched_for_other_verbs() -> None:
     assert drop_no_build_when_stale(["down"]) == ["down"]
     assert drop_no_build_when_stale(["up", "-d"]) == ["up", "-d"]
     assert drop_no_build_when_stale([]) == []
+
+
+# --- vk-2626 wiring --------------------------------------------------------------------
+
+
+def test_after_a_stale_rebuild_the_up_does_not_build() -> None:
+    """The second build was the 297 s; the `up` that follows the hook's build must not repeat it."""
+    reason = stale_stack.StaleReason("web", "HEAD moved", containers_running=True)
+    up = ["up", "-d"]
+    assert compose_args_after_stale_check(up, reason, caller_runs_up=True, dry_run=False) == [
+        "up", "--no-build", "-d",
+    ]  # fmt: skip
+    # Not stale, or not an `up`: untouched, so compose's own --build still runs.
+    assert compose_args_after_stale_check(up, None, caller_runs_up=True, dry_run=False) == up
+    assert compose_args_after_stale_check(up, reason, caller_runs_up=False, dry_run=False) == up
+    # A dry run built nothing.
+    assert compose_args_after_stale_check(
+        ["up", "-d", "--no-build"], reason, caller_runs_up=True, dry_run=True
+    ) == ["up", "-d"]
+
+
+@pytest.mark.parametrize("every_service", [False, True])
+def test_the_build_for_an_up_uses_the_up_s_environment(
+    config, monkeypatch: pytest.MonkeyPatch, every_service: bool
+) -> None:
+    """Placeholders keep a role-only build from failing; the images an `up` runs get the real env."""
+    import catalpa_tooling.remote_deploy as remote_deploy_mod
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        remote_deploy_mod, "compose_yml_build", lambda _c, **kw: seen.update(kw) or 0
+    )
+    remote_deploy_mod._ensure_local_stack_images_built(
+        config, {"SITE_ORIGIN": "https://real.example"}, use_prepulled_registry=False,
+        every_service=every_service,
+    )  # fmt: skip
+    assert seen["every_service"] is every_service
+    env = seen["env_add"]
+    assert env["SITE_ORIGIN"] == "https://real.example"
+    assert ("DJANGO_ORIGIN" in env) is not every_service
+
+
+def test_the_written_override_puts_the_commit_on_web_only(
+    config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end through the resolved compose config, as `compose build` and `up` get it."""
+    services = {
+        config.stack_service(r): _build_service(f"reg/{r}:{TAG}") for r in ("db", "web", "proxy")
+    }
+    _fake_docker(monkeypatch, services=services, labels={})
+    path = Path(write_label_override(config, "compose.yml", _env()))
+    try:
+        text = path.read_text(encoding="utf-8")
+    finally:
+        path.unlink()
+    assert text.count(LABEL_GIT_SHA) == 1
+    web = text.split(f"  {config.stack_service('web')}:")[1].split("\n  ")[0:4]
+    assert any(LABEL_GIT_SHA in line for line in web)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker compose config")
+def test_dk_env_up_after_a_stale_rebuild_runs_with_no_build(tmp_path, monkeypatch) -> None:
+    """The call site in `handle_env_command`: a stale `dk <env> up -d` reaches compose as --no-build."""
+    from catalpa_tooling import env_handlers
+    from tests.test_compose_secrets_preflight import _handler
+
+    call, runs = _handler(tmp_path, monkeypatch, extra_secret=False, token=None, argv=["up", "-d"])
+    reason = stale_stack.StaleReason("web", "HEAD moved", containers_running=True)
+    monkeypatch.setattr(env_handlers, "ensure_stack_matches_checkout", lambda *_a, **_k: (0, reason))
+    assert call() == 0
+    assert "--no-build" in runs[-1] and "--build" not in runs[-1], runs

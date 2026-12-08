@@ -407,6 +407,40 @@ def test_remote_env_site_origin_error_helper(minimal_project) -> None:
     assert remote_env_site_origin_error({"site_origin": ""}, minimal_project, "local") is None
 
 
+@pytest.mark.parametrize(
+    "compose_argv,probes",
+    [(["config"], False), (["config", "--services"], False), (["ps"], True)],
+)
+def test_compose_config_never_probes_the_server(
+    minimal_project, monkeypatch: pytest.MonkeyPatch, compose_argv: list[str], probes: bool
+) -> None:
+    """vk-2633: `dk staging compose config` reached a real staging server (port 22, retried).
+
+    Rendering the merged compose file needs no connection, so the host key is not registered.
+    """
+    import argparse
+
+    from catalpa_tooling import env_handlers
+
+    _write_info(
+        minimal_project,
+        "local",
+        "docker_host: ssh://deploy@203.0.113.5\nsite_origin: app.example.org\n",
+    )
+    seen: list[bool] = []
+
+    def fake_load(*_a, **kwargs):
+        seen.append(kwargs.get("register_host_key", True))
+        return None  # stop right after the load
+
+    monkeypatch.setattr(env_handlers, "load_managed_deploy_context", fake_load)
+    ns = argparse.Namespace(
+        env_name="local", env_command="compose", dry_run=False, tag=None, compose_argv=compose_argv
+    )
+    assert env_handlers.handle_env_command(ns, minimal_project) == 1
+    assert seen == [probes]
+
+
 @pytest.mark.parametrize("register_host_key", [True, False])
 def test_only_callers_that_connect_share_docker_ssh(minimal_project, register_host_key: bool) -> None:
     """vk-2628: a deploy shares one SSH connection; render (register_host_key=False) never connects."""

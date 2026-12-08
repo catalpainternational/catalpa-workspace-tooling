@@ -46,7 +46,7 @@ from catalpa_tooling.remote_deploy import (
     resolve_deploy_env_name,
 )
 from catalpa_tooling.stale_stack import (
-    drop_no_build_when_stale,
+    compose_args_after_stale_check,
     ensure_stack_matches_checkout,
     pre_up_build_is_redundant,
     should_ensure_stack_checkout,
@@ -211,6 +211,16 @@ def _storage_ensure_rendered(
     return ensure_do_block_volumes_for_specs(config, env_name, info, do_specs, dry_run=dry_run)
 
 
+def _compose_renders_only(env_command: str | None, compose_args: list[str]) -> bool:
+    """True for ``dk <env> compose config``: compose prints the merged file and never connects.
+
+    Such a command must not open a connection to the env's server either. Registering its host key
+    probes port 22 and retries for a while, which reached a real staging server and hung for an
+    agent that only wanted to read the config (vk-2633).
+    """
+    return env_command in (None, "compose") and bool(compose_args) and compose_args[0] == "config"
+
+
 def _compose_args_may_build(compose_args: list[str]) -> bool:
     """True when this compose invocation can build images (and so should stamp labels)."""
     if not compose_args:
@@ -256,11 +266,12 @@ def _run_compose_path(
         if rc != 0:
             return rc
         # The central stale-stack hook makes this build redundant whichever way it answered:
-        # either the images already matched the checkout, or it rebuilt them with the identical
-        # `_ensure_local_stack_images_built` call a moment ago. Only `materialize_configs`
-        # below depends on the result, and the caller has confirmed the db image is here. See
-        # #75; compose's own `--build` on the `up` still runs, so a changed Dockerfile at an
-        # unchanged SHA is still rebuilt.
+        # either the images already matched the checkout, or it rebuilt them (every service, for
+        # the `up` below) with `_ensure_local_stack_images_built` a moment ago. Only
+        # `materialize_configs` below depends on the result, and the caller has confirmed the db
+        # image is here. See #75. When the images matched, compose's own `--build` on the `up` still runs, so a
+        # changed Dockerfile at an unchanged SHA is still rebuilt; when the hook rebuilt, the `up`
+        # runs with `--no-build` (vk-2626).
         if not stack_images_already_built:
             rc = _ensure_local_stack_images_built(
                 config,
@@ -585,6 +596,7 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         info=info,
         compose_file=compose_file or "",
         tag_override=tag_override,
+        register_host_key=not _compose_renders_only(env_command, compose_args),
     )
     if ctx is None:
         return 1
@@ -654,8 +666,9 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         )
         if rc != 0:
             return rc
-        if stale_reason is not None and caller_runs_up:
-            compose_args = drop_no_build_when_stale(compose_args)
+        compose_args = compose_args_after_stale_check(
+            compose_args, stale_reason, caller_runs_up=caller_runs_up, dry_run=dry_run
+        )
         stack_images_already_built = pre_up_build_is_redundant(
             config, compose_file, env_add, dry_run=dry_run
         )
