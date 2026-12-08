@@ -7,6 +7,13 @@
   probes port 22 and retries; for Bilum's staging env it reached the real server and timed out. `compose config`
   now loads the env's settings without that step. Measured on a test project pointing at an unreachable
   address: before, hung past 60 s in the host-key step; after, 0.74 s with no `ssh`/`ssh-keyscan` call.
+- **A code-only redeploy builds once and leaves the database running (vk-2626).** When HEAD has moved, the
+  stale-stack check now builds every service with a `build:` itself and the `up` that follows runs with
+  `--no-build`, instead of building all of it a second time. Only web's image (and anything else building web's
+  tag) carries the `catalpa.git_sha` label; db and proxy carry the branch label alone, so an unchanged db image keeps
+  its id across commits and `up` no longer recreates postgres for a code change. The check compares the commit on
+  web and the branch on every role. The images that `up` runs are built from the same environment as that `up`,
+  without build placeholders. Upgrading recreates db once, because images built before carry the commit label.
 - **Optional compose secrets: `x-dk-optional: true` (#149 slice 9, dk half).** A compose secret the base marks
   with `x-dk-optional: true` is off when an env has no credential for its source variable: dk defines the variable
   empty for `up` (never over the operator's shell value or a credential), a quadlet host mounts nothing for it,
@@ -787,6 +794,12 @@ Moving a project to 2.0: [docs/UPGRADING_2.md](docs/UPGRADING_2.md) lists what t
   that broke the file, e.g. `dk <env> docker exec db pg_dump -Fc > x.dump` gave a dump that
   `pg_restore` rejected. This affected `dk <env> docker …` and the compose passthrough verbs
   (`exec`, `logs` and others). If you `grep` `dk` output for the `$ ` line, add `2>&1`.
+- **dk's Zabbix backup checks no longer depend on the agent image version (#148).** `dk <env>
+  zabbix install` mounted the UserParameters in `/etc/zabbix/zabbix_agent2.d/`, which 7.0 agent
+  images don't read, so on 7.0 the backup checks stopped reporting with no error. They now go in
+  `/etc/zabbix/zabbix_agentd.d/`, which 7.0 and 7.4 both read. The default image is now pinned to
+  `zabbix/zabbix-agent2:alpine-7.0-latest` to match the 7.0 server, instead of `alpine-latest`
+  (currently 7.4). Re-run `install` and `restart` on existing hosts.
 - **`dk worktree remove` (with or without `--wipe`) now removes the worktree's routes from the
   shared local proxy (#184).** It stopped the stack with its own `compose down` and never took the
   routes out, so every removed worktree's hostnames, and their `-lan-<ip>` twins, stayed in the
