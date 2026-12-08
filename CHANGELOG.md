@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`dk <env> compose config` no longer contacts the env's server (vk-2633).** Printing the merged compose file
+  needs no connection (compose itself doesn't open one), but dk registered the server's SSH host key first, which
+  probes port 22 and retries; for Bilum's staging env it reached the real server and timed out. `compose config`
+  now loads the env's settings without that step. Measured on a test project pointing at an unreachable
+  address: before, hung past 60 s in the host-key step; after, 0.74 s with no `ssh`/`ssh-keyscan` call.
 - **A code-only redeploy builds once and leaves the database running (vk-2626).** When HEAD has moved, the
   stale-stack check now builds every service with a `build:` itself and the `up` that follows runs with
   `--no-build`, instead of building all of it a second time. Only web's image (and anything else building web's
