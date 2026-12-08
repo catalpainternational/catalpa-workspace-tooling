@@ -51,6 +51,17 @@ It reports `PASS`/`WARN`/`INFO` per host and exits 1 if any host has a `WARN`. I
 
 OS release and server OpenSSH version are listed for context.
 
+**Login failures.** The script uses `BatchMode`, so it never prompts. When `ssh` cannot log in, the host gets a single `WARN ssh:` line with the reason, and the remote checks are skipped (the `--tls` probe still runs):
+
+| Message | Meaning and what to do |
+|---|---|
+| `host key not in known_hosts` | Never connected from this machine. SSH to it once and check the fingerprint, or re-run with `--accept-new`. |
+| `host key CHANGED` | The fingerprint differs from `known_hosts`: usually a rebuilt droplet, but possibly an attacker. Verify it out of band, then `ssh-keygen -R <host>` and retry. The script never accepts a changed key, even with `--accept-new`. |
+| `login refused` | Wrong user, or no usable key or agent identity. |
+| `unreachable` | Timeout, connection refused, or the name doesn't resolve. |
+
+`--accept-new` sets `StrictHostKeyChecking=accept-new`: unknown hosts are trusted on first connect and written to `~/.ssh/known_hosts`. That is trust on first use, so only use it for hosts you expect to be yours, such as a list from `doctl`.
+
 **Requirements and safety.** The remote user must be able to read the configs above and run `docker`, `nginx -T` and `psql` where present (normally `root`). The script only reads: it never changes a host and never prints the Zabbix PSK, only its length. Everything except the SSH key exchange and the optional `--tls` probe comes from one SSH session per host. The script has no automated tests. It was run against a native Ubuntu 22.04 host; the Docker/Caddy and `--tls` paths were checked only with canned output, so if a result looks wrong, read the probe at the top of [scripts/pqc-host-check.sh](../scripts/pqc-host-check.sh).
 
 Example output for a native Ubuntu 22.04 host:
