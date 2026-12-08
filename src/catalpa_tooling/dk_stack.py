@@ -94,8 +94,12 @@ def compose_yml_build(
     env_add: dict[str, str] | None = None,
     services: tuple[str, ...] | None = None,
     compose_file: str | None = None,
+    every_service: bool = False,
 ) -> int:
     """Run ``docker compose -f compose.yml build`` from repo root.
+
+    ``every_service`` builds every service that has a ``build:``, not only the three stack roles,
+    so a following ``up`` has nothing left to build and can run with ``--no-build`` (vk-2626).
 
     ``compose_file`` defaults to the production compose file. Local environments pass their own
     (``info.yaml`` ``compose_file``) so ``dk dev up`` builds the images it is about to run.
@@ -108,7 +112,9 @@ def compose_yml_build(
     """
     from catalpa_tooling.stale_stack import write_label_override
 
-    names = services if services else stack_build_services(config)
+    names: tuple[str, ...] = ()
+    if not every_service:
+        names = services if services else stack_build_services(config)
     compose_file = compose_file or config.compose_prod
     label_override = write_label_override(config, compose_file, env_add)
     cmd = [
