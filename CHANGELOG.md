@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.0.0b7
+
 - **Docker's `ssh://` connections to a deploy host share one SSH connection (vk-2628).** Docker and compose
   run `ssh … docker system dial-stdio` once per API connection, and stock sshd's `MaxStartups 10:30:100`
   dropped one of them mid-`dk wipe` on an Ubuntu VM. A `dk <env>` command with an `ssh://` `docker_host` now
