@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+## 2.0.0
+
+Tooling 2.0 makes `dk <env> …` mean the same thing on every runtime: Docker Compose on Ubuntu and rootless
+Podman quadlets on Fedora CoreOS. The code is exactly `2.0.0b7` (only docs changed since). This is the
+summary; the `2.0.0b1` to `2.0.0b7` sections below list every change. A project moves to 2.0 with
+[docs/UPGRADING_2.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/main/docs/UPGRADING_2.md).
+
+**Breaking: what a project changes**
+
+- `info.yaml` says which envs back up (`backups: [db, files]`) and which restore (`restore_from:`); having the
+  credentials no longer decides.
+- Compose verbs go through `dk <env> compose …`. `dk <env> up -d`, `config` and `down` no longer reach compose
+  implicitly; a bare `dk <env>` brings the env up to date on every runtime.
+- Pin the tooling, and regenerate the editor and agent files. The Spaces write key dk creates is per env.
+
+**What's new**
+
+- **Fedora CoreOS hosts** (`runtime: quadlet`). `render`, `check`, `diff` and `apply` are plain env verbs, and
+  `host create`, `provision` and `destroy` build and remove a DigitalOcean host: droplet, data volume, cloud
+  firewall, DNS and Ignition. Also `auto_update`, and the Zabbix agent turned on for a running host.
+- **One set of commands on both runtimes.** `ps`, `logs`, `exec`, `manage`, `start`/`stop`/`restart`, `db`,
+  `files`, `fetch`, `transfer`, `restore` and `secrets` are written once over a compose and a quadlet backend.
+- **Compose hosts can be rendered too** (`render: true`): env files, backup units, storage and the Zabbix agent
+  as committed files applied by `apply`. The rendered agent no longer runs as root (#144).
+- **Backups, restore and moving a prod.** pgBackRest and restic as env settings; `dk <env> restore` for the
+  database and media; restore-only envs (`restore_from`, read keys, #204); `host create --no-start` and
+  `--no-dns`, `host --sync-dns` and `dns_origins` to pre-build a host and flip DNS (#246, #248); `PGBR_START_FAST`
+  (#250).
+- **Secrets as files, not environment variables** (#149). Compose `secrets:` become file mounts (Podman secrets
+  on quadlet); pgBackRest, restic and the Zabbix PSK read files; `x-dk-optional` marks the optional ones.
+- **Releasing.** Pre-releases such as `2.0.0b1` are tagged from a branch; `release.sh` and
+  `finalize-changelog.sh` take PEP 440 versions.
+- Fixes closed with 2.0: #69, #152, #161, #166, #185, #208, #209, #211, #212, #213, #243, #245, #246, #248,
+  #250, #269, #272.
+
+**Used in practice.** catalpa_bero's prod has run on a rendered Fedora CoreOS host since 2026-12-09 (moved from
+Ubuntu compose in about 12 minutes of downtime). catalpa-site and catalpa_bero staging run as rendered hosts,
+swlt_ws2 runs over compose, and Partisipa's branch ran on two test servers.
+
+**Known limits.** A host built with `--no-start` can start `db` through its backup timer (#330); `restore`'s
+`latest` media snapshot can skip a newer one made under another host name (#245); `start django` does not
+re-run a failed `collectstatic` (#331). Not in 2.0: several envs on one server (#292, #307) and Zabbix PSK
+enforcement (#305). Passive Zabbix checks through the cloud firewall are untested.
+
 ## 2.0.0b7
 
 - **Docker's `ssh://` connections to a deploy host share one SSH connection (vk-2628).** Docker and compose
