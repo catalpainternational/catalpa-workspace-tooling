@@ -18,6 +18,7 @@ from catalpa_tooling.site_origin import (
     domain_env_from_origins,
     hostnames_from_origins,
     normalize_site_origin_entry,
+    parse_dns_origins_from_info,
     parse_redirect_origins_from_info,
     parse_site_origin_entries,
     parse_site_origins_from_info,
@@ -132,6 +133,44 @@ def test_dns_hostnames_dedupe_overlap() -> None:
         "www.example.org",
         "example.com",
     ]
+
+
+def test_dns_origins_parse_list_string_and_nested() -> None:
+    assert parse_dns_origins_from_info({"dns_origins": ["a.example.test", "https://b.example.test/x"]}) == [
+        "https://a.example.test",
+        "https://b.example.test",
+    ]
+    assert parse_dns_origins_from_info({"dns_origins": "a.example.test, b.example.test c.example.test"}) == [
+        "https://a.example.test",
+        "https://b.example.test",
+        "https://c.example.test",
+    ]
+    assert parse_dns_origins_from_info({"env": {"dns_origins": "n.example.test"}}) == ["https://n.example.test"]
+    assert parse_dns_origins_from_info({"dns_origins": "t.example.test", "env": {"dns_origins": "n.example.test"}}) == [
+        "https://t.example.test"
+    ]
+    assert parse_dns_origins_from_info({}) == []
+    with pytest.raises(ValueError, match="dns_origins"):
+        parse_dns_origins_from_info({"dns_origins": 42})
+
+
+def test_dns_hostnames_include_dns_origins_deduped() -> None:
+    info = {
+        "site_origin": "https://example.org",
+        "redirect_origins": ["www.example.org"],
+        "dns_origins": "admin.example.org, example.org, stats.example.org",
+    }
+    assert dns_hostnames_from_info(info) == [
+        "example.org",
+        "www.example.org",
+        "admin.example.org",
+        "stats.example.org",
+    ]
+
+
+def test_dns_origins_stay_out_of_domain_and_caddy() -> None:
+    info = {"site_origin": "https://example.org", "dns_origins": ["admin.example.org"]}
+    assert domain_env_from_origins(parse_site_origins_from_info(info)) == "example.org"
 
 
 def test_invalid_type_raises() -> None:
@@ -349,7 +388,7 @@ def test_remote_env_dry_run_with_empty_site_origin_refuses(
         env_command=None,
         dry_run=True,
         tag=None,
-        implicit_compose_argv=["up", "-d"],
+        implicit_compose_argv=[],  # a bare `dk staging`: up -d
     )
     assert handle_env_command(ns, minimal_project) == 1
     err = capsys.readouterr().err
@@ -366,3 +405,60 @@ def test_remote_env_site_origin_error_helper(minimal_project) -> None:
         is None
     )
     assert remote_env_site_origin_error({"site_origin": ""}, minimal_project, "local") is None
+
+
+@pytest.mark.parametrize(
+    "compose_argv,probes",
+    [(["config"], False), (["config", "--services"], False), (["ps"], True)],
+)
+def test_compose_config_never_probes_the_server(
+    minimal_project, monkeypatch: pytest.MonkeyPatch, compose_argv: list[str], probes: bool
+) -> None:
+    """vk-2633: `dk staging compose config` reached a real staging server (port 22, retried).
+
+    Rendering the merged compose file needs no connection, so the host key is not registered.
+    """
+    import argparse
+
+    from catalpa_tooling import env_handlers
+
+    _write_info(
+        minimal_project,
+        "local",
+        "docker_host: ssh://deploy@203.0.113.5\nsite_origin: app.example.org\n",
+    )
+    seen: list[bool] = []
+
+    def fake_load(*_a, **kwargs):
+        seen.append(kwargs.get("register_host_key", True))
+        return None  # stop right after the load
+
+    monkeypatch.setattr(env_handlers, "load_managed_deploy_context", fake_load)
+    ns = argparse.Namespace(
+        env_name="local", env_command="compose", dry_run=False, tag=None, compose_argv=compose_argv
+    )
+    assert env_handlers.handle_env_command(ns, minimal_project) == 1
+    assert seen == [probes]
+
+
+@pytest.mark.parametrize("register_host_key", [True, False])
+def test_only_callers_that_connect_share_docker_ssh(minimal_project, register_host_key: bool) -> None:
+    """vk-2628: a deploy shares one SSH connection; render (register_host_key=False) never connects."""
+    _write_info(
+        minimal_project,
+        "local",
+        "docker_host: ssh://deploy@203.0.113.5\nsite_origin: app.example.org\n",
+    )
+    with (
+        patch(
+            "catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host",
+            return_value=0,
+        ),
+        patch("catalpa_tooling.ssh_reuse.share_docker_ssh_connections") as share,
+    ):
+        ctx = load_managed_deploy_context(minimal_project, "local", register_host_key=register_host_key)
+    assert ctx is not None
+    if register_host_key:
+        share.assert_called_once_with("ssh://deploy@203.0.113.5")
+    else:
+        share.assert_not_called()

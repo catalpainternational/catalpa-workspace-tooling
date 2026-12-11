@@ -147,6 +147,8 @@ as collected static files, don't need seeding; ignore their lines.
   undo. It removes:
   - every volume the compose file declares, `external:` ones included (Compose never deletes
     `postgres_data`, `django_media`, `caddy_data`, `postgres_conf` or `pgbackrest_conf` itself);
+  - every `ops.restic.data_volumes` and `worktree.seed_volumes` volume, as `<project>_<key>`
+    (whether or not the compose file marks it `external:`);
   - any other volume Docker labels with the project, such as one whose key has since been
     renamed;
   - the images the stack built: `<project>-<service>` for each service with `build:` and no

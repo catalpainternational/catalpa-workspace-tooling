@@ -690,7 +690,7 @@ def _wipe_recording_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
 
     monkeypatch.setattr("catalpa_tooling.worktree._compose", fake_compose)
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
     return config, compose_calls, removed
 
 
@@ -745,7 +745,7 @@ def test_worktree_remove_wipe_attempts_every_volume_and_keeps_the_checkout(
         "catalpa_tooling.worktree._compose",
         lambda *a, **k: subprocess.CompletedProcess(list(a), 0),
     )
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
 
     wt = tmp_path / ".worktrees" / "ds_180"
     assert worktree_remove(config, slug="ds_180", wipe=True, yes=True) != 0
@@ -819,7 +819,7 @@ def _wipe_image_repo(
             return subprocess.CompletedProcess(list(cmd), rc, stdout="", stderr=image_rm_stderr)
         return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
 
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
     return config, compose_calls, image_rms, tag
 
 
@@ -1024,7 +1024,7 @@ def _wipe_repo_with_compose(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Raw-YAML path: the test must not depend on a Docker CLI being installed.
     monkeypatch.setattr("catalpa_tooling.worktree.load_compose_config", lambda *a, **k: None)
     monkeypatch.setattr("catalpa_tooling.worktree._compose", fake_compose)
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
     return config, project, compose_calls, removed
 
 
@@ -1102,7 +1102,7 @@ def test_worktree_remove_wipe_does_not_keep_the_checkout_for_a_stuck_image(
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="image is being used")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
 
     assert worktree_remove(config, slug="ds_180", wipe=True, yes=True) == 0
     assert not (tmp_path / ".worktrees" / "ds_180").exists()
@@ -1752,7 +1752,7 @@ def _record_volume_docker(
         rc = 0 if cmd[:3] == ["docker", "volume", "create"] else 1
         return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
 
-    monkeypatch.setattr("catalpa_tooling.pgbackrest_volume_config.run_cmd", fake_run)
+    monkeypatch.setattr("catalpa_tooling.stack_volumes.run_cmd", fake_run)
     return docker_cmds, stack_ensures
 
 
@@ -1963,6 +1963,73 @@ def test_worktree_create_records_base_ref_and_commit(
     assert rel is not None
     assert rel.base_ref == "release-x"
     assert rel.base_commit == _rev_parse(tmp_path, "release-x")
+
+
+def _plain_git_worktree(main: Path, name: str, branch: str) -> Path:
+    """A checkout under ``.worktrees/`` made with plain git (no dk overlay), e.g. an agent's."""
+    path = main / ".worktrees" / name
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", branch, str(path)], cwd=main, check=True
+    )
+    subprocess.run(
+        ["git", "commit", "-q", "--allow-empty", "-m", "on branch"], cwd=path, check=True
+    )
+    return path
+
+
+def test_worktree_create_from_a_plain_git_worktree_lands_under_main(
+    tmp_path: Path, isolated_tooling: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "catalpa_tooling.worktree._compose",
+        lambda *a, **k: subprocess.CompletedProcess(list(a), 0),
+    )
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    git_init_commit(tmp_path)
+    agent = _plain_git_worktree(tmp_path, "agent", "chore/agent")
+    config = load_project_config(agent)
+
+    assert worktree_create(config, slug="s", dry_run=False, seed=False) == 0
+
+    assert not (agent / ".worktrees" / "s").exists()  # not nested
+    overlay = load_worktree_overlay(tmp_path / ".worktrees" / "s")
+    assert overlay is not None
+    assert overlay.base_ref == "chore/agent"  # the branch the agent checkout is on
+    assert overlay.base_commit == _rev_parse(agent, "HEAD")
+
+    from catalpa_tooling.worktree import worktree_remove
+
+    assert worktree_remove(config, slug="s", yes=True) == 0
+    assert not (tmp_path / ".worktrees" / "s").exists()
+
+
+def test_worktree_remove_finds_one_nested_by_an_older_create(
+    tmp_path: Path, isolated_tooling: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "catalpa_tooling.worktree._compose",
+        lambda *a, **k: subprocess.CompletedProcess(list(a), 0),
+    )
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    git_init_commit(tmp_path)
+    agent = _plain_git_worktree(tmp_path, "agent", "chore/agent")
+    config = load_project_config(agent)
+    import catalpa_tooling.worktree as wt_mod
+
+    real_parent = wt_mod.resolve_parent_repo_root
+    # Before 2.0, create used the current checkout as the parent.
+    monkeypatch.setattr(wt_mod, "resolve_parent_repo_root", lambda c: c.repo_root.resolve())
+    assert worktree_create(config, slug="old", dry_run=False, seed=False) == 0
+    nested = agent / ".worktrees" / "old"
+    assert nested.is_dir()
+    monkeypatch.setattr(wt_mod, "resolve_parent_repo_root", real_parent)
+
+    from catalpa_tooling.worktree import worktree_remove
+
+    assert worktree_remove(config, slug="old", yes=True) == 0
+    assert not nested.exists()
 
 
 def test_worktree_create_detached_base_records_commit_only(

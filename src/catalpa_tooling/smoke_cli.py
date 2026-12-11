@@ -99,6 +99,10 @@ def _prepare_compose_up(
     When ``lean_ci`` is true, build only ``db`` / web / ``node`` on the env compose file
     (no caddy/metabase/full stack build).
     """
+    from catalpa_tooling.pgbackrest_env import optin_preflight
+
+    if optin_preflight(ctx.config, compose_file or ctx.compose_file, env_add, what=f"dk smoke {ctx.env_name}") != 0:
+        return 1
     rc = _ensure_stack_volumes(
         ctx.config,
         ctx.env_name,

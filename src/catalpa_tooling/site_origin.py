@@ -156,12 +156,48 @@ def parse_redirect_origins_from_info(info: dict) -> list[str]:
     return []
 
 
+def _dns_origins_value(value: object) -> list[str]:
+    if value is None or value is False:
+        return []
+    if isinstance(value, str):
+        tokens = split_env_host_tokens(value)
+    elif isinstance(value, list):
+        tokens = [t for item in value for t in split_env_host_tokens(item)]
+    else:
+        raise ValueError(
+            "dns_origins must be a string (comma/space separated) or YAML list of "
+            f"hostnames/URLs (got {type(value).__name__})"
+        )
+    return [normalize_site_origin_entry(t) for t in tokens]
+
+
+def parse_dns_origins_from_info(info: dict) -> list[str]:
+    """Return normalized origins from ``dns_origins`` in ``info.yaml``.
+
+    ``dns_origins`` lists extra names dk keeps DNS A records for (create, verify, remove on
+    ``host destroy``) that the stack serves through its own env origins rather than
+    ``site_origin``. It is only about DNS: it adds nothing to ``DOMAIN`` or to Caddy's site
+    addresses. A string may be comma- or space-separated. Nested ``env.dns_origins`` is used
+    only when the top-level field is empty.
+    """
+    origins = _dns_origins_value(info.get("dns_origins"))
+    if origins:
+        return origins
+    env_block = info.get("env")
+    if isinstance(env_block, dict):
+        return _dns_origins_value(env_block.get("dns_origins"))
+    return []
+
+
 def dns_hostnames_from_info(info: dict) -> list[str]:
-    """Hostnames for DNS verify/sync: ``site_origin`` then ``redirect_origins`` (unique)."""
+    """Hostnames for DNS verify/sync: ``site_origin``, ``redirect_origins``, then
+    ``dns_origins`` (unique)."""
     seen: set[str] = set()
     hosts: list[str] = []
-    for origin in parse_site_origins_from_info(info) + parse_redirect_origins_from_info(
-        info
+    for origin in (
+        parse_site_origins_from_info(info)
+        + parse_redirect_origins_from_info(info)
+        + parse_dns_origins_from_info(info)
     ):
         for host in hostnames_from_origins([origin]):
             if host not in seen:

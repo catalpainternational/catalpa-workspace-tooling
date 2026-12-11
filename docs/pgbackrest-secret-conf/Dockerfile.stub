@@ -1,0 +1,10 @@
+# A stand-in for the Bero `db` image, for dk's local one-off test (test-dk-one-offs.sh): the official
+# postgres image, pgBackRest from its PGDG packages, and the reference helper. NOT the real image
+# (Bero slice 6 owns that); it only gives dk's one-offs something with the helper to run against.
+FROM postgres:18
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends pgbackrest ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /etc/pgbackrest/conf.d && chown postgres /etc/pgbackrest/conf.d
+COPY pgbackrest-secret-conf /usr/local/bin/pgbackrest-secret-conf
+RUN chmod 0755 /usr/local/bin/pgbackrest-secret-conf

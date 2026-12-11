@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from catalpa_tooling.cli.dk_argv import normalize_dk_env_argv as _normalize_dk_env_argv
@@ -120,21 +121,31 @@ def _ensure_local_stack_images_built(
     *,
     use_prepulled_registry: bool,
     compose_file: str | None = None,
+    every_service: bool = False,
 ) -> int:
     """When not using pinned pre-pulled images, ``docker compose build`` stack images before volume init.
 
     ``compose_file`` is the environment's compose file; without it the production one is built.
+    ``every_service`` builds every service with a ``build:``, not only the stack roles, for an
+    ``up`` that follows with ``--no-build``. Those images are the ones that run, so they are built
+    from the same environment as that ``up``, without placeholders: an unset origin must not be
+    baked in as ``https://build.example`` (vk-2626). The ``up`` would fail on anything it needs.
     """
     if use_prepulled_registry:
         return 0
-    # Image builds interpolate the whole compose file but do not bake runtime
-    # secrets into images. Supply placeholders so required-but-unset runtime vars
-    # (e.g. DJANGO_SECRET_KEY / POSTGRES_PASSWORD with no compose default) do not
-    # fail interpolation during the implicit pre-`up` build.
     build_env = dict(env_add)
-    _apply_build_placeholders(build_env, config.stack.build_placeholders)
+    if not every_service:
+        # Image builds interpolate the whole compose file but do not bake runtime
+        # secrets into images. Supply placeholders so required-but-unset runtime vars
+        # (e.g. DJANGO_SECRET_KEY / POSTGRES_PASSWORD with no compose default) do not
+        # fail interpolation during the implicit pre-`up` build.
+        _apply_build_placeholders(build_env, config.stack.build_placeholders)
     return compose_yml_build(
-        config, env_add=build_env, services=None, compose_file=compose_file
+        config,
+        env_add=build_env,
+        services=None,
+        compose_file=compose_file,
+        every_service=every_service,
     )
 
 
@@ -205,6 +216,7 @@ def _dry_run_exits_before_compose_env(peek: list[str]) -> bool:
         "storage",
         "trust-caddy-cert",
         "pull_media",
+        "restore",
         "zabbix",
     ):
         return False
@@ -213,14 +225,26 @@ def _dry_run_exits_before_compose_env(peek: list[str]) -> bool:
     return True
 
 
-def _confirm_deploy_wipe(env_name: str, site_origin: str, docker_host: str) -> bool:
-    """Interactive guard: user must type the environment name."""
+def _confirm_deploy_wipe(
+    env_name: str,
+    site_origin: str,
+    docker_host: str,
+    volumes: Sequence[str] = (),
+) -> bool:
+    """Interactive guard: user must type the environment name.
+
+    ``volumes`` are the Docker volumes the wipe removes (PostgreSQL data and every
+    ``ops.restic.data_volumes`` entry); they are named so the prompt matches what is deleted.
+    """
     print(
         "WARNING: This will run `docker compose down -v` on the deployment host, then remove "
-        "external volumes for PostgreSQL data and Django media (database + uploads). "
+        "external volumes for PostgreSQL data, Django media and any other ops.restic.data_volumes "
+        "(database + uploads). "
         "Other external volumes (caddy_data, postgres_conf, pgbackrest_conf) are not removed.",
         file=sys.stderr,
     )
+    if volumes:
+        print(f"  Volumes removed: {', '.join(volumes)}", file=sys.stderr)
     print(f"  Environment: {env_name}", file=sys.stderr)
     print(f"  Site origin: {site_origin or '(none)'}", file=sys.stderr)
     print(f"  DOCKER_HOST: {docker_host or '(default local socket)'}", file=sys.stderr)

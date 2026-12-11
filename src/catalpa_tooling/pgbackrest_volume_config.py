@@ -8,15 +8,21 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
+from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.config import DEFAULT_PGBR_PG1_PATH, ProjectConfig
-from catalpa_tooling.run_cmd import format_shell_command, run as run_cmd
-from catalpa_tooling.storage_config import CADDY_DATA_VOLUME_KEY
-from catalpa_tooling.systemd_remote_install import parse_docker_host_to_ssh_target
+from catalpa_tooling.pgbackrest_oneoff import PgbackrestHelperMissing
+from catalpa_tooling.run_cmd import run as run_cmd
+from catalpa_tooling.stack_volumes import (
+    _compose_project_name,
+    _docker_env_for_remote,
+    _ensure_volume,
+    postgres_data_volume_name,
+    volume_names,
+)
 
 # PG 18+ data directory when compose mounts ``pgdata:/var/lib/postgresql`` (not …/data).
 _PG18_PGDATA_RE = re.compile(r"^/var/lib/postgresql/\d+/")
@@ -29,6 +35,10 @@ _DOCKER_CLI_FAILURE_RC = 125
 
 class PgbackrestProbeUnavailable(RuntimeError):
     """A pgBackRest volume probe could not run, so its result says nothing about the volume."""
+
+
+#: What the helper check can raise: the image has none, or the check could not run.
+HELPER_CHECK_ERRORS = (PgbackrestHelperMissing, PgbackrestProbeUnavailable)
 
 
 def _raise_if_probe_unavailable(
@@ -220,10 +230,126 @@ def read_managed_pgbackrest_repo_settings(
     return _parse_pgbackrest_managed_ini(r.stdout or "")
 
 
+OPTED_IN_NO_VOLUME_NOTE = (
+    "not used: this project's pgBackRest S3 key and secret are compose secrets (files), and "
+    "one-off containers get them through pgbackrest-secret-conf (#149)"
+)
+
+OPTED_IN_READ_NOTE = (
+    "not used: this project's compose mounts no conf volume (its pgBackRest S3 key and secret are "
+    "compose secrets, #149), so the read settings (PGBR_S3_READ_*) are passed to the restore "
+    "one-off as PGBACKREST_* variables, not through a conf volume"
+)
+
+
+def conf_volume_note(env: dict[str, str]) -> str:
+    return OPTED_IN_READ_NOTE if oneoff.uses_read_variables(env) else OPTED_IN_NO_VOLUME_NOTE
+
+
+#: (compose file, db service, DOCKER_HOST) whose helper already answered ``--version`` in this process.
+_HELPER_CHECKED: set[tuple[str, str, str]] = set()
+
+
+def _db_service(config: ProjectConfig | None) -> str:
+    return config.stack_service("db") if config is not None and config.has_stack else "db"
+
+
+def _compose_f_args(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None,
+    dk_env_name: str | None,
+    write_overrides: bool = True,
+) -> list[str]:
+    """``-f`` arguments for a one-off of the db service. ``write_overrides=False`` (a dry run)
+    gives the plain compose file and writes nothing: the dc-backup TLS override is a file dk writes."""
+    from catalpa_tooling.dc_backup.hosts import compose_dash_f_args
+
+    if not compose_file:
+        raise PgbackrestProbeUnavailable(
+            "pgBackRest: this one-off needs the compose file to run through pgbackrest-secret-conf"
+        )
+    if not write_overrides:
+        return ["-f", compose_file]
+    return compose_dash_f_args(
+        compose_file, env, config=config, env_name=dk_env_name, compose_verb="run"
+    )
+
+
+def require_pgbackrest_helper(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None = None,
+    dk_env_name: str | None = None,
+) -> None:
+    """Stop unless the db service's image has the ``pgbackrest-secret-conf`` helper.
+
+    Runs ``docker compose run --rm --no-deps -T --user root --entrypoint pgbackrest-secret-conf
+    <db service> --version`` (the container the one-off will use, same ``-f`` files) and expects the
+    contract version. ``PgbackrestHelperMissing``: the image has none (exit 126/127, or other
+    output). ``PgbackrestProbeUnavailable``: the check could not run (unreachable daemon or ssh host,
+    an image that is not there or cannot be pulled, anything else): never reported as missing.
+    """
+    service = _db_service(config)
+    f_args = _compose_f_args(
+        env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+    )
+    host = (env.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
+    key = (str(compose_file), service, host)
+    if key in _HELPER_CHECKED:
+        return
+    r = run_cmd(
+        oneoff.compose_version_argv(f_args, service),
+        env={**os.environ, **env},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        print_cmd=False,
+    )
+    where = f"the image of the `{service}` service"
+    verdict = oneoff.classify_version_check(r.returncode, r.stdout, r.stderr)
+    if verdict == "missing":
+        raise PgbackrestHelperMissing(oneoff.missing_helper_message(where))
+    if verdict == "error":
+        raise PgbackrestProbeUnavailable(
+            oneoff.check_failed_message(where, r.returncode, r.stderr)
+        )
+    _HELPER_CHECKED.add(key)
+
+
+def compose_helper_run(
+    env: dict[str, str],
+    *,
+    compose_file: str | None,
+    config: ProjectConfig | None,
+    dk_env_name: str | None,
+    command: list[str],
+    **run_kwargs,
+) -> subprocess.CompletedProcess:
+    """Run ``command`` (``["pgbackrest", …]``) in a one-off of the db service through the helper.
+
+    ``docker compose run --rm --no-deps -T --user root --entrypoint pgbackrest-secret-conf db …``:
+    the container has the service's own secrets, ``PGBACKREST_*`` environment, PGDATA volume and
+    network, and no conf volume. ``run_kwargs`` go to ``subprocess.run``.
+    """
+    argv = oneoff.compose_run_argv(
+        _compose_f_args(env, compose_file=compose_file, config=config, dk_env_name=dk_env_name),
+        _db_service(config),
+        oneoff.env_file_flags(env),
+        command,
+    )
+    return run_cmd(argv, env={**os.environ, **env}, stdin=subprocess.DEVNULL, **run_kwargs)
+
+
 def describe_pgbackrest_conf_status(
     env: dict[str, str], *, config: ProjectConfig | None = None
 ) -> str:
     """Human-readable volume config vs credentials (for ``db restore --dry-run``)."""
+    if oneoff.conf_volume_unused(env):
+        return conf_volume_note(env)
     expected = expected_pgbackrest_repo_settings(env, config=config)
     if expected is None:
         mode = resolve_mode(env)
@@ -269,19 +395,6 @@ def _env_yn(env: dict[str, str], key: str, *, default: bool) -> str:
     if low in ("n", "no", "0", "false", "off"):
         return "n"
     return "y" if default else "n"
-
-
-def _compose_project_name(env: dict[str, str], config: ProjectConfig | None) -> str:
-    project = (env.get("COMPOSE_PROJECT_NAME") or "").strip()
-    if project:
-        return project
-    if config is None:
-        from catalpa_tooling.config import ProjectConfigError
-
-        raise ProjectConfigError(
-            "COMPOSE_PROJECT_NAME is unset; pass ProjectConfig or set COMPOSE_PROJECT_NAME in env"
-        )
-    return config.stack.compose_project_default
 
 
 def set_db_image_from_compose(
@@ -343,111 +456,6 @@ def _fallback_db_registry(config: ProjectConfig) -> str:
             "naming the db image when docker/images.yaml has no registry and "
             "STACK_IMAGE_REGISTRY / Postgres_IMAGE are unset"
         ),
-    )
-
-
-def volume_names(env: dict[str, str], *, config: ProjectConfig | None = None) -> tuple[str, str]:
-    """Docker volume names for postgres_conf and pgbackrest_conf (same as compose.yml ``name:``)."""
-    project = _compose_project_name(env, config)
-    return (f"{project}_postgres_conf", f"{project}_pgbackrest_conf")
-
-
-def _postgres_data_volume_key(config: ProjectConfig | None) -> str:
-    if config is not None:
-        return config.ops.pgbackrest.data_volume
-    return "postgres_data"
-
-
-def postgres_data_volume_name(env: dict[str, str], *, config: ProjectConfig | None = None) -> str:
-    """Docker volume name for the compose PGDATA volume (``{project}_{data_volume}``)."""
-    project = _compose_project_name(env, config)
-    return f"{project}_{_postgres_data_volume_key(config)}"
-
-
-def django_media_volume_name(env: dict[str, str], *, config: ProjectConfig | None = None) -> str:
-    """Docker volume name for the restic backup target (``{project}_{ops.restic.data_volume}``)."""
-    from catalpa_tooling.restic_files import restic_data_volume_key
-
-    project = _compose_project_name(env, config)
-    vol_key = restic_data_volume_key(config)
-    return f"{project}_{vol_key}"
-
-
-def caddy_data_volume_name(env: dict[str, str], *, config: ProjectConfig | None = None) -> str:
-    """Docker volume name for ``caddy_data`` (same as compose.yml ``name:``)."""
-    project = _compose_project_name(env, config)
-    return f"{project}_caddy_data"
-
-
-def stack_volume_docker_name(
-    env: dict[str, str],
-    volume_key: str,
-    *,
-    config: ProjectConfig | None = None,
-) -> str:
-    """Docker volume name for a bindable compose volume key."""
-    if config is not None:
-        if volume_key == config.ops.pgbackrest.data_volume:
-            return postgres_data_volume_name(env, config=config)
-        if volume_key == config.ops.restic.data_volume:
-            return django_media_volume_name(env, config=config)
-    if volume_key == CADDY_DATA_VOLUME_KEY:
-        return caddy_data_volume_name(env, config=config)
-    if volume_key == "postgres_data":
-        return postgres_data_volume_name(env, config=config)
-    if volume_key == "django_media":
-        return django_media_volume_name(env, config=config)
-    project = _compose_project_name(env, config)
-    return f"{project}_{volume_key}"
-
-
-_COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
-_COMPOSE_VOLUME_LABEL = "com.docker.compose.volume"
-
-
-def _compose_volume_create_label_args(
-    compose_project: str,
-    compose_volume_key: str,
-) -> list[str]:
-    """Docker CLI args so Compose recognizes a pre-created named volume as its own."""
-    project = compose_project.strip()
-    key = compose_volume_key.strip()
-    if not project or not key:
-        return []
-    return [
-        "--label",
-        f"{_COMPOSE_PROJECT_LABEL}={project}",
-        "--label",
-        f"{_COMPOSE_VOLUME_LABEL}={key}",
-    ]
-
-
-def _stack_volumes_with_compose_keys(
-    env: dict[str, str], *, config: ProjectConfig | None = None
-) -> tuple[tuple[str, str], ...]:
-    """``(docker_volume_name, compose_volume_key)`` pairs for stack volume ensure."""
-    pg_conf, pgb_conf = volume_names(env, config=config)
-    pg_data_key = _postgres_data_volume_key(config)
-    media_key = config.ops.restic.data_volume if config else "django_media"
-    return (
-        (postgres_data_volume_name(env, config=config), pg_data_key),
-        (django_media_volume_name(env, config=config), media_key),
-        (caddy_data_volume_name(env, config=config), CADDY_DATA_VOLUME_KEY),
-        (pg_conf, "postgres_conf"),
-        (pgb_conf, "pgbackrest_conf"),
-    )
-
-
-def _db_volumes_with_compose_keys(
-    env: dict[str, str], *, config: ProjectConfig | None = None
-) -> tuple[tuple[str, str], ...]:
-    """``(docker_volume_name, compose_volume_key)`` for volumes mounted by ``db``."""
-    pg_conf, pgb_conf = volume_names(env, config=config)
-    pg_data_key = _postgres_data_volume_key(config)
-    return (
-        (postgres_data_volume_name(env, config=config), pg_data_key),
-        (pg_conf, "postgres_conf"),
-        (pgb_conf, "pgbackrest_conf"),
     )
 
 
@@ -614,6 +622,8 @@ def render_pgbackrest_ini(
     lines.append(f"repo1-bundle={_env_yn(env, 'PGBR_REPO1_BUNDLE', default=True)}")
     lines.append(f"repo1-block={_env_yn(env, 'PGBR_REPO1_BLOCK', default=True)}")
     lines.append(f"process-max={_env_str(env, 'PGBR_PROCESS_MAX', '2')}")
+    if _env_yn(env, "PGBR_START_FAST", default=False) == "y":  # only when asked for (#250)
+        lines.append("start-fast=y")
     lines.append(f"archive-async={_env_yn(env, 'PGBR_ARCHIVE_ASYNC', default=True)}")
     lines.append(
         f"repo1-retention-full-type={_env_str(env, 'PGBR_REPO1_RETENTION_FULL_TYPE', 'time')}"
@@ -671,478 +681,6 @@ def conflict_error_message(env: dict[str, str]) -> str | None:
     )
 
 
-def _volume_bind_host_path(inspect_entry: dict) -> str | None:
-    """Host path when the volume uses local driver bind opts; else ``None``."""
-    opts = inspect_entry.get("Options")
-    if not isinstance(opts, dict):
-        return None
-    if str(opts.get("o") or "").strip().lower() != "bind":
-        return None
-    device = str(opts.get("device") or "").strip()
-    if not device:
-        return None
-    return device.rstrip("/")
-
-
-def _ssh_target_from_docker_env(docker_env: dict[str, str]) -> str | None:
-    host = str(docker_env.get("DOCKER_HOST") or "").strip()
-    if not host:
-        return None
-    try:
-        return parse_docker_host_to_ssh_target(host)
-    except ValueError:
-        return None
-
-
-def _verify_host_path_on_deploy_host(
-    path: str,
-    docker_env: dict[str, str],
-    *,
-    create: bool = False,
-    label: str = "storage",
-) -> None:
-    """Ensure ``path`` exists (and is writable) on the machine running the Docker daemon."""
-    norm = path.rstrip("/") or "/"
-    q = shlex.quote(norm)
-    if create:
-        script = f"mkdir -p {q}"
-        ssh_target = _ssh_target_from_docker_env(docker_env)
-        if ssh_target:
-            cmd = ["ssh", ssh_target, script]
-        else:
-            cmd = ["/bin/sh", "-c", script]
-        print(f"$ {format_shell_command(cmd)}", file=sys.stderr)
-        run_cmd(cmd, check=True, print_cmd=False)
-    check_script = f"test -d {q} && test -w {q}"
-    ssh_target = _ssh_target_from_docker_env(docker_env)
-    if ssh_target:
-        cmd = ["ssh", ssh_target, check_script]
-    else:
-        cmd = ["/bin/sh", "-c", check_script]
-    print(f"$ {format_shell_command(cmd)}", file=sys.stderr)
-    r = run_cmd(cmd, check=False, print_cmd=False)
-    if r.returncode != 0:
-        if create:
-            hint = f"Host path {norm!r} is not a writable directory after mkdir."
-        else:
-            hint = (
-                f"Host path {norm!r} is missing or not writable on the deploy host. "
-                "Mount storage externally or run `dk <env> storage ensure` with a "
-                "`digitalocean` block to provision and mount a block volume."
-            )
-        print(f"{label}: {hint}", file=sys.stderr)
-        raise subprocess.CalledProcessError(r.returncode, cmd)
-
-
-def _ensure_volume(
-    name: str,
-    docker_env: dict[str, str],
-    *,
-    host_path: str | None = None,
-    create_host_path: bool = False,
-    label: str = "ensure_volumes",
-    compose_project: str | None = None,
-    compose_volume_key: str | None = None,
-    extra_create_args: Sequence[str] = (),
-) -> None:
-    """Create ``name`` if missing. ``extra_create_args`` (``--driver``, ``--opt``, ``--label``)
-    go on a plain create only; a host-bind create sets its own driver options."""
-    norm_host = (host_path or "").strip().rstrip("/") if host_path else None
-    compose_labels = _compose_volume_create_label_args(
-        compose_project or "",
-        compose_volume_key or "",
-    )
-    if norm_host:
-        _verify_host_path_on_deploy_host(
-            norm_host,
-            docker_env,
-            create=create_host_path,
-            label=label,
-        )
-
-    r = run_cmd(
-        ["docker", "volume", "inspect", name],
-        env=docker_env,
-        capture_output=True,
-        text=True,
-        check=False,
-        print_cmd=False,
-    )
-    if r.returncode == 0:
-        if norm_host:
-            try:
-                payload = json.loads(r.stdout or "[]")
-            except json.JSONDecodeError:
-                payload = []
-            if isinstance(payload, list) and payload and isinstance(payload[0], dict):
-                existing = _volume_bind_host_path(payload[0])
-                if existing is None:
-                    print(
-                        f"{label}: Docker volume {name!r} exists without a host bind mount. "
-                        "Stop the stack, back up data, `docker volume rm` the volume, "
-                        "ensure the host mount path exists, then re-run `ensure_volumes`.",
-                        file=sys.stderr,
-                    )
-                    raise subprocess.CalledProcessError(1, ["docker", "volume", "inspect", name])
-                if existing != norm_host:
-                    print(
-                        f"{label}: Docker volume {name!r} is bound to {existing!r}, "
-                        f"but info.yaml requests {norm_host!r}. "
-                        "Migrate data manually or align info.yaml with the existing bind target.",
-                        file=sys.stderr,
-                    )
-                    raise subprocess.CalledProcessError(1, ["docker", "volume", "inspect", name])
-        return
-
-    if norm_host:
-        run_cmd(
-            [
-                "docker",
-                "volume",
-                "create",
-                "--driver",
-                "local",
-                "--opt",
-                "type=none",
-                "--opt",
-                f"device={norm_host}",
-                "--opt",
-                "o=bind",
-                *compose_labels,
-                name,
-            ],
-            env=docker_env,
-            check=True,
-        )
-    else:
-        run_cmd(
-            ["docker", "volume", "create", *extra_create_args, *compose_labels, name],
-            env=docker_env,
-            check=True,
-        )
-
-
-def external_stack_volume_names(
-    env: dict[str, str], *, config: ProjectConfig | None = None
-) -> tuple[str, ...]:
-    """Named volumes declared ``external: true`` in compose.yml (must exist before ``compose up``)."""
-    pg, pgb = volume_names(env, config=config)
-    return (
-        postgres_data_volume_name(env, config=config),
-        django_media_volume_name(env, config=config),
-        caddy_data_volume_name(env, config=config),
-        pg,
-        pgb,
-    )
-
-
-def ensure_external_stack_volumes(
-    env: dict[str, str],
-    *,
-    dry_run: bool = False,
-    config: ProjectConfig | None = None,
-    volume_hosts: dict[str, str] | None = None,
-    create_host_paths: dict[str, bool] | None = None,
-) -> int:
-    """Create stack external volumes if missing (``docker volume create``). Idempotent.
-
-    Uses the same ``DOCKER_HOST`` (if any) as ``docker compose`` for this deploy.
-    ``volume_hosts`` maps compose volume keys (e.g. ``django_media``) to host mount paths
-    for local-driver bind named volumes.
-    """
-    volume_hosts = volume_hosts or {}
-    create_host_paths = create_host_paths or {}
-    volumes = _stack_volumes_with_compose_keys(env, config=config)
-    names = tuple(name for name, _ in volumes)
-    name_to_host: dict[str, str] = {}
-    name_to_create: dict[str, bool] = {}
-    name_to_key = dict(volumes)
-    for key, host_path in volume_hosts.items():
-        vol_name = stack_volume_docker_name(env, key, config=config)
-        name_to_host[vol_name] = host_path
-        name_to_create[vol_name] = bool(create_host_paths.get(key))
-
-    if dry_run:
-        parts = list(names)
-        if name_to_host:
-            bind_desc = ", ".join(
-                f"{n}→{name_to_host[n]!r}" for n in names if n in name_to_host
-            )
-            print(
-                "ensure_volumes (dry-run): would create missing volumes: "
-                + ", ".join(parts)
-                + (f"; host binds: {bind_desc}" if bind_desc else ""),
-                file=sys.stderr,
-            )
-        else:
-            print(
-                "ensure_volumes (dry-run): would create missing volumes: " + ", ".join(parts),
-                file=sys.stderr,
-            )
-        return 0
-    docker_env = _docker_env_for_remote(env)
-    compose_project = _compose_project_name(env, config)
-    for n in names:
-        try:
-            _ensure_volume(
-                n,
-                docker_env,
-                host_path=name_to_host.get(n),
-                create_host_path=name_to_create.get(n, False),
-                label="ensure_volumes",
-                compose_project=compose_project,
-                compose_volume_key=name_to_key[n],
-            )
-        except subprocess.CalledProcessError as e:
-            print(f"ensure_volumes: docker volume failed for {n!r}: {e}", file=sys.stderr)
-            return 1
-    print("ensure_volumes: ok " + ", ".join(names), file=sys.stderr)
-    return 0
-
-
-def db_compose_volume_names(
-    env: dict[str, str], *, config: ProjectConfig | None = None
-) -> tuple[str, ...]:
-    """External volumes mounted by the compose ``db`` service (PGDATA + pgBackRest conf)."""
-    pg_conf, pgb_conf = volume_names(env, config=config)
-    return (
-        postgres_data_volume_name(env, config=config),
-        pg_conf,
-        pgb_conf,
-    )
-
-
-def ensure_db_compose_volumes(
-    env: dict[str, str],
-    *,
-    config: ProjectConfig | None = None,
-    volume_hosts: dict[str, str] | None = None,
-    create_host_paths: dict[str, bool] | None = None,
-) -> int:
-    """Create external volumes the ``db`` service mounts if missing (``docker volume create``).
-
-    Idempotent. Used before ``docker compose up -d db`` when external volumes are declared in
-    compose.yml (same ``DOCKER_HOST`` as other deploy volume ops).
-    """
-    volume_hosts = volume_hosts or {}
-    create_host_paths = create_host_paths or {}
-    docker_env = _docker_env_for_remote(env)
-    pg_data_key = config.ops.pgbackrest.data_volume if config else "postgres_data"
-    compose_project = _compose_project_name(env, config)
-    for name, volume_key in _db_volumes_with_compose_keys(env, config=config):
-        host_path = None
-        create_host = False
-        if volume_key == pg_data_key:
-            host_path = volume_hosts.get(pg_data_key)
-            create_host = bool(create_host_paths.get(pg_data_key))
-        try:
-            _ensure_volume(
-                name,
-                docker_env,
-                host_path=host_path,
-                create_host_path=create_host,
-                label="ensure_db_volumes",
-                compose_project=compose_project,
-                compose_volume_key=volume_key,
-            )
-        except subprocess.CalledProcessError as e:
-            print(
-                f"ensure_db_volumes: docker volume failed for {name!r}: {e}",
-                file=sys.stderr,
-            )
-            return 1
-    return 0
-
-
-def ensure_postgres_data_volume(
-    env: dict[str, str],
-    *,
-    config: ProjectConfig | None = None,
-    volume_hosts: dict[str, str] | None = None,
-    create_host_paths: dict[str, bool] | None = None,
-) -> int:
-    """Create the stack PGDATA named volume if missing (``docker volume create``). Idempotent.
-
-    Used by ``bkp_db restore`` so ``docker compose run db`` has a mount target for PGDATA.
-    Uses the same ``DOCKER_HOST`` as ``ensure_volumes`` and other deploy volume ops.
-    """
-    volume_hosts = volume_hosts or {}
-    create_host_paths = create_host_paths or {}
-    docker_env = _docker_env_for_remote(env)
-    name = postgres_data_volume_name(env, config=config)
-    pg_data_key = config.ops.pgbackrest.data_volume if config else "postgres_data"
-    try:
-        _ensure_volume(
-            name,
-            docker_env,
-            host_path=volume_hosts.get(pg_data_key),
-            create_host_path=bool(create_host_paths.get(pg_data_key)),
-            label="pgBackRest restore",
-            compose_project=_compose_project_name(env, config),
-            compose_volume_key=pg_data_key,
-        )
-    except subprocess.CalledProcessError as e:
-        print(
-            f"pgBackRest restore: docker volume failed for {name!r}: {e}",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
-
-
-def _remove_volumes(
-    names: Sequence[str], env: dict[str, str], *, dry_run: bool = False
-) -> int:
-    """``docker volume rm`` each name; already-absent volumes count as success.
-
-    Every volume is attempted even when one fails, so the caller reports the full picture rather
-    than the first problem. One volume still in use would otherwise hide whether the rest were
-    removed — and the whole point of the wipe is to leave nothing orphaned unnoticed.
-    """
-    docker_env = _docker_env_for_remote(env)
-    failed: list[str] = []
-    for name in names:
-        if dry_run:
-            print(f"dry-run: docker volume rm {name}", file=sys.stderr)
-            continue
-        r = run_cmd(
-            ["docker", "volume", "rm", name],
-            env=docker_env,
-            capture_output=True,
-            text=True,
-            check=False,
-            print_cmd=True,
-        )
-        if r.returncode == 0:
-            print(f"wipe: removed volume {name}", file=sys.stderr)
-            continue
-        combined = ((r.stderr or "") + (r.stdout or "")).lower()
-        if "no such volume" in combined:
-            print(f"wipe: volume {name} already absent (skipped)", file=sys.stderr)
-            continue
-        print(
-            f"wipe: docker volume rm failed for {name!r}: "
-            f"{(r.stderr or r.stdout or '').strip()}",
-            file=sys.stderr,
-        )
-        failed.append(name)
-    if failed:
-        print(
-            f"wipe: {len(failed)} volume(s) could not be removed: {', '.join(failed)}",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
-
-
-def remove_wipe_data_volumes(env: dict[str, str], *, config: ProjectConfig | None = None) -> int:
-    """Remove external PGDATA and ``django_media`` volumes after ``compose down -v``.
-
-    Compose does not delete ``external:`` volumes; this finishes a destructive wipe of database
-    PGDATA and Django/Wagtail uploads. Uses the same ``DOCKER_HOST`` as other deploy volume ops.
-
-    The conf volumes are deliberately kept: the env is reusable, and ``db configure`` rewrites
-    them on the next ``up``. To destroy the whole namespace instead (an env that will never be
-    brought up again, e.g. a removed worktree), use :func:`remove_all_external_stack_volumes`.
-
-    Missing volumes (e.g. already removed) are treated as success.
-    """
-    return _remove_volumes(
-        (
-            postgres_data_volume_name(env, config=config),
-            django_media_volume_name(env, config=config),
-        ),
-        env,
-    )
-
-
-def remove_all_external_stack_volumes(
-    env: dict[str, str], *, config: ProjectConfig | None = None, dry_run: bool = False
-) -> int:
-    """Remove every ``external: true`` volume for this compose project after ``compose down -v``.
-
-    For a stack whose ``COMPOSE_PROJECT_NAME`` is being retired, the conf volumes
-    ``remove_wipe_data_volumes`` keeps are orphans too — nothing will ever mount them again.
-
-    Missing volumes (e.g. already removed) are treated as success.
-    """
-    return remove_volumes(
-        external_stack_volume_names(env, config=config), env, dry_run=dry_run
-    )
-
-
-def remove_volumes(names: Sequence[str], env: dict[str, str], *, dry_run: bool = False) -> int:
-    """``docker volume rm`` each of ``names``; absent ones are skipped. See :func:`_remove_volumes`."""
-    return _remove_volumes(names, env, dry_run=dry_run)
-
-
-def project_labelled_volume_names(env: dict[str, str], project: str) -> tuple[str, ...]:
-    """Volumes Docker labels as belonging to compose project ``project``.
-
-    Catches what the current compose file no longer declares (a volume key renamed or dropped
-    since the stack was created), which ``down -v`` leaves behind. Empty when Docker cannot be
-    asked — the caller still has the declared volumes.
-    """
-    r = run_cmd(
-        [
-            "docker",
-            "volume",
-            "ls",
-            "-q",
-            "--filter",
-            f"label=com.docker.compose.project={project}",
-        ],
-        env=_docker_env_for_remote(env),
-        capture_output=True,
-        text=True,
-        check=False,
-        print_cmd=False,
-    )
-    if r.returncode != 0:
-        return ()
-    return tuple(line.strip() for line in (r.stdout or "").splitlines() if line.strip())
-
-
-def remove_images(names: Sequence[str], env: dict[str, str], *, dry_run: bool = False) -> int:
-    """``docker image rm`` each of ``names``; absent ones are skipped, every one is attempted.
-
-    Returns non-zero when any could not be removed (typically still used by a container).
-    """
-    docker_env = _docker_env_for_remote(env)
-    failed: list[str] = []
-    for name in names:
-        if dry_run:
-            print(f"dry-run: docker image rm {name}", file=sys.stderr)
-            continue
-        r = run_cmd(
-            ["docker", "image", "rm", name],
-            env=docker_env,
-            capture_output=True,
-            text=True,
-            check=False,
-            print_cmd=True,
-        )
-        if r.returncode == 0:
-            print(f"wipe: removed image {name}", file=sys.stderr)
-            continue
-        combined = ((r.stderr or "") + (r.stdout or "")).lower()
-        if "no such image" in combined:
-            print(f"wipe: image {name} already absent (skipped)", file=sys.stderr)
-            continue
-        print(
-            f"wipe: docker image rm failed for {name!r}: {(r.stderr or r.stdout or '').strip()}",
-            file=sys.stderr,
-        )
-        failed.append(name)
-    if failed:
-        print(
-            f"wipe: {len(failed)} image(s) could not be removed: {', '.join(failed)}",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
-
-
 def _docker_run_volume_work_args(image: str, docker_env: dict[str, str]) -> list[str]:
     """One-off volume writes use the db image (often USER postgres) against root-owned named volumes."""
     return [
@@ -1150,6 +688,18 @@ def _docker_run_volume_work_args(image: str, docker_env: dict[str, str]) -> list
         "--user",
         "0",
     ]
+
+
+def _docker_run_pgbackrest_user_args() -> list[str]:
+    """Run a one-off ``pgbackrest`` as ``postgres``, not as the image's default user.
+
+    pgBackRest refuses to run as root (``ERROR: [031]: the 'stanza-create' command must not be run
+    as the root user``). An image that sets ``USER postgres`` is already fine, but one built from
+    the stock ``postgres`` image has no ``USER`` line and runs as root unless told otherwise
+    (its compose ``db`` service sets ``user: postgres`` instead). Naming the user here works for
+    both (#269).
+    """
+    return ["--user", "postgres"]
 
 
 def _docker_run_cp(
@@ -1250,13 +800,6 @@ def _docker_run_rm_other_confs(
     ).returncode
 
 
-def _docker_env_for_remote(env: dict[str, str]) -> dict[str, str]:
-    out = os.environ.copy()
-    if env.get("DOCKER_HOST"):
-        out["DOCKER_HOST"] = env["DOCKER_HOST"]
-    return out
-
-
 def stanza_from_env_for_pgbackrest(env: dict[str, str]) -> str | None:
     """Stanza name from PGBR_S3_WRITE_* or PGBR_S3_READ_* when mode is write/read."""
     mode = resolve_mode(env)
@@ -1272,8 +815,19 @@ def stanza_create_allowed(env: dict[str, str]) -> bool:
     return resolve_mode(env) == "write"
 
 
-def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
-    """Preflight for ``bkp_db configure verify``: ``pgbackrest version`` against the conf volume.
+def run_pgbackrest_verify(
+    env: dict[str, str],
+    *,
+    image: str,
+    compose_file: str | None = None,
+    config: ProjectConfig | None = None,
+    dk_env_name: str | None = None,
+) -> int:
+    """Preflight for ``db configure verify``: ``pgbackrest version`` against the conf volume.
+
+    For a project that opted in to secrets-as-files there is no volume: the one-off runs through
+    ``pgbackrest-secret-conf``, which also fails (exit 65) when a secret file is missing or empty,
+    so this proves the credentials are mounted and readable, not just that the binary starts.
 
     Online ``pgbackrest check`` requires a running PostgreSQL and must run in the ``db`` container
     (see ``run_configure_verify_online_check`` in ``pgbackrest_db``); a throwaway ``docker run``
@@ -1286,22 +840,43 @@ def run_pgbackrest_verify(env: dict[str, str], *, image: str) -> int:
     vol_pgb = volume_names(env)[1]
     mode = resolve_mode(env)
 
-    ver = run_cmd(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--entrypoint",
-            "pgbackrest",
-            "-v",
-            f"{vol_pgb}:/etc/pgbackrest/conf.d",
-            image,
-            "version",
-        ],
-        env=docker_env,
-        check=False,
-    )
+    if oneoff.uses_helper(env):
+        try:
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
+            ver = compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", "version"],
+                check=False,
+            )
+        except HELPER_CHECK_ERRORS as e:
+            log(str(e))
+            return 1
+    else:
+        # An opted-in read env has no conf volume, and `version` needs no settings.
+        volume_args = [] if oneoff.uses_read_variables(env) else ["-v", f"{vol_pgb}:/etc/pgbackrest/conf.d"]
+        ver = run_cmd(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--entrypoint",
+                "pgbackrest",
+                *volume_args,
+                image,
+                "version",
+            ],
+            env=docker_env,
+            check=False,
+        )
     if ver.returncode != 0:
+        cause = oneoff.describe_helper_exit(ver.returncode) if oneoff.uses_helper(env) else None
+        if cause:
+            log(cause)
         log("pgBackRest: pgbackrest version failed.")
         return ver.returncode
 
@@ -1356,14 +931,56 @@ def parse_pgbackrest_info_stanza_healthy(
 
 
 def pgbackrest_stanza_exists_in_repo(
-    env: dict[str, str], *, image: str, config: ProjectConfig | None = None
+    env: dict[str, str],
+    *,
+    image: str,
+    config: ProjectConfig | None = None,
+    compose_file: str | None = None,
+    dk_env_name: str | None = None,
 ) -> bool:
-    """True when ``pgbackrest info`` reports the stanza healthy (``status: ok`` in the repository)."""
+    """True when ``pgbackrest info`` reports the stanza healthy (``status: ok`` in the repository).
+
+    A project that opted in to secrets-as-files runs the probe through ``pgbackrest-secret-conf``
+    (``PgbackrestHelperMissing`` when the image has none).
+    """
     if resolve_mode(env) != "write":
         return False
     stanza = stanza_from_env_for_pgbackrest(env)
     if not stanza:
         return False
+    if oneoff.uses_helper(env):
+        require_pgbackrest_helper(
+            env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+        )
+
+        def helper_info(*options: str) -> subprocess.CompletedProcess:
+            return compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", f"--stanza={stanza}", *options, "info"],
+                capture_output=True,
+                text=True,
+                check=False,
+                print_cmd=False,
+            )
+
+        r = helper_info("--output=json")
+        cause = oneoff.describe_helper_exit(r.returncode)
+        if cause:  # the helper itself failed: its stderr names the file, never a value
+            print(f"pgBackRest: {cause}\n  {(r.stderr or '').strip()[-300:]}", file=sys.stderr)
+            return False
+        if r.returncode != 0 and not (r.stdout or r.stderr):
+            return False
+        if parse_pgbackrest_info_stanza_healthy(r.stdout or "", r.stderr or "", stanza=stanza):
+            return True
+        if (r.stdout or "").strip().startswith(("[", "{")):
+            return False
+        r_text = helper_info()
+        return parse_pgbackrest_info_stanza_healthy(
+            r_text.stdout or "", r_text.stderr or "", stanza=stanza
+        )
     docker_env = _docker_env_for_remote(env)
     vol_pgb = volume_names(env, config=config)[1]
     sq = shlex.quote(stanza)
@@ -1373,6 +990,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "pgbackrest",
@@ -1405,6 +1023,7 @@ def pgbackrest_stanza_exists_in_repo(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             "--entrypoint",
             "pgbackrest",
             "-v",
@@ -1425,9 +1044,18 @@ def pgbackrest_stanza_exists_in_repo(
 
 
 def run_pgbackrest_stanza_create(
-    env: dict[str, str], *, image: str, config: ProjectConfig | None = None
+    env: dict[str, str],
+    *,
+    image: str,
+    config: ProjectConfig | None = None,
+    compose_file: str | None = None,
+    dk_env_name: str | None = None,
 ) -> int:
-    """Run ``pgbackrest stanza-create`` against the repository (WRITE mode only)."""
+    """Run ``pgbackrest stanza-create`` against the repository (WRITE mode only).
+
+    A project that opted in to secrets-as-files runs it as a one-off of the db service through
+    ``pgbackrest-secret-conf``, with no conf volume.
+    """
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
 
@@ -1459,10 +1087,33 @@ def run_pgbackrest_stanza_create(
         log(
             "pgBackRest stanza-create: PostgreSQL PGDATA is missing or not initialized "
             f"(no global/pg_control in Docker volume {vol_data!r}). "
-            "Run `dk <env> bkp_db init` or `dk <env> bkp_db configure stanza-create` "
-            "(starts `db` automatically), or `dk <env> up -d db` then retry."
+            "Run `dk <env> db init` or `dk <env> db configure stanza-create` "
+            "(starts `db` automatically), or `dk <env> compose up -d db` then retry."
         )
         return 1
+
+    if oneoff.uses_helper(env):
+        try:
+            require_pgbackrest_helper(
+                env, compose_file=compose_file, config=config, dk_env_name=dk_env_name
+            )
+            r = compose_helper_run(
+                env,
+                compose_file=compose_file,
+                config=config,
+                dk_env_name=dk_env_name,
+                command=["pgbackrest", f"--stanza={stanza}", "--no-online", "stanza-create"],
+                check=False,
+            )
+        except HELPER_CHECK_ERRORS as e:
+            log(str(e))
+            return 1
+        if r.returncode != 0:
+            cause = oneoff.describe_helper_exit(r.returncode)
+            if cause:
+                log(cause)
+            log("pgBackRest: stanza-create failed.")
+        return r.returncode
 
     sq = shlex.quote(stanza)
     r = run_cmd(
@@ -1471,6 +1122,7 @@ def run_pgbackrest_stanza_create(
             "run",
             "--rm",
             *_compose_db_platform_args(image, docker_env),
+            *_docker_run_pgbackrest_user_args(),
             *_docker_run_s3_network_args(env),
             "--entrypoint",
             "/bin/sh",
@@ -1548,6 +1200,16 @@ def ensure_pgbackrest_conf_before_restore(
     if conflict:
         print(conflict, file=sys.stderr)
         return 1
+    if oneoff.conf_volume_unused(env):
+        if oneoff.uses_read_variables(env):
+            # Nothing is synced, but a read env missing a setting must stop here, before `db` is
+            # stopped, not inside the one-off.
+            missing = _validate_repo_vars(_extract_stanza_vars(env, PREFIX_READ), mode="read")
+            if missing:
+                print(missing, file=sys.stderr)
+                return 1
+        print(f"pgBackRest restore: volume config: {conf_volume_note(env)}", file=sys.stderr)
+        return 0
 
     mode = resolve_mode(env)
     if mode == "none":
@@ -1645,6 +1307,22 @@ def materialize_configs(
     """
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)
+
+    if oneoff.conf_volume_unused(env):
+        # #149 slice 2a: write mode: the S3 credentials are mounted files and the db image writes its
+        # own conf; read mode: the settings go to the one-off as variables. No volume to fill either way.
+        conflict = conflict_error_message(env)
+        if conflict:
+            log(conflict)
+            return 1
+        # An incomplete write configuration refuses, as the conf-volume path below does for the same
+        # missing values (`_validate_repo_vars`, then `return 1`).
+        from catalpa_tooling.pgbackrest_env import refuse_incomplete_write_config
+
+        if refuse_incomplete_write_config(env, what="pgBackRest volume config") != 0:
+            return 1
+        log(f"pgBackRest volume config: {conf_volume_note(env)}")
+        return 0
 
     image = postgres_image if postgres_image is not None else postgres_image_from_env(env, config=config)
     ops = _require_pgbackrest_ops(config)

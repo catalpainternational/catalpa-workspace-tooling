@@ -6,36 +6,40 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from catalpa_tooling.config import load_project_config
+from catalpa_tooling.stack_volumes import (
+    caddy_data_volume_name,
+    db_compose_volume_names,
+    django_media_volume_name,
+    ensure_db_compose_volumes,
+    ensure_postgres_data_volume,
+    external_stack_volume_names,
+    postgres_data_volume_name,
+    remove_all_external_stack_volumes,
+    remove_wipe_data_volumes,
+    volume_names,
+)
 from catalpa_tooling.pgbackrest_volume_config import (
     _compose_db_platform_args,
     _docker_run_volume_work_args,
     _image_platform,
     PgbackrestRepoSettings,
-    caddy_data_volume_name,
     conflict_error_message,
-    db_compose_volume_names,
-    django_media_volume_name,
-    ensure_db_compose_volumes,
     ensure_pgbackrest_conf_before_restore,
-    ensure_postgres_data_volume,
     expected_pgbackrest_repo_settings,
-    external_stack_volume_names,
     materialize_configs,
     minimal_pgbackrest_baseline,
     PgbackrestProbeUnavailable,
     pgbackrest_managed_conf_materialized,
+    pgbackrest_stanza_exists_in_repo,
     pgdata_volume_mount,
     read_managed_pgbackrest_repo_settings,
-    postgres_data_volume_name,
-    remove_all_external_stack_volumes,
-    remove_wipe_data_volumes,
     postgres_image_from_env,
     render_pgbackrest_ini,
     render_postgres_archive_conf,
     repo_settings_match,
     resolve_mode,
+    run_pgbackrest_stanza_create,
     stanza_create_allowed,
-    volume_names,
     _parse_pgbackrest_managed_ini,
 )
 
@@ -260,6 +264,12 @@ class TestPgbackrestVolumeConfig(unittest.TestCase):
         self.assertIn("process-max=8", text)
         self.assertIn("repo1-bundle=n", text)
 
+    def test_render_pgbackrest_start_fast_only_when_asked_for(self) -> None:
+        vm = {"BUCKET": "b", "REGION": "r", "KEY": "k", "SECRET": "s", "REPO_PATH": "/p", "STANZA": "main"}
+        self.assertNotIn("start-fast", render_pgbackrest_ini("write", vm, {}))
+        self.assertNotIn("start-fast", render_pgbackrest_ini("write", vm, {"PGBR_START_FAST": "no"}))
+        self.assertIn("start-fast=y", render_pgbackrest_ini("write", vm, {"PGBR_START_FAST": "y"}))
+
     def test_render_pgbackrest_read_includes_tuning_defaults(self) -> None:
         vm = {
             "BUCKET": "b",
@@ -282,14 +292,14 @@ class TestPgbackrestVolumeConfig(unittest.TestCase):
     def test_minimal_baseline(self) -> None:
         self.assertIn("[global]", minimal_pgbackrest_baseline())
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_ensure_postgres_data_volume_skips_create_when_present(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0)
         self.assertEqual(ensure_postgres_data_volume({}, config=_MINIMAL_CONFIG), 0)
         mock_run.assert_called_once()
         self.assertEqual(mock_run.call_args[0][0][:3], ["docker", "volume", "inspect"])
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_ensure_postgres_data_volume_creates_when_missing(self, mock_run: MagicMock) -> None:
         mock_run.side_effect = [
             MagicMock(returncode=1),
@@ -310,7 +320,7 @@ class TestPgbackrestVolumeConfig(unittest.TestCase):
         )
         self.assertEqual(create_cmd[-1], "jid-full_postgres_data")
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_ensure_postgres_data_volume_returns_1_on_create_failure(self, mock_run: MagicMock) -> None:
         mock_run.side_effect = [
             MagicMock(returncode=1),
@@ -329,7 +339,7 @@ class TestPgbackrestVolumeConfig(unittest.TestCase):
             ),
         )
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_ensure_db_compose_volumes_inspects_all_db_mounts(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0)
         env = {"COMPOSE_PROJECT_NAME": "jid-full"}
@@ -638,7 +648,7 @@ class RemoveExternalStackVolumesTests(unittest.TestCase):
 
     _ENV = {"COMPOSE_PROJECT_NAME": "swlt_dev_ds_180"}
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_removes_every_external_volume(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
         self.assertEqual(
@@ -655,7 +665,7 @@ class RemoveExternalStackVolumesTests(unittest.TestCase):
         for call in mock_run.call_args_list:
             self.assertEqual(call[0][0][:3], ["docker", "volume", "rm"])
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_missing_volume_is_success(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(
             returncode=1, stdout="", stderr="Error: No such volume: x"
@@ -664,7 +674,7 @@ class RemoveExternalStackVolumesTests(unittest.TestCase):
             remove_all_external_stack_volumes(self._ENV, config=_MINIMAL_CONFIG), 0
         )
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_real_failure_returns_1(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(
             returncode=1, stdout="", stderr="volume is in use - [abc123]"
@@ -673,7 +683,7 @@ class RemoveExternalStackVolumesTests(unittest.TestCase):
             remove_all_external_stack_volumes(self._ENV, config=_MINIMAL_CONFIG), 1
         )
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_one_stuck_volume_does_not_hide_the_others(self, mock_run: MagicMock) -> None:
         """Every volume is attempted even when one fails.
 
@@ -706,7 +716,7 @@ class RemoveExternalStackVolumesTests(unittest.TestCase):
         )
         mock_run.assert_not_called()
 
-    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    @patch("catalpa_tooling.stack_volumes.run_cmd")
     def test_dev_wipe_still_keeps_the_conf_volumes(self, mock_run: MagicMock) -> None:
         """``dev wipe`` leaves a reusable env; only ``remove_all_*`` destroys the namespace."""
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
@@ -800,6 +810,43 @@ class TestDbImagePlatformArgs(unittest.TestCase):
             _docker_run_volume_work_args("ghcr.io/x/pg:tag", {}),
             ["--platform", "linux/arm64", "--user", "0"],
         )
+
+
+class TestPgbackrestOneOffsRunAsPostgres(unittest.TestCase):
+    """pgBackRest refuses to run as root; an image with no ``USER postgres`` runs as root (#269)."""
+
+    ENV = {"COMPOSE_PROJECT_NAME": "app", "PGBR_S3_WRITE_BUCKET": "b", "PGBR_S3_WRITE_STANZA": "main"}
+    IMAGE = "img:tag"
+
+    def _assert_runs_as_postgres(self, argv: list[str]) -> None:
+        self.assertIn("--user", argv)
+        at = argv.index("--user")
+        self.assertEqual(argv[at + 1], "postgres")
+        self.assertLess(at, argv.index(self.IMAGE), "--user must come before the image")
+
+    @patch("catalpa_tooling.pgbackrest_volume_config._compose_db_platform_args", return_value=[])
+    @patch("catalpa_tooling.pgbackrest_volume_config._pgdata_has_control_file", return_value=True)
+    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    def test_stanza_create_runs_as_postgres(self, mock_run: MagicMock, _pgdata: MagicMock, _plat: MagicMock) -> None:
+        mock_run.return_value = MagicMock(returncode=0)
+        rc = run_pgbackrest_stanza_create(self.ENV, image=self.IMAGE, config=_MINIMAL_CONFIG)
+        self.assertEqual(rc, 0)
+        argv = mock_run.call_args[0][0]
+        self.assertTrue(any("stanza-create" in a for a in argv))
+        self._assert_runs_as_postgres(argv)
+
+    @patch("catalpa_tooling.pgbackrest_volume_config._compose_db_platform_args", return_value=[])
+    @patch("catalpa_tooling.pgbackrest_volume_config.run_cmd")
+    def test_stanza_health_probes_run_as_postgres(self, mock_run: MagicMock, _plat: MagicMock) -> None:
+        # The JSON probe fails without output, so the plain-text retry runs too: both must name the user.
+        mock_run.side_effect = [
+            MagicMock(returncode=1, stdout="", stderr="boom"),
+            MagicMock(returncode=0, stdout="stanza: main\n    status: ok\n", stderr=""),
+        ]
+        self.assertTrue(pgbackrest_stanza_exists_in_repo(self.ENV, image=self.IMAGE, config=_MINIMAL_CONFIG))
+        self.assertEqual(mock_run.call_count, 2)
+        for call in mock_run.call_args_list:
+            self._assert_runs_as_postgres(call[0][0])
 
 
 if __name__ == "__main__":

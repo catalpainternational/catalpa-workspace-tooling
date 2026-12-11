@@ -259,6 +259,9 @@ def load_managed_deploy_context(
     compose_file: str | None = None,
     tag_override: str | None = None,
     apply_worktree: bool = True,
+    credentials: dict | None = None,
+    register_host_key: bool = True,
+    pgbackrest_env: bool = True,
 ) -> ManagedDeployContext | None:
     """Load ``info.yaml`` + ``credentials.yaml`` and build ``env_add`` for docker compose.
 
@@ -267,6 +270,12 @@ def load_managed_deploy_context(
     When ``apply_worktree`` is true and ``.catalpa-worktree.yaml`` is present for
     ``base_env``, remaps compose project + localdev origins for isolation.
     Prints summary to stderr. Returns None on missing files / SOPS failure.
+
+    ``credentials``, when given, is used in place of decrypting ``credentials.yaml`` (``dk <env>
+    render`` passes a marker per key, so nothing is decrypted). ``register_host_key=False``
+    skips adding ``docker_host`` to ``~/.ssh/known_hosts``, for callers that never connect.
+    ``pgbackrest_env=False`` skips the opted-in project's ``PGBACKREST_*`` variables and secret
+    sources (#149), for callers that build the context from markers and never run compose.
     """
     repo_root = config.repo_root
     deploy_dir = config.deploy_envs_dir / env_name
@@ -307,9 +316,13 @@ def load_managed_deploy_context(
 
     from catalpa_tooling.ssh_known_hosts import ensure_ssh_known_host_for_docker_host
 
-    kh_rc = ensure_ssh_known_host_for_docker_host(
-        str(docker_host or ""),
-        recovery_env_name=env_name,
+    kh_rc = (
+        ensure_ssh_known_host_for_docker_host(
+            str(docker_host or ""),
+            recovery_env_name=env_name,
+        )
+        if register_host_key
+        else 0
     )
     if kh_rc != 0:
         print(
@@ -318,6 +331,11 @@ def load_managed_deploy_context(
             file=sys.stderr,
         )
         return None
+    if register_host_key:
+        # Callers that never connect (render) pass register_host_key=False and skip this too.
+        from catalpa_tooling.ssh_reuse import share_docker_ssh_connections
+
+        share_docker_ssh_connections(str(docker_host or ""))
 
     images_config = _load_images_config(config)
     image_registry = _resolve_image_registry(info, images_config, config)
@@ -329,7 +347,9 @@ def load_managed_deploy_context(
     )
 
     creds: dict = {}
-    if not creds_path.is_file():
+    if credentials is not None:
+        creds = dict(credentials)
+    elif not creds_path.is_file():
         if config.credentials_optional_for_env(env_name):
             print(
                 f"Note: {creds_path} not found; using env from info.yaml only "
@@ -505,6 +525,21 @@ def load_managed_deploy_context(
             print(str(exc), file=sys.stderr)
             return None
         raise
+
+    # The one place every compose path's env is built (#149): variables and secret sources for an
+    # opted-in project, nothing for one that isn't. Not for a context built from credential
+    # markers (`dk <env> render`, `fetch media` pass pgbackrest_env=False): those never run compose with these variables, and
+    # a marker-derived value would land in the render's settings, where the render maps the
+    # pgBackRest credentials itself.
+    if pgbackrest_env:
+        from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
+
+        apply_pgbackrest_env_from_compose(config, compose_file, env_add)
+        # Same reasoning: secrets the base marks `x-dk-optional: true` get an empty source here
+        # when the env has no credential for them, so `up` doesn't refuse (#149 slice 9).
+        from catalpa_tooling.optional_secrets import apply_optional_secret_sources
+
+        apply_optional_secret_sources(config, compose_file, env_add)
 
     return ManagedDeployContext(
         env_name=env_name,
