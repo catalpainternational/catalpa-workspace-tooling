@@ -376,6 +376,12 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                           | Onboard a **consumer** repo: install, `tooling.yaml`, first local run, first droplet and deploy |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md)                 | Config map, env precedence, partial `host create` / DNS                                         |
+| [docs/UPGRADING_2.md](docs/UPGRADING_2.md)               | Moving a project from tooling 1.x to 2.0: what stops or changes, and the checks to run |
+| [docs/TOOLING_2.md](docs/TOOLING_2.md)                   | The design of 2.0: one set of env commands for every runtime, and the decisions behind it |
+| [docs/FCOS.md](docs/FCOS.md)                             | Fedora CoreOS hosts (`runtime: quadlet`): `render`, `apply`, `host create`, monitoring |
+| [docs/CUTOVER_COMPOSE_TO_FCOS.md](docs/CUTOVER_COMPOSE_TO_FCOS.md) | Runbook for moving a compose prod to a rendered host, with the real cutover's findings |
+| [docs/COMPOSE_SECRETS.md](docs/COMPOSE_SECRETS.md)       | Secrets as files, not environment variables (#149): design and what was tested |
+| [docs/PGBACKREST_ENV.md](docs/PGBACKREST_ENV.md)         | pgBackRest settings as `PGBACKREST_*` variables on compose; the image helper contract |
 | [docs/FIREWALL.md](docs/FIREWALL.md)                     | The droplet firewall `host create` adds: each rule, what it is for, how to change it            |
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |

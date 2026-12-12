@@ -288,7 +288,7 @@ enforcement (#305). Passive Zabbix checks through the cloud firewall are unteste
   open: `dk <env>` creating volumes the stack doesn't declare (`django_media`, `caddy_data`,
   `postgres_conf`, `pgbackrest_conf`), and the pgBackRest, `worktree` and `transfer` paths that still use
   `db` as the service name.
-- **`render: true` on a compose env (tooling 2.0, M7 slice 1; [docs/M7_COMPOSE_RENDER.md](docs/M7_COMPOSE_RENDER.md)).** The
+- **`render: true` on a compose env (tooling 2.0, M7 slice 1; [docs/M7_COMPOSE_RENDER.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M7_COMPOSE_RENDER.md)).** The
   env's host-side files are rendered to `docker/envs/<env>/generated/compose/` and compared with
   `dk <env> check`. So far the render holds only a manifest and the `storage.volumes` section;
   `diff` and `apply` answer that they aren't built yet, and nothing touches a host. Refused on a

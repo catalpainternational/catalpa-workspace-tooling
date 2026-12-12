@@ -1,11 +1,11 @@
-# pgBackRest settings as environment variables on compose (design draft)
+# pgBackRest settings as environment variables on compose
 
-Status (2026-12-03): dk's side is built: slice 1 of #149 (the `PGBACKREST_*` variables and the opt-in) and slice 2a
-(one-offs through the helper, "What changes in dk"); the image side (the entrypoint step and the helper, Bero
-slice 6) is not, and slice 2b (deleting the conf volumes) is deferred to 2.x. The rest of this page is the
-original design draft. Spike run 2026-12-02 on a local compose stack ("What I tested"
+Status (2.0.0): built. dk's side is slice 1 of #149 (the `PGBACKREST_*` variables and the opt-in) and slice 2a
+(one-offs through the helper, "What changes in dk"); the image side (the entrypoint step and the helper) is
+Bero's slice 6, merged and running on catalpa_bero's prod. Slice 2b (deleting the conf volumes) is deferred to 2.x.
+The rest of this page is the design, kept with what the tests found. Spike run 2026-12-02 on a local compose stack ("What I tested"
 below); one design correction came out of it (`PGBACKREST_PG1_PATH`). Follows from the M7 rendered-compose-host work (the design is
-[M7_COMPOSE_RENDER.md](M7_COMPOSE_RENDER.md); its slice 4b found that `db init`
+[M7_COMPOSE_RENDER.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M7_COMPOSE_RENDER.md); its slice 4b found that `db init`
 has nothing to render) and from the question of how well a rendered compose
 env serves a partner who keeps some, all or none of our tooling.
 

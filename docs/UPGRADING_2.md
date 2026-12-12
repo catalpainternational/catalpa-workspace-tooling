@@ -1,7 +1,7 @@
 # Upgrading a project to tooling 2.0
 
 What a project's maintainer changes when moving a project from tooling 1.x to 2.0. Work through it on
-a branch (the M4 test branches do exactly this), run the checks at the end, then merge.
+a branch, run the checks at the end, then merge.
 
 Cut the branch from the one **prod deploys from**, since the deploy config (`docker/envs/`) on it
 is what's live. That isn't always the newest or busiest branch: a long-running next-release branch
@@ -15,9 +15,6 @@ Most of 2.0 is new commands that change nothing until you use them (rendered hos
 In `pyproject.toml`, under `[tool.uv.sources]`:
 
 ```toml
-# while 2.0 is being tested
-catalpa-workspace-tooling = { git = "https://github.com/catalpainternational/catalpa-workspace-tooling", branch = "dev-2.0" }
-# once released
 catalpa-workspace-tooling = { git = "https://github.com/catalpainternational/catalpa-workspace-tooling", tag = "v2.0.0" }
 ```
 
