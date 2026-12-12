@@ -6,6 +6,40 @@ plus the fix in #247) of catalpa_bero's prod: a throwaway env on a copy of prod'
 buckets. Every step says whether it was **rehearsed** or **not yet**. Times are measured, on a
 155 MB database and 2.6 GiB of media; yours scale with the data.
 
+The real cutover then ran on 2026-12-09 (catalpa_bero's prod, `v2.0.0b7`): about **12 minutes of
+downtime**, every check passed, and the old host was left stopped as the rollback. What it added is
+in "The real cutover" below. Steps still marked **not yet** were not covered by either run.
+
+## The real cutover (catalpa_bero prod, 2026-12-09)
+
+Same shape as the day below, with these differences. Each one was found on the day.
+
+- **The pre-built host must not run its backup timers.** The pgBackRest backup unit has
+  `Requires=db.service`, so on a `--no-start` host the timer started `db` before the cutover. That
+  replayed WAL and forked a timeline (#330). The recovery was a **full** final backup on the old
+  host and `dk <env> restore -- --target-timeline=current`; the new `db` then came up on the next
+  timeline. Check the host's timers and `db` state just before the window, and stop `db` if it ran.
+- **`docker_host` is the new IP by hand.** `host --write` refuses a rendered host, and `restore`,
+  `start` and `manage` have no `--host`, so until the DNS flip `docker_host` must be the new droplet's
+  address (#248). Run the old host's commands from a checkout of the old `main`, the new host's from
+  the cutover branch.
+- **Restore the media by snapshot id.** `files restore`'s `latest` takes the newest snapshot of the
+  env's own host name and skipped a `dk files backup` one, which restic records under the container
+  id (#245). Take the id from `dk <env> files snapshots` and run `files restore <id>`.
+- **Roles need fixing after the restore.** Role passwords are set only when a cluster is initialised,
+  so a restored cluster has them blank. Run `ALTER ROLE` for the app and Metabase roles, create the
+  `zabbix` role with `pg_monitor` if the cluster has none, then the project's cross-database grants.
+  The post-restore follow-ups (Django, vapid, Metabase) come after that; restart Metabase last.
+  Run the vapid follow-up with `--dry-run` first and never with `--all`: it deletes only rows whose
+  application id differs, so at an unchanged origin it deletes nothing and nobody re-subscribes.
+- **`start migrate django` does not run `collectstatic`.** Run `dk <env> start collectstatic` (#331).
+- **Start Caddy only after the DNS flip and the TTL** (300 s here), so Let's Encrypt succeeds first time.
+  The flip is `dk <env> --dry-run host --sync-dns` (the global `--dry-run` comes first), then without it.
+- **The old host's SSH key clashes with the name once it points elsewhere.** Reach it by address with
+  `-o HostKeyAlias=<name> root@<old ip>`.
+- **Zabbix** stayed off for the window and was turned on afterwards with `monitoring: zabbix`,
+  `render`, `secrets push` of the PSK and identity, and `apply` (it restarts only the changed units).
+
 ## What moves, and how
 
 - **Database**: nothing is copied by hand. The new host restores from the repository compose
@@ -111,6 +145,8 @@ wait, the flip, and the certificates.
   repository first (`dk <env> db restore` on compose) or give it a new stanza. *Not rehearsed.*
 
 ## Not covered by the rehearsal
+
+The real cutover covered the first three of these; the rest stand.
 
 - The real old host: stopping it, its archiving, its rollback.
 - The live names: DNS flip, certificate latency, and TTL behaviour.

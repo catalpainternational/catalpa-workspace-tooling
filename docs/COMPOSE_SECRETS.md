@@ -1,7 +1,9 @@
-# Sensitive values off `Config.Env` on compose hosts (design draft)
+# Sensitive values off `Config.Env` on compose hosts
 
-Status: a design, partly built: which slices are merged, what is decided and how to continue are in
-[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md). The "to confirm" items were run as a spike on
+Status: built in 2.0.0 (#149, closed). This page is the design and the record of what was tested; it
+keeps its "Hand-tested" and "not tested" markers. The slice-by-slice plan and the hand-test procedures are in
+[M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md)
+(removed from `main`; kept at the `v2.0.0` tag). The "to confirm" items were run as a spike on
 2026-12-02 (results below; what could not be tested is marked). Tracks catalpa-workspace-tooling#149 (pass secrets to
 containers as files, not environment variables). The goal is that no credential on a compose host
 can be read from a container's environment: not from `docker inspect`, and not from
@@ -102,7 +104,7 @@ By consumer:
 - **pgBackRest**: a config file written into the container at start from the secret files
   ([PGBACKREST_ENV.md](PGBACKREST_ENV.md)), so it never enters an environment.
 - **Metabase, Caddy and other images we don't build**: probed locally on 2026-12-04 (see slice 10 in
-  [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)). **Metabase v0.62.x reads `MB_DB_PASS_FILE` and
+  [M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md)). **Metabase v0.62.x reads `MB_DB_PASS_FILE` and
   `MB_EMAIL_SMTP_PASSWORD_FILE`** (a wrong password in the file fails authentication, so the file is
   the source), **but its `run_metabase.sh` exports the value into the JVM's environment** (found
   2026-12-07), so the value is in Metabase's `/proc/1/environ`, not in compose config or `inspect`. **Caddy holds no secret in the Bero base** (origins and site addresses only). Other images
@@ -304,7 +306,7 @@ tested at the time: a real quadlet host or compose droplet running Bero's draft,
 
 **Hand-tested on 2026-12-07** with slices 6 and 7, and again at slice 9 (results on draft bero PR #2058 and #2061, and
 in "Combined hand-test of slices 6, 7 and 8" and "Final hand-test of slices 6 to 9" in
-[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md)): the key is a file in each Django container, in 0 process
+[M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md)): the key is a file in each Django container, in 0 process
 environments (compose, 2 processes; Fedora CoreOS, 2 processes; positive control found); a missing file stops the
 app with `ImproperlyConfigured`; `manage check` through the `django-task` one-shot works. Sessions survive an
 upgrade only if the key's value is unchanged: a token signed by the slice 8 image verified after the upgrade to
@@ -561,7 +563,7 @@ with real S3 on 2026-12-03** (b27cd42, local Docker, the local-e2e stub image wi
 backup, `db restore`) and read mode (`restore_from`: restore one-off, replay one-off, one normal recreate of `db`, ending with no secret files, no conf, no
 `PGBACKREST_REPO1_S3*` variables), and the missing-helper and could-not-check messages from the real CLI. **Quadlet is untested** (built and unit-tested only: not run on a
 real host or Podman), as is a real Bero image with the helper (slice 6) and a read-mode source with non-default `max_connections` (the checklist is in
-[M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md#slice-2a-hand-test-plan)). Two guards for an opted-in project (the old conf volume still mounted by `db`, an incomplete write configuration) refuse before anything starts: [PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-dk-checks-for-an-opted-in-project). Separately, `restorable()` no longer treats a failing lookup as an empty repository for any env: a non-zero
+[M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md#slice-2a-hand-test-plan)). Two guards for an opted-in project (the old conf volume still mounted by `db`, an incomplete write configuration) refuse before anything starts: [PGBACKREST_ENV.md](PGBACKREST_ENV.md#what-dk-checks-for-an-opted-in-project). Separately, `restorable()` no longer treats a failing lookup as an empty repository for any env: a non-zero
 exit or unparseable output stops `host create` ("not starting an empty volume over backups that may exist"); an
 exit 0 with no backup (restic: no repository) is still "nothing to restore". **Found by a hand-test, and the first fix was incomplete:** with a bad S3 key `pgbackrest --output=json info` exits 0 and reports the failure inside the JSON (`[{"backup": [], "name": "main", "status": {"code": 99, "message": "other"}}]`), which read as "no backup yet". Now every stanza's `status.code` is checked: 0, 1 and 2 (ok, missing stanza path, no valid backups) and an empty list count as empty, every other code (99, and 3 to 6 as pgBackRest documents them) stops with `dk <env> db info` as the place to see the detail. For restic, "Is there a repository at the following location?" is printed for a missing repository and for access denied alike, so it no longer counts: an access-denied/403/credentials message is a failure, and only exit 10 or "repository does not exist" is empty. **Still unproven:** the exact JSON of a genuinely empty repository (code 1 or 2 is assumed, plus `[]`), the codes 3 to 6 from memory of pgBackRest's docs, and restic's exit code for a missing repository on S3. **Testable
 now, without that image:** render and `dk <env> diff` against the host; on the host `podman exec db sh -c 'ls
@@ -676,7 +678,7 @@ one-off dk container's secrets volume exists for the duration of the run on the 
 `AWS_DEFAULT_REGION` are still variables (not secret).
 
 **Hand-test plan** (throwaway Ubuntu droplet, a **new, never-used** Spaces bucket and a scoped key, `render: true`
-env with `backups: [files]`, as in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md#how-the-hand-tests-were-run);
+env with `backups: [files]`, as in [M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md#how-the-hand-tests-were-run);
 the maintainer runs these, one command at a time, from the project folder; never print a value):
 
 1. `dk <env> render`, then `dk <env> check`: clean; `git diff` of `generated/compose` shows `restic-secrets/*`
@@ -932,4 +934,4 @@ just a defined empty variable). The app side already has to treat an empty or mi
 - Not run on a real host: the optional marker on compose (`up` with all five unset) and on Fedora CoreOS
   (render, `secrets push`, `host create`). Tested with unit tests and real `docker compose config`.
 
-**Hand-tested on 2026-12-07** (Bero 2e9f914d, this marker at 67f0fa3): a compose host built at slice 8 with only the required secrets moved to slice 9 with `dk <env>` and was not refused; a fresh Fedora CoreOS host rendered nothing for `smtp_pass`, `google_client_secret` and `vapid_private_key`, and mounted `django_db_password` and `metabase_db_password` only because the credentials had them. Full results: "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](M8_SECRETS_AS_FILES.md). Two things the hand-test found: a credential that changes from empty to a value does not recreate a running container (`up --force-recreate`), and on a fresh compose host `db` restart-loops until a stanza exists, so create it before `migrate`. This supersedes "not run on a real host" above for the marker.
+**Hand-tested on 2026-12-07** (Bero 2e9f914d, this marker at 67f0fa3): a compose host built at slice 8 with only the required secrets moved to slice 9 with `dk <env>` and was not refused; a fresh Fedora CoreOS host rendered nothing for `smtp_pass`, `google_client_secret` and `vapid_private_key`, and mounted `django_db_password` and `metabase_db_password` only because the credentials had them. Full results: "Final hand-test of slices 6 to 9" in [M8_SECRETS_AS_FILES.md](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M8_SECRETS_AS_FILES.md). Two things the hand-test found: a credential that changes from empty to a value does not recreate a running container (`up --force-recreate`), and on a fresh compose host `db` restart-loops until a stanza exists, so create it before `migrate`. This supersedes "not run on a real host" above for the marker.

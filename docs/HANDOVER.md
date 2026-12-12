@@ -1,8 +1,7 @@
 # Handing a project over: what works without dk
 
 For a project whose repository goes to someone who keeps some, all or none of our tooling. This
-describes what is true today. Designs that would change it are linked at the end; nothing in
-them is built.
+describes what is true in 2.0. The designs behind the gaps are linked at the end.
 
 ## Plain `docker compose`, no dk
 
@@ -68,9 +67,24 @@ The pgBackRest stanza (and the Zabbix agent's TLS identity, which is not secret)
 container environment, which anyone with docker access, or an infostealer reading process environments, can read
 (#149). restic's secrets and the Zabbix PSK no longer do; pgBackRest is the remaining compose slice.
 
+## How the render behaves
+
+`render: true` is opt-in per env, in `info.yaml`. These rules came out of the design of the rendered
+compose host (M7), whose full text is in [the 2.0.0 tag](https://github.com/catalpainternational/catalpa-workspace-tooling/blob/v2.0.0/docs/M7_COMPOSE_RENDER.md):
+
+- **`apply` installs only committed files**, so `check` and `diff` never see a secret value; the values
+  go in separately with `dk <env> secrets push`.
+- **The Zabbix env file is replaced whole**, not merged, because a key only the host had was invisible
+  to `diff`. A project that needs another `ZBX_*` setting puts it under `env:` in `info.yaml`.
+- **A feature the render drops takes its files with it**, including the pushed `*.secret.env`; they are
+  rebuilt from the credentials if the feature returns.
+- **`apply` never touches app containers.** It restarts the Zabbix agent unit and changed timers, and
+  lists them in `--dry-run`.
+- **A stale render:** a bare `dk <env>` warns and deploys; `apply` and `secrets push` refuse.
+- **No `--adopt` mode:** `diff` shows what the first `apply` replaces, with secrets redacted.
+
 ## Designs behind the gaps
 
-- `PGBACKREST_ENV.md`: pgBackRest configured by environment variables and a secret file, so the
-  database no longer depends on dk for it.
-- `COMPOSE_SECRETS.md`: credentials as files the application reads, for #149.
-- [`M7_COMPOSE_RENDER.md`](M7_COMPOSE_RENDER.md): the rendered compose host this builds on.
+- [PGBACKREST_ENV.md](PGBACKREST_ENV.md): pgBackRest configured by environment variables and a secret
+  file, so the database no longer depends on dk for it.
+- [COMPOSE_SECRETS.md](COMPOSE_SECRETS.md): credentials as files the application reads (#149).

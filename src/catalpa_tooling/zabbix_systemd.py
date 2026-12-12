@@ -139,7 +139,7 @@ def _unit_file_content(*, image: str, docker_group_gid: int, secret_env_file: Pa
     # (the agent image is Alpine/musl and cannot execute the host `docker` binary directly).
     # chroot(2) needs CAP_SYS_CHROOT; run the container as root (--user 0:0).
     userparams_mount = f"{USERPARAMS_MOUNT_DIR}/{USERPARAMS_FILE.name}"
-    # A rendered host (docs/M7_COMPOSE_RENDER.md) keeps the TLS PSK in a second, pushed file.
+    # A rendered host (docs/HANDOVER.md) keeps the TLS PSK in a second, pushed file.
     secret_env = f"    --env-file {secret_env_file} \\\n" if secret_env_file else ""
     return f"""[Unit]
 Description={UNIT_DESCRIPTION_LABEL}: Zabbix Agent 2 (Docker)
