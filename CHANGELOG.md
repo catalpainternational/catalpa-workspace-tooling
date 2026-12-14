@@ -10,12 +10,6 @@
   command instead of being taken as dk's. dk's own flag goes before the command: `dk dev --yes manage …`.
   `compose down -v --yes` and the other commands are unchanged (#164).
 - Fix: the FCOS pgBackRest backup unit no longer has `Requires=db.service`, so a backup timer can't start `db` on a host built with `--no-start` (#330). With `db` stopped the backup now fails instead. Re-render and update existing hosts to pick it up.
-- Fix: on a compose env with `render: true` and pgBackRest write credentials, `dk <env>` (and `dk <env> compose up`
-  that starts `db`) now creates the pgBackRest stanza right after the `up` if it is missing, so a fresh host's `db`
-  no longer restarts every ~10 s (archive-push exit 103) until someone runs `db configure stanza-create` (#300).
-  Best effort: a failure warns and names the manual command, never fails the deploy. `stanza-create` also waits up
-  to a minute for initdb after it starts `db`. The stanza fallback to `info.yaml` for `secrets push` (#298) was
-  already in. FCOS is unchanged.
 
 ## 2.0.0
 
