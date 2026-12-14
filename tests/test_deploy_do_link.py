@@ -1490,6 +1490,14 @@ def test_host_sync_dns_leaves_a_compose_docker_host_alone(
     assert info_path.read_text() == before
 
 
+EXPECTED_HOST = ".".join(["app", "example", "org"])
+
+
+def _words(text: str) -> set[str]:
+    """The whitespace-separated words of ``text`` without surrounding punctuation."""
+    return {w.strip(":,;()'\"") for w in text.split()}
+
+
 def _dry_run_env(tmp_path: Path, info: str = "description: test\n") -> tuple:
     config = _load_test_config(tmp_path)
     env_dir = tmp_path / "docker" / "envs" / "prod"
@@ -1553,7 +1561,8 @@ def test_host_create_dry_run_shows_firewall_dns_known_hosts_and_docker_host(
     assert "dry-run: firewall dk-" in err and "in " in err
     assert "would set docker_host" in err and "<droplet-ip>" in err
     assert "would register <droplet-ip>'s SSH host key" in err
-    assert "app.example.org" in err and "would be pointed at <droplet-ip>" in err
+    assert EXPECTED_HOST in _words(err)
+    assert "would be pointed at <droplet-ip>" in err
     assert info_path.read_text(encoding="utf-8") == before
     assert all(a[:2] in (["compute", "domain"],) for a in doctl_calls)
 
@@ -1573,7 +1582,8 @@ def test_host_create_dry_run_dns_falls_back_to_names_without_a_doctl_login(
     monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", no_login)
     assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
     err = capsys.readouterr().err
-    assert "could not ask DigitalOcean which domains it manages" in err and "app.example.org" in err
+    assert "could not ask DigitalOcean which domains it manages" in err
+    assert EXPECTED_HOST in _words(err)
 
 
 def test_host_create_dry_run_firewall_false_and_storage_volumes(
