@@ -1488,3 +1488,72 @@ def test_host_sync_dns_leaves_a_compose_docker_host_alone(
     before = info_path.read_text()
     assert cmd_env_host(config, "prod", sync_dns=True) == 0
     assert info_path.read_text() == before
+
+
+# --- a reused droplet that differs from what was requested (#160) ---------------------------------
+
+
+def _existing_droplet(**over) -> dict:
+    d = {
+        "id": 42,
+        "name": "test-prod",
+        "image": {"id": 1, "slug": "ubuntu-24-04-x64"},
+        "size_slug": "s-1vcpu-1gb",
+        "region": {"slug": "sgp1"},
+        "networks": {"v4": []},
+    }
+    d.update(over)
+    return d
+
+
+def test_droplet_differences() -> None:
+    from catalpa_tooling.doctl_droplets import droplet_differences
+
+    d = _existing_droplet()
+    assert droplet_differences(d, image="ubuntu-24-04-x64", size="s-1vcpu-1gb", region="sgp1") == []
+    assert droplet_differences(d, image=None, size=None, region=None) == []
+    assert droplet_differences(d, image="ubuntu-26-04-x64", size="s-2vcpu-4gb", region="fra1") == [
+        "image ubuntu-24-04-x64 (requested ubuntu-26-04-x64)",
+        "size s-1vcpu-1gb (requested s-2vcpu-4gb)",
+        "region sgp1 (requested fra1)",
+    ]
+    # A custom image has an ID and no slug; the requested ID matches it.
+    fcos = _existing_droplet(image={"id": 123456, "slug": ""})
+    assert droplet_differences(fcos, image="123456", size=None, region=None) == []
+    assert droplet_differences(fcos, image="999", size=None, region=None) == ["image 123456 (requested 999)"]
+    # JSON without the fields: nothing to compare, nothing to warn about.
+    assert droplet_differences({"id": 1}, image="x", size="y", region="z") == []
+
+
+@pytest.mark.parametrize("where", ["in the project", "outside the project"])
+def test_reusing_a_droplet_warns_when_it_differs(
+    where: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.doctl_droplets import _resolve_existing_droplet_for_create
+
+    droplet = _existing_droplet()
+    inside = where == "in the project"
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.find_project_droplet_by_name",
+        lambda *a, **k: droplet if inside else None,
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.deploy_do_link.find_droplet_by_name", lambda *a, **k: droplet
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.ensure_droplet_in_project", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.wait_for_project_droplet_by_name", lambda *a, **k: droplet
+    )
+
+    def run(**requested):
+        return _resolve_existing_droplet_for_create(
+            "test-prod", project_id="p", context=None, reuse_existing=True, **requested
+        )
+
+    assert run(image="ubuntu-26-04-x64", size="s-1vcpu-1gb", region="sgp1") == 0  # warns, never fails
+    err = capsys.readouterr().err
+    assert "Warning" in err and "image ubuntu-24-04-x64 (requested ubuntu-26-04-x64)" in err
+    assert "reused as it is" in err and "size s-1vcpu-1gb" not in err and "region sgp1" not in err
+
+    assert run(image="ubuntu-24-04-x64", size="s-1vcpu-1gb", region="sgp1") == 0
+    assert "Warning" not in capsys.readouterr().err

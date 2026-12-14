@@ -234,32 +234,85 @@ def _ensure_created_droplets_in_project(
     return 0
 
 
+def droplet_differences(
+    droplet: dict[str, Any], *, image: str | None, size: str | None, region: str | None
+) -> list[str]:
+    """How a droplet that exists differs from the requested ``image``, ``size`` and ``region``,
+    as ``"<what> <has> (requested <wanted>)"``. A value the droplet JSON doesn't carry, or one
+    that wasn't requested, is not a difference. A custom image has no slug, so its ID counts."""
+    out: list[str] = []
+    img = droplet.get("image")
+    if image and isinstance(img, dict):
+        has = {str(img[k]) for k in ("slug", "id") if img.get(k)}
+        if has and str(image) not in has:
+            out.append(f"image {img.get('slug') or img.get('id')} (requested {image})")
+    size_obj = droplet.get("size")
+    size_has = droplet.get("size_slug") or (size_obj.get("slug") if isinstance(size_obj, dict) else None)
+    if size and size_has and size != size_has:
+        out.append(f"size {size_has} (requested {size})")
+    reg = droplet.get("region")
+    region_has = reg.get("slug") if isinstance(reg, dict) else None
+    if region and region_has and region != region_has:
+        out.append(f"region {region_has} (requested {region})")
+    return out
+
+
+def _warn_if_reused_droplet_differs(
+    droplet: dict[str, Any],
+    droplet_name: str,
+    *,
+    image: str | None,
+    size: str | None,
+    region: str | None,
+) -> None:
+    """A reused droplet keeps its image, size and region (#160): say so when they differ from
+    what was asked for, rather than letting a changed ``digitalocean.image`` look applied."""
+    differences = droplet_differences(droplet, image=image, size=size, region=region)
+    if differences:
+        print(
+            f"Warning: droplet {droplet_name!r} is being reused as it is: it has "
+            f"{'; '.join(differences)}. Image, size and region apply only to a new droplet; "
+            "destroy it (dk <env> host destroy) and run host create again to change them.",
+            file=sys.stderr,
+        )
+
+
 def _resolve_existing_droplet_for_create(
     droplet_name: str,
     *,
     project_id: str,
     context: str | None,
     reuse_existing: bool,
+    image: str | None = None,
+    size: str | None = None,
+    region: str | None = None,
 ) -> int | None:
-    """Return exit code when an existing droplet short-circuits create, else None."""
+    """Return exit code when an existing droplet short-circuits create, else None.
+
+    ``image``, ``size`` and ``region`` are what the run resolved: a reused droplet that
+    differs gets a warning."""
     from catalpa_tooling.deploy_do_link import find_droplet_by_name
     from catalpa_tooling.doctl_projects import (
         ensure_droplet_in_project,
-        find_project_droplet_id_by_name,
+        find_project_droplet_by_name,
         wait_for_project_droplet_by_name,
     )
 
-    existing_id = find_project_droplet_id_by_name(
+    in_project = find_project_droplet_by_name(
         project_id,
         droplet_name,
         context=context,
     )
+    existing_id = int(in_project.get("id", 0)) if in_project is not None else None
     if existing_id is not None:
         if reuse_existing:
             print(
                 f"Droplet {droplet_name!r} already exists in this project "
                 f"(id {existing_id}); continuing provisioning.",
                 file=sys.stderr,
+            )
+            _warn_if_reused_droplet_differs(
+                in_project, droplet_name, image=image, size=size, region=region
             )
             return 0
         print(
@@ -306,6 +359,9 @@ def _resolve_existing_droplet_for_create(
                 file=sys.stderr,
             )
             return 1
+        _warn_if_reused_droplet_differs(
+            global_droplet, droplet_name, image=image, size=size, region=region
+        )
         return 0
 
     print(
@@ -444,6 +500,9 @@ def create_droplet(
             project_id=project_id,
             context=context,
             reuse_existing=reuse_existing,
+            image=resolved_image,
+            size=resolved_size,
+            region=resolved_region,
         )
         if existing_rc is not None:
             return existing_rc
