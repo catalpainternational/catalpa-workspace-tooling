@@ -78,3 +78,18 @@ def test_resolve_raises_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["doctl"])
     with pytest.raises(DoctlNotFoundError, match="Install"):
         resolve_doctl_binary()
+
+
+def test_run_doctl_json_explains_a_missing_token(monkeypatch) -> None:
+    import subprocess
+
+    from catalpa_tooling import doctl_binary
+
+    monkeypatch.setattr(
+        doctl_binary,
+        "run_doctl",
+        lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "Error: access token is required"),
+    )
+    doctl_binary._json_cache.clear()
+    with pytest.raises(doctl_binary.DoctlCommandError, match="dk digoc auth init --context nope"):
+        doctl_binary.run_doctl_json(["compute", "droplet", "list"], context="nope")

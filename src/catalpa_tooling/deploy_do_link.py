@@ -1304,6 +1304,9 @@ def cmd_env_host_create(
 
     do_config = config.digitalocean
     context = ns.context or (do_config.context if do_config else None)
+    from catalpa_tooling.doctl_projects import describe_do_target
+
+    print(describe_do_target(ns.project, do_config=do_config, context=context, context_flag=ns.context), file=sys.stderr)
 
     overridden = _with_do_overrides(config, project=ns.project, context=ns.context)
     if dry_run:
@@ -1327,7 +1330,10 @@ def cmd_env_host_create(
         except SystemExit:
             return 1
         except DoctlCommandError as e:
-            print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
+            if "access token is required" in str(e).lower():
+                print(str(e), file=sys.stderr)  # a login problem; the message says what to run
+            else:
+                print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
             return 1
 
     rc = create_droplet(

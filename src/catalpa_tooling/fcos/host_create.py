@@ -181,35 +181,44 @@ def cmd_quadlet_host_create(
         print(f"{label}: no region: set digitalocean.region in {info_path.name}, or pass --region.", file=sys.stderr)
         return 1
 
-    if dry_run:
-        try:
-            project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
-        except SystemExit:
-            return 1
-    else:
-        from catalpa_tooling.doctl_binary import ensure_doctl_available
+    from catalpa_tooling.doctl_projects import describe_do_target
 
-        ensure_doctl_available()
-        try:
-            project_id = resolve_project_id(ns.project, do_config=do_config, context=context)
-        except SystemExit:
-            return 1
+    print(describe_do_target(ns.project, do_config=do_config, context=context, context_flag=ns.context), file=sys.stderr)
+    from catalpa_tooling.doctl_binary import DoctlCommandError
 
-    # 2. No droplet yet.
-    droplet = find_droplet_for_link(config, link, context=context)
-    if droplet is not None:
-        print(
-            f"{label}: droplet {link.droplet_name!r} already exists (id {droplet.get('id')}, "
-            f"{public_ipv4(droplet)}). Ignition runs only on first boot, so it can't be made "
-            f"again in place: `dk {env_name} host provision` finishes one that exists, and "
-            f"`dk {env_name} host destroy --keep-volumes` makes room for a new one.",
-            file=sys.stderr,
-        )
-        return 1
-    orphan = _orphan_droplet_message(config, link, context=context, env_name=env_name)
-    if orphan:
-        print(f"Refusing: {orphan}", file=sys.stderr)
-        return 1
+    try:
+        if dry_run:
+            try:
+                project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+            except SystemExit:
+                return 1
+        else:
+            from catalpa_tooling.doctl_binary import ensure_doctl_available
+
+            ensure_doctl_available()
+            try:
+                project_id = resolve_project_id(ns.project, do_config=do_config, context=context)
+            except SystemExit:
+                return 1
+
+        # 2. No droplet yet.
+        droplet = find_droplet_for_link(config, link, context=context)
+        if droplet is not None:
+            print(
+                f"{label}: droplet {link.droplet_name!r} already exists (id {droplet.get('id')}, "
+                f"{public_ipv4(droplet)}). Ignition runs only on first boot, so it can't be made "
+                f"again in place: `dk {env_name} host provision` finishes one that exists, and "
+                f"`dk {env_name} host destroy --keep-volumes` makes room for a new one.",
+                file=sys.stderr,
+            )
+            return 1
+        orphan = _orphan_droplet_message(config, link, context=context, env_name=env_name)
+        if orphan:
+            print(f"Refusing: {orphan}", file=sys.stderr)
+            return 1
+    except DoctlCommandError as exc:  # e.g. no doctl login: the message says what to run
+        print(str(exc), file=sys.stderr)
+        return exc.returncode or 1
 
     # 3. The data volume.
     volume_ids: tuple[str, ...] = ()
@@ -300,7 +309,8 @@ def cmd_quadlet_host_create(
     from catalpa_tooling.ssh_known_hosts import alias_known_host, ensure_known_host
 
     target = h.Host(ip)
-    if ensure_known_host(ip, port=target.port, recovery_env_name=env_name) != 0:
+    if ensure_known_host(ip, port=target.port, recovery_env_name=env_name,
+                         coreos_droplet=link.droplet_name, context=context) != 0:
         print(f"The droplet exists; `dk {env_name} host provision --host {ip}` finishes it.", file=sys.stderr)
         return 1
     name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))

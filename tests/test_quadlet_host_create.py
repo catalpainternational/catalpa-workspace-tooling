@@ -448,3 +448,25 @@ def test_a_distribution_slug_is_refused(site, do, capsys) -> None:
     assert cmd_env_host_create(config, "staging", []) == 1
     err = capsys.readouterr().err
     assert "distribution slug" in err and do["calls"] == []
+
+
+def test_host_create_says_which_account_and_project(site, do, capsys) -> None:
+    """#146: before anything is created, the account (doctl context) and project are named."""
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--dry-run", "--context", "acct-b", "--project", "Staging"]) == 0
+    assert "DigitalOcean: doctl context 'acct-b' (--context), project Staging." in capsys.readouterr().err
+
+
+def test_a_missing_doctl_login_is_a_message_not_a_traceback(site, do, monkeypatch, capsys) -> None:
+    """#146: the real run of a rendered host reports a doctl login failure and exits non-zero."""
+    from catalpa_tooling.doctl_binary import DoctlCommandError, explain_doctl_failure
+
+    def no_login(*a, **k):
+        raise DoctlCommandError(explain_doctl_failure("access token is required", context="acct-b"), returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.deploy_do_link.find_droplet_for_link", no_login)
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--context", "acct-b"]) == 1
+    err = capsys.readouterr().err
+    assert "dk digoc auth init --context acct-b" in err and "Traceback" not in err
+    assert do["calls"] == []

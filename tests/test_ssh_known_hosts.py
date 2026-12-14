@@ -246,3 +246,27 @@ def test_alias_known_host_without_the_ips_keys_changes_nothing(tmp_path: Path) -
     assert alias_known_host("staging.example.com", "203.0.113.7", path=kh) == 1
     assert _entries(kh, "staging.example.com") == [OLD_KEY]
     assert alias_known_host("203.0.113.7", "203.0.113.7", path=kh) == 0  # docker_host is the IP
+
+
+def test_a_coreos_droplet_that_never_answers_gets_measured_advice_and_the_context(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """#146: ssh-keyscan retries are the wrong advice for a Fedora CoreOS droplet that never got
+    network, but a 2-minute wait alone doesn't prove it died."""
+    from catalpa_tooling import ssh_known_hosts as skh
+
+    monkeypatch.setattr(skh, "_ssh_port_open", lambda *a, **k: False)
+    rc = skh.ensure_known_host(
+        "203.0.113.9", known_hosts=tmp_path / "kh", timeout_seconds=0, recovery_env_name="staging",
+        coreos_droplet="site-staging", context="acct-b",
+    )  # fmt: skip
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "cloud firewall" in err and "wait a little longer" in err and "most likely failed its first boot" in err
+    assert "ignition/issues/2314" in err
+    assert "destroy DELETES the droplet 'site-staging'" in err and "--keep-volumes keeps its data volume" in err
+    assert "dk staging host destroy --keep-volumes --context acct-b && dk staging host create --context acct-b" in err
+    assert "ssh-keyscan -H" not in err
+
+    skh.ensure_known_host("203.0.113.9", known_hosts=tmp_path / "kh", timeout_seconds=0, recovery_env_name="staging")
+    assert "ssh-keyscan -H" in capsys.readouterr().err

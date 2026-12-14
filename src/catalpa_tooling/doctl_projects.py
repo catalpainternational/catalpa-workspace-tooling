@@ -39,6 +39,24 @@ def _projects_list(*, context: str | None) -> list[dict[str, Any]]:
     return []
 
 
+def describe_do_target(
+    project: str | None,
+    *,
+    do_config: DigitalOceanConfig | None,
+    context: str | None,
+    context_flag: str | None = None,
+) -> str:
+    """Which DigitalOcean account and project a command is about to use, for its first line
+    (#146): the account is the doctl context, which is all dk can name without ``account:read``."""
+    if context:
+        source = "--context" if context_flag else "digitalocean.context"
+        account = f"doctl context {context!r} ({source})"
+    else:
+        account = "doctl's current context (none named: digitalocean.context in tooling.yaml or --context sets one)"
+    name = project or (do_config and (do_config.project_id or do_config.project_name))
+    return f"DigitalOcean: {account}, project {name or '(none)'}."
+
+
 MISSING_PROJECT_MESSAGE = "Pass --project or set digitalocean.project_name / project_id in tooling.yaml"
 
 

@@ -412,3 +412,37 @@ def test_create_droplet_invokes_doctl(
     assert assign_calls == [42]
     assert len(captured_user_data) == 1
     assert captured_user_data[0].startswith("#cloud-config")
+
+
+# --- #146: no doctl login ----------------------------------------------------------------------
+
+
+def test_dry_run_without_a_doctl_login_shows_the_plan_not_a_traceback(
+    capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalpa_tooling.doctl_binary import DoctlCommandError
+
+    def no_login(**_k):
+        raise DoctlCommandError("access token is required", returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.list_account_ssh_key_ids", no_login)
+    rc = create_droplet(
+        "tempu-test", size="s-1vcpu-1gb", region="sgp1", project_id="p", dry_run=True
+    )
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "could not list the account's SSH keys (access token is required)" in err
+    assert "host doctl command: doctl compute droplet create" in err
+
+
+def test_real_run_without_a_doctl_login_exits_with_the_message(
+    capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalpa_tooling.doctl_binary import DoctlCommandError
+
+    def no_login(**_k):
+        raise DoctlCommandError("access token is required", returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.list_account_ssh_key_ids", no_login)
+    assert create_droplet("tempu-test", size="s-1vcpu-1gb", region="sgp1", project_id="p") == 1
+    assert "access token is required" in capsys.readouterr().err
