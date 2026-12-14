@@ -33,7 +33,7 @@ def test_staged_files_are_0600_even_with_a_permissive_umask(monkeypatch) -> None
             created.append((Path(path).name, mode))
         return real_open(path, flags, mode, **kw)
 
-    monkeypatch.setattr(ssh_install.os, "open", spy_open)
+    monkeypatch.setattr(os, "open", spy_open)  # os itself: code that never calls os.open fails the assertion below
     old_umask = os.umask(0)  # the worst case: nothing masked off
     try:
         rc = ssh_install.install_files_via_ssh(
