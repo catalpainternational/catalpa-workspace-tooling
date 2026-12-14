@@ -256,6 +256,23 @@ def _project_droplets(
     return matched
 
 
+def find_project_droplet_by_name(
+    project_id: str,
+    name: str,
+    *,
+    context: str | None,
+) -> dict[str, Any] | None:
+    """Return the droplet if ``name`` already exists in the project (case-insensitive)."""
+    target = name.strip().lower()
+    if not target:
+        return None
+    for droplet in _project_droplets(project_id, context=context):
+        existing = str(droplet.get("name", "")).strip().lower()
+        if existing == target:
+            return droplet
+    return None
+
+
 def find_project_droplet_id_by_name(
     project_id: str,
     name: str,
@@ -263,14 +280,8 @@ def find_project_droplet_id_by_name(
     context: str | None,
 ) -> int | None:
     """Return the droplet id if ``name`` already exists in the project (case-insensitive)."""
-    target = name.strip().lower()
-    if not target:
-        return None
-    for droplet in _project_droplets(project_id, context=context):
-        existing = str(droplet.get("name", "")).strip().lower()
-        if existing == target:
-            return int(droplet.get("id", 0))
-    return None
+    droplet = find_project_droplet_by_name(project_id, name, context=context)
+    return int(droplet.get("id", 0)) if droplet is not None else None
 
 
 def _print_droplet_table(

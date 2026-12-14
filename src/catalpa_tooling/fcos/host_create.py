@@ -47,38 +47,9 @@ def _parser(env_name: str) -> argparse.ArgumentParser:
             "Ignition, the DNS records, then `host provision`."
         ),
     )
-    p.add_argument("--size", help="Droplet size (default: digitalocean.size in info.yaml, then tooling.yaml)")
-    p.add_argument(
-        "--image",
-        help="The account's Fedora CoreOS image ID (default: digitalocean.image in info.yaml, then tooling.yaml)",
-    )
-    p.add_argument("--region", help="Region (default: digitalocean.region in info.yaml, then tooling.yaml)")
-    p.add_argument(
-        "--ssh-key", action="append", dest="ssh_keys", default=[], metavar="ID|FINGERPRINT",
-        help="DigitalOcean requires one; it gets no login (Ignition sets the keys). Default: the account's",
-    )  # fmt: skip
-    p.add_argument("--project", metavar="NAME|UUID", help="Project (default: digitalocean.* in tooling.yaml)")
-    p.add_argument("--context", help="doctl authentication context")
-    p.add_argument("--dry-run", action="store_true", help="Show the plan; create nothing.")
-    p.add_argument(
-        "--no-start",
-        action="store_true",
-        help="Provision but don't start the stack: restore the database and media first, then "
-        "`host provision` starts it.",
-    )
-    p.add_argument("--no-provision", action="store_true", help="Stop once the droplet and DNS exist.")
-    p.add_argument(
-        "--no-dns",
-        action="store_true",
-        help="Do everything except the DNS records (and the host-key alias for a hostname docker_host), "
-        "so a live name keeps pointing where it does (pre-building a host); an IP docker_host "
-        "still follows the new droplet. `dk <env> host --sync-dns` does the rest later.",
-    )
-    p.add_argument(
-        "--empty",
-        action="store_true",
-        help="Start with no data even on a new volume: don't restore backups (a new env, a clean test).",
-    )
+    from catalpa_tooling.host_create_args import add_host_create_arguments
+
+    add_host_create_arguments(p, "quadlet")
     return p
 
 

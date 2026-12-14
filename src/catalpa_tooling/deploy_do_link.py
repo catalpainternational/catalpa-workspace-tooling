@@ -15,6 +15,8 @@ import yaml
 from catalpa_tooling.config import ProjectConfig
 
 DEFAULT_SSH_USER = "root"
+#: ``patch_info_docker_host``'s result when it left the file alone (a value it can't edit in place).
+DOCKER_HOST_PATCH_REFUSED = 3
 _INFO_DO_EXAMPLE = """\
 digitalocean:
   droplet_name: my-hostname   # optional; default is {project.name}-{env}
@@ -289,17 +291,39 @@ def patch_info_docker_host(
     *,
     dry_run: bool = False,
 ) -> int:
-    with open(info_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        data = {}
-    data["docker_host"] = docker_host
+    """Set ``docker_host`` in ``info.yaml``, changing nothing else in the file (#323): the
+    key's own line is replaced (or the key appended), so comments, quoting and layout stay."""
+    from catalpa_tooling.yaml_text_edit import UnsupportedEdit, set_top_level_scalar
+
     if dry_run:
         print(f"dry-run: would set docker_host in {info_path}:", file=sys.stderr)
         print(f"  docker_host: {docker_host}", file=sys.stderr)
         return 0
-    with open(info_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
+    with open(info_path, encoding="utf-8", newline="") as f:  # keep CRLF as it is
+        text = f.read()
+    try:
+        new = set_top_level_scalar(text, "docker_host", docker_host)
+    except UnsupportedEdit as exc:
+        print(
+            f"{info_path}: not changed: {exc}. Set docker_host to {docker_host} by hand "
+            "(dk won't rewrite the whole file and lose its comments).",
+            file=sys.stderr,
+        )
+        return DOCKER_HOST_PATCH_REFUSED
+    if new != text:
+        import os
+        import shutil
+        import tempfile
+
+        fd, tmp = tempfile.mkstemp(dir=info_path.parent, prefix=f".{info_path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+            shutil.copymode(info_path, tmp)
+            os.replace(tmp, info_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
     print(f"Updated {info_path}", file=sys.stderr)
     return 0
 
@@ -433,8 +457,16 @@ def _print_host_provisioning_recovery(
     known_hosts_failed: bool = False,
     dns_sync_failed: bool = False,
     dns_verify_failed: bool = False,
+    docker_host_refused: bool = False,
 ) -> None:
-    print("Droplet and docker_host are ready. To finish:", file=sys.stderr)
+    if docker_host_refused:
+        print(
+            "The droplet exists, but docker_host is not set in info.yaml: set it by hand as printed "
+            "above (`host --write` would refuse again). Then:",
+            file=sys.stderr,
+        )
+    else:
+        print("Droplet and docker_host are ready. To finish:", file=sys.stderr)
     if known_hosts_failed:
         print(f"  dk {env_name} host --write", file=sys.stderr)
     if dns_sync_failed:
@@ -462,7 +494,9 @@ def _finish_host_provisioning(
         verify_dns=False,
         recovery_env_name=env_name,
     )
-    if host_rc != 0:
+    if host_rc == DOCKER_HOST_PATCH_REFUSED:
+        failures.append(("docker_host", host_rc))
+    elif host_rc != 0:
         failures.append(("known_hosts", host_rc))
 
     loaded = load_env_info(config, env_name)
@@ -571,6 +605,7 @@ def _finish_host_provisioning(
     _print_host_provisioning_recovery(
         env_name,
         known_hosts_failed=any(name == "known_hosts" for name, _ in failures),
+        docker_host_refused=any(name == "docker_host" for name, _ in failures),
         dns_sync_failed=any(name == "dns_sync" for name, _ in failures),
         dns_verify_failed=any(name == "dns_verify" for name, _ in failures),
     )
@@ -1189,7 +1224,7 @@ def droplet_name_for_env(config: ProjectConfig, env_name: str) -> str | None:
 
 
 def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
-    from catalpa_tooling.cloud_config.render import DEFAULT_TIMEZONE
+    from catalpa_tooling.host_create_args import add_host_create_arguments
 
     p = argparse.ArgumentParser(
         prog=f"dk {env_name} host create",
@@ -1198,51 +1233,7 @@ def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
             "then update docker_host in info.yaml."
         ),
     )
-    p.add_argument(
-        "--project",
-        metavar="NAME|UUID",
-        help="Project name or UUID (default: digitalocean.* in tooling.yaml)",
-    )
-    p.add_argument(
-        "--size",
-        help="Droplet size slug (default: info.yaml digitalocean.size, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--image",
-        help="Image slug (default: info.yaml digitalocean.image, then tooling.yaml, then ubuntu-24-04-x64)",
-    )
-    p.add_argument(
-        "--region",
-        help="Region slug (default: info.yaml digitalocean.region, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--ssh-key",
-        action="append",
-        dest="ssh_keys",
-        default=[],
-        metavar="ID|FINGERPRINT",
-        help="SSH key ID or fingerprint (repeatable; default: all keys from host doctl)",
-    )
-    p.add_argument(
-        "--timezone",
-        help=f"IANA timezone (default: {DEFAULT_TIMEZONE} or digitalocean.timezone)",
-    )
-    p.add_argument("--context", help="Authentication context")
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print cloud-config and host doctl command without creating or patching",
-    )
-    p.add_argument(
-        "--no-monitoring",
-        action="store_true",
-        help="Omit --enable-monitoring (default: install DO metrics agent)",
-    )
-    p.add_argument(
-        "--no-reuse-existing",
-        action="store_true",
-        help="Fail if the env droplet already exists instead of finishing provisioning",
-    )
+    add_host_create_arguments(p, "compose")
     return p
 
 

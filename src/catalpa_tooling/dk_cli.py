@@ -11,6 +11,7 @@ from catalpa_tooling.cli.dk_argv import (
     is_implicit_compose_argv,
     normalize_dk_env_argv,
     normalize_dk_root_argv,
+    _split_env_flags,
     peel_worktree_flag,
     unknown_env_subcommand,
     unknown_env_subcommand_message,
@@ -84,6 +85,19 @@ def _passthrough_dest(parser: argparse.ArgumentParser, ns: argparse.Namespace) -
     return None
 
 
+def _without_dashdash_after_host_create(env_argv: list[str]) -> list[str]:
+    """Drop the ``--`` in ``dk <env> host create -- --size x``. ``host create`` once took the rest
+    of the line as a passthrough, so QUICKSTART told people to put its options after ``--``; it is
+    a real subparser now (#162), where argparse would read what follows ``--`` as operands."""
+    if len(env_argv) < 4:
+        return env_argv
+    _, rest = _split_env_flags(env_argv[1:])
+    if rest[:2] != ["host", "create"] or "--" not in rest:
+        return env_argv
+    j = next(i for i in range(len(env_argv) - 1) if env_argv[i : i + 2] == ["host", "create"])
+    return env_argv[: j + 2] + [tok for tok in env_argv[j + 2 :] if tok != "--"]
+
+
 def _parse_env_argv(parser: argparse.ArgumentParser, env_argv: list[str]) -> argparse.Namespace:
     """Parse ``<env> …``, giving a passthrough subcommand the options argparse left over.
 
@@ -93,6 +107,7 @@ def _parse_env_argv(parser: argparse.ArgumentParser, env_argv: list[str]) -> arg
     they go back on its front; a subcommand without a passthrough still rejects them, and so
     does an option that is not directly after the passthrough's name.
     """
+    env_argv = _without_dashdash_after_host_create(env_argv)
     ns, unknown = parser.parse_known_args(env_argv)
     if unknown:
         dest = _passthrough_dest(parser, ns)
