@@ -156,7 +156,7 @@ def parse_redirect_origins_from_info(info: dict) -> list[str]:
     return []
 
 
-def _dns_origins_value(value: object) -> list[str]:
+def _dns_origins_value(value: object, field: str = "dns_origins") -> list[str]:
     if value is None or value is False:
         return []
     if isinstance(value, str):
@@ -165,7 +165,7 @@ def _dns_origins_value(value: object) -> list[str]:
         tokens = [t for item in value for t in split_env_host_tokens(item)]
     else:
         raise ValueError(
-            "dns_origins must be a string (comma/space separated) or YAML list of "
+            f"{field} must be a string (comma/space separated) or YAML list of "
             f"hostnames/URLs (got {type(value).__name__})"
         )
     return [normalize_site_origin_entry(t) for t in tokens]
@@ -189,9 +189,36 @@ def parse_dns_origins_from_info(info: dict) -> list[str]:
     return []
 
 
+def parse_dns_exclude_origins_from_info(info: dict) -> list[str]:
+    """Return normalized origins from ``dns_exclude_origins`` in ``info.yaml``.
+
+    ``dns_exclude_origins`` lists names whose DNS is managed outside DigitalOcean (a partner's
+    registrar, say). dk never creates, changes, removes or reports drift for them in DO DNS,
+    even when a DO zone matches; ``dk <env> host`` still checks that they resolve to the droplet
+    over public DNS. Same value forms as ``dns_origins``; nested ``env.dns_exclude_origins`` is
+    used only when the top-level field is empty.
+    """
+    field = "dns_exclude_origins"
+    origins = _dns_origins_value(info.get(field), field)
+    if origins:
+        return origins
+    env_block = info.get("env")
+    if isinstance(env_block, dict):
+        return _dns_origins_value(env_block.get(field), field)
+    return []
+
+
+def _host_key(host: str) -> str:
+    host = host.strip().lower()
+    if ":" in host and not host.startswith("["):
+        host = host.split(":", 1)[0]
+    return host
+
+
 def dns_hostnames_from_info(info: dict) -> list[str]:
-    """Hostnames for DNS verify/sync: ``site_origin``, ``redirect_origins``, then
-    ``dns_origins`` (unique)."""
+    """Every hostname the env expects to resolve to its host: ``site_origin``,
+    ``redirect_origins``, then ``dns_origins`` (unique). Includes names listed in
+    ``dns_exclude_origins``; use :func:`do_dns_hostnames_from_info` for the DO-managed ones."""
     seen: set[str] = set()
     hosts: list[str] = []
     for origin in (
@@ -204,6 +231,19 @@ def dns_hostnames_from_info(info: dict) -> list[str]:
                 seen.add(host)
                 hosts.append(host)
     return hosts
+
+
+def dns_excluded_hostnames_from_info(info: dict) -> list[str]:
+    """Hostnames from ``dns_exclude_origins`` that are also among :func:`dns_hostnames_from_info`."""
+    excluded = {_host_key(h) for h in hostnames_from_origins(parse_dns_exclude_origins_from_info(info))}
+    return [h for h in dns_hostnames_from_info(info) if _host_key(h) in excluded]
+
+
+def do_dns_hostnames_from_info(info: dict) -> list[str]:
+    """Hostnames dk manages in DigitalOcean DNS: :func:`dns_hostnames_from_info` minus
+    ``dns_exclude_origins``."""
+    skip = set(map(_host_key, dns_excluded_hostnames_from_info(info)))
+    return [h for h in dns_hostnames_from_info(info) if _host_key(h) not in skip]
 
 
 def primary_site_origin_from_info(info: dict) -> str:
