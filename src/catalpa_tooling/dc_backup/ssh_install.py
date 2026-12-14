@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -56,8 +57,10 @@ def install_files_via_ssh(
         local_paths: list[Path] = []
         for name, content, _mode in files:
             p = local_dir / name
-            p.write_text(content, encoding="utf-8")
-            p.chmod(0o600)
+            # Created 0600 from the start (never briefly world-readable, whatever the umask).
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
             local_paths.append(p)
         remote_stage = f"/tmp/catalpa-dc-backup-{Path(td).name}"
         stage_mkdir = run_cmd(
