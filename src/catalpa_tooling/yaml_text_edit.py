@@ -46,34 +46,62 @@ def _trailing_comment(rest: str) -> str:
     return f"  {m.group(1)}" if m else ""
 
 
+def _multi_document(text: str) -> bool:
+    markers = [ln for ln in text.splitlines() if re.match(r"^(---|\.\.\.)(\s|$)", ln)]
+    # one leading `---` is just a start marker
+    return len(markers) > (1 if markers and markers[0].startswith("---") and text.lstrip().startswith("---") else 0)
+
+
 def set_top_level_scalar(text: str, key: str, value: object) -> str:
     """``text`` with top-level ``key`` set to the scalar ``value``.
 
     An existing ``key:`` line is replaced in place (its trailing comment stays); a missing key is
-    appended after the last line. Raises ``UnsupportedEdit`` when the existing value is not a
-    one-line scalar, so a caller can say so instead of mangling it.
+    appended after the last line. Raises ``UnsupportedEdit``, saying why, rather than guess when
+    the file is not a single plain mapping document (BOM, several documents, invalid YAML), the
+    key is duplicated, its value spans several lines, or the edit would not read back as
+    ``value``.
     """
+    if text.startswith("\ufeff"):
+        raise UnsupportedEdit("the file starts with a byte order mark")
+    if _multi_document(text):
+        raise UnsupportedEdit("the file has several YAML documents (or a `...` end marker)")
+    try:
+        before = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise UnsupportedEdit(f"the file is not valid YAML ({exc.__class__.__name__})") from exc
+    if before is not None and not isinstance(before, dict):
+        raise UnsupportedEdit("the file is not a mapping")
+
     new_line = _scalar_line(key, value)
+    nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines(keepends=True)
     pattern = re.compile(rf"^{re.escape(key)}:(?P<rest>[ \t]*.*)$")
-    for i, line in enumerate(lines):
-        m = pattern.match(line.rstrip("\r\n"))
-        if not m:
-            continue
-        rest = m.group("rest").strip()
-        if rest.startswith(("|", ">")) or rest.startswith(("[", "{")) and not rest.rstrip().endswith(("]", "}")):
-            raise UnsupportedEdit(f"{key} is a block value")
-        if not rest or rest.startswith("#"):
-            # Empty: a scalar (null), unless an indented block or a list follows.
-            for nxt in lines[i + 1 :]:
-                if not nxt.strip() or nxt.lstrip().startswith("#"):
-                    continue
-                if nxt[:1] in {" ", "\t"} or nxt.startswith("- "):
-                    raise UnsupportedEdit(f"{key} is a mapping or list")
-                break
+    hits = [i for i, ln in enumerate(lines) if pattern.match(ln.rstrip("\r\n"))]
+    if len(hits) > 1:
+        raise UnsupportedEdit(f"{key} appears {len(hits)} times at the top level")
+    if hits:
+        i = hits[0]
+        line = lines[i]
+        rest = pattern.match(line.rstrip("\r\n")).group("rest").strip()
+        if rest.startswith(("|", ">")):
+            raise UnsupportedEdit(f"{key} is a block scalar")
+        for nxt in lines[i + 1 :]:
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                continue
+            if nxt[:1] in {" ", "\t"} or (not rest and nxt.startswith("- ")):
+                raise UnsupportedEdit(f"{key}'s value spans several lines (or is a mapping or list)")
+            break
         eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
         comment = _trailing_comment(rest) if rest and not rest.startswith("#") else (f"  {rest}" if rest else "")
         lines[i] = f"{new_line}{comment}{eol}"
-        return "".join(lines)
-    sep = "" if not text or text.endswith("\n") else "\n"
-    return f"{text}{sep}{new_line}\n"
+        new = "".join(lines)
+    else:
+        sep = "" if not text or text.endswith("\n") else nl
+        new = f"{text}{sep}{new_line}{nl}"
+    try:
+        after = yaml.safe_load(new)
+    except yaml.YAMLError as exc:
+        raise UnsupportedEdit("the edit would not leave valid YAML") from exc
+    if not isinstance(after, dict) or after.get(key) != value:
+        raise UnsupportedEdit(f"the edit would not set {key} (the line is not a plain one-line value)")
+    return new
