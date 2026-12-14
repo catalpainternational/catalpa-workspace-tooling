@@ -34,6 +34,8 @@ _NOT_SECRET_SUFFIXES = ("FILE", "_PATH", "IDENTITY", "STDIN")
 _REFERENCE_FLAGS = ("--secret",)
 
 _ASSIGNMENT_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+# ``sh -c SCRIPT`` / ``bash -lc SCRIPT``: the next argument is a script, not a ``KEY=value``.
+_SHELL_C_FLAG = re.compile(r"^-[A-Za-z]*c$")
 
 
 def is_secret_key(key: str) -> bool:
@@ -61,10 +63,18 @@ def redact_env_text(content: str) -> str:
 def redact_argv(argv: Sequence[str]) -> list[str]:
     """``argv`` with secret values hidden: ``KEY=value`` and ``--flag=value`` for a secret name, and
     the value after a bare ``--password``-style flag. ``-e NAME`` (value taken from the environment)
-    has no value to hide and is kept."""
+    has no value to hide and is kept. The script given to ``sh -c`` is kept whole: dk's scripts read
+    secrets from files and never hold them as literals (a script that starts ``PGPASSWORD=; if ...``
+    is not an assignment)."""
     out: list[str] = []
     hide_next = False
+    previous = ""
     for arg in argv:
+        was_previous, previous = previous, arg
+        if _SHELL_C_FLAG.match(was_previous):
+            hide_next = False
+            out.append(arg)
+            continue
         if hide_next:
             hide_next = False
             out.append(REDACTED)

@@ -71,3 +71,15 @@ def test_run_echoes_redacted_command_but_runs_the_real_one(capsys: pytest.Captur
     err = capsys.readouterr().err
     assert "abc123" not in err and f"API_TOKEN={REDACTED}" in err
     assert r.stdout == "API_TOKEN=abc123"
+
+
+def test_redact_argv_keeps_the_script_given_to_sh_c() -> None:
+    """The real db fragment starts ``PGPASSWORD=;``; it is a script, so the echo must still show it."""
+    from catalpa_tooling.db_password import PGPASSWORD_EXPORT
+
+    script = PGPASSWORD_EXPORT + "pg_dump -Fc app"
+    for shell_flag in ("-c", "-lc", "-ec"):
+        argv = ["docker", "exec", "db", "sh", shell_flag, script]
+        assert redact_argv(argv) == argv
+    # An assignment that is not behind -c is still hidden.
+    assert redact_argv(["env", "PGPASSWORD=hunter2", "psql"]) == ["env", f"PGPASSWORD={REDACTED}", "psql"]
