@@ -1505,3 +1505,213 @@ def test_host_create_login_failure_is_not_reported_as_a_droplet_lookup_failure(
     assert cmd_env_host_create(config, "prod", ["--project", "p"]) == 1
     err = capsys.readouterr().err
     assert "dk digoc auth init" in err and "Could not look up droplet" not in err
+
+EXPECTED_HOST = ".".join(["app", "example", "org"])
+
+
+def _words(text: str) -> set[str]:
+    """The whitespace-separated words of ``text`` without surrounding punctuation."""
+    return {w.strip(":,;()'\"") for w in text.split()}
+
+
+def _dry_run_env(tmp_path: Path, info: str = "description: test\n") -> tuple:
+    config = _load_test_config(tmp_path)
+    env_dir = tmp_path / "docker" / "envs" / "prod"
+    env_dir.mkdir(parents=True)
+    (env_dir / "info.yaml").write_text(info, encoding="utf-8")
+    return config, env_dir / "info.yaml"
+
+
+def test_host_create_dry_run_without_a_project_fails_like_the_real_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#325: no project configured and no --project: the dry run stops, as the real run does."""
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+    from catalpa_tooling.doctl_projects import MISSING_PROJECT_MESSAGE
+
+    config, _ = _dry_run_env(tmp_path)
+    created: list[str] = []
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: created.append("x") or 0)
+    assert cmd_env_host_create(config, "prod", ["--dry-run"]) == 1
+    assert MISSING_PROJECT_MESSAGE in capsys.readouterr().err
+    assert created == []
+    # ... and the global --dry-run spelling
+    assert cmd_env_host_create(config, "prod", [], global_dry_run=True) == 1
+    # a named project is enough for a dry run (it can't ask DigitalOcean whether it exists)
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda **k: [])
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "Some Project"]) == 0
+
+
+def test_host_create_dry_run_shows_firewall_dns_known_hosts_and_docker_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#326: the steps after the droplet exists are printed, and none of them is done."""
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config, info_path = _dry_run_env(
+        tmp_path,
+        "site_origin: https://app.example.org\ndocker_host: ssh://root@1.2.3.4\n",
+    )
+    before = info_path.read_text(encoding="utf-8")
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda **k: ["example.org"])
+    doctl_calls: list[list[str]] = []
+
+    def fake_doctl_json(args, **_k):  # reads only: no zone has records yet
+        doctl_calls.append(list(args))
+        return []
+
+    monkeypatch.setattr("catalpa_tooling.doctl_binary.run_doctl_json", fake_doctl_json)
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_binary.run_doctl",
+        lambda *a, **k: pytest.fail("a dry run must not change anything through doctl"),
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.ensure_known_host",
+        lambda *a, **k: pytest.fail("a dry run must not scan host keys"),
+    )
+
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "dry-run: firewall dk-" in err and "in " in err
+    assert "would set docker_host" in err and "<droplet-ip>" in err
+    assert "would register <droplet-ip>'s SSH host key" in err
+    assert EXPECTED_HOST in _words(err)
+    assert "would be pointed at <droplet-ip>" in err
+    assert info_path.read_text(encoding="utf-8") == before
+    assert all(a[:2] in (["compute", "domain"],) for a in doctl_calls)
+
+
+def test_host_create_dry_run_dns_falls_back_to_names_without_a_doctl_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+    from catalpa_tooling.doctl_binary import DoctlCommandError
+
+    config, _ = _dry_run_env(tmp_path, "site_origin: https://app.example.org\n")
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+
+    def no_login(**_k):
+        raise DoctlCommandError("access token is required", returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", no_login)
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "could not ask DigitalOcean which domains it manages" in err
+    assert EXPECTED_HOST in _words(err)
+
+
+def test_host_create_dry_run_firewall_false_and_storage_volumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config, _ = _dry_run_env(
+        tmp_path,
+        "docker_host: ssh://root@1.2.3.4\ndigitalocean:\n  firewall: false\n  region: sgp1\n  size: s-1vcpu-1gb\n"
+        "storage:\n  volumes:\n    caddy_data:\n      path: /mnt/caddy\n      digitalocean:\n        size_gib: 5\n",
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "no cloud firewall (digitalocean.firewall: false)" in err and "dry-run: firewall dk-" not in err
+    assert "DigitalOcean volume" in err and "(5 GiB)" in err and "/mnt/caddy" in err
+
+# --- a reused droplet that differs from what was requested (#160) ---------------------------------
+
+
+def _existing_droplet(**over) -> dict:
+    d = {
+        "id": 42,
+        "name": "test-prod",
+        "image": {"id": 1, "slug": "ubuntu-24-04-x64"},
+        "size_slug": "s-1vcpu-1gb",
+        "region": {"slug": "sgp1"},
+        "networks": {"v4": []},
+    }
+    d.update(over)
+    return d
+
+
+def test_droplet_differences() -> None:
+    from catalpa_tooling.doctl_droplets import droplet_differences
+
+    d = _existing_droplet()
+    assert droplet_differences(d, image="ubuntu-24-04-x64", size="s-1vcpu-1gb", region="sgp1") == []
+    assert droplet_differences(d, image=None, size=None, region=None) == []
+    assert droplet_differences(d, image="ubuntu-26-04-x64", size="s-2vcpu-4gb", region="fra1") == [
+        "image ubuntu-24-04-x64 (requested ubuntu-26-04-x64)",
+        "size s-1vcpu-1gb (requested s-2vcpu-4gb)",
+        "region sgp1 (requested fra1)",
+    ]
+    # A custom image has an ID and no slug; the requested ID matches it.
+    fcos = _existing_droplet(image={"id": 123456, "slug": ""})
+    assert droplet_differences(fcos, image="123456", size=None, region=None) == []
+    assert droplet_differences(fcos, image="999", size=None, region=None) == ["image 123456 (requested 999)"]
+    # A null slug (deprecated/private image) can't be compared with a requested slug: no warning.
+    null_slug = _existing_droplet(image={"id": 12345, "slug": None})
+    assert droplet_differences(null_slug, image="ubuntu-24-04-x64", size=None, region=None) == []
+    # Case and whitespace don't make a difference.
+    assert droplet_differences(d, image=" Ubuntu-24-04-X64 ", size="S-1VCPU-1GB ", region=" SGP1") == []
+    # JSON without the fields: nothing to compare, nothing to warn about.
+    assert droplet_differences({"id": 1}, image="x", size="y", region="z") == []
+
+
+@pytest.mark.parametrize("where", ["in the project", "outside the project"])
+def test_reusing_a_droplet_warns_when_it_differs(
+    where: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.doctl_droplets import _resolve_existing_droplet_for_create
+
+    droplet = _existing_droplet()
+    inside = where == "in the project"
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.find_project_droplet_by_name",
+        lambda *a, **k: droplet if inside else None,
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.find_project_droplet_id_by_name",
+        lambda *a, **k: 42 if inside else None,
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.deploy_do_link.find_droplet_by_name", lambda *a, **k: droplet
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.ensure_droplet_in_project", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.wait_for_project_droplet_by_name", lambda *a, **k: droplet
+    )
+
+    def run(**requested):
+        return _resolve_existing_droplet_for_create(
+            "test-prod", project_id="p", context=None, reuse_existing=True, **requested
+        )
+
+    assert run(image="ubuntu-26-04-x64", size="s-1vcpu-1gb", region="sgp1") == 0  # warns, never fails
+    err = capsys.readouterr().err
+    assert "Warning" in err and "image ubuntu-24-04-x64 (requested ubuntu-26-04-x64)" in err
+    assert "reused as it is" in err and "size s-1vcpu-1gb" not in err and "region sgp1" not in err
+
+    assert run(image="ubuntu-24-04-x64", size="s-1vcpu-1gb", region="sgp1") == 0
+    assert "Warning" not in capsys.readouterr().err
+
+
+def test_defaulted_image_does_not_warn_through_create_droplet(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Nobody requested an image, so a droplet on an older Ubuntu is not 'different'; an explicit
+    one that differs does warn (the whole path, create_droplet -> reuse)."""
+    from catalpa_tooling.doctl_droplets import create_droplet
+
+    droplet = _existing_droplet(image={"id": 1, "slug": "ubuntu-22-04-x64"})
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.find_project_droplet_id_by_name", lambda *a, **k: 42)
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.find_project_droplet_by_name", lambda *a, **k: droplet)
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.list_account_ssh_key_ids", lambda **k: ("k",))
+    common = dict(size="s-1vcpu-1gb", region="sgp1", project_id="p", reuse_existing=True)
+
+    assert create_droplet("test-prod", **common) == 0
+    err = capsys.readouterr().err
+    assert "continuing provisioning" in err and "Warning" not in err
+
+    assert create_droplet("test-prod", image="ubuntu-24-04-x64", **common) == 0
+    assert "image ubuntu-22-04-x64 (requested ubuntu-24-04-x64)" in capsys.readouterr().err

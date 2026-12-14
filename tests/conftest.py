@@ -19,6 +19,7 @@ _DOCTL_RESOLUTION_TEST_FILES = frozenset(
         "test_doctl_binary.py",
         "test_doctl_cache.py",
         "test_doctl_missing.py",
+        "test_host_create_login_failure.py",
     }
 )
 

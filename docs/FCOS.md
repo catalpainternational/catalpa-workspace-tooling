@@ -435,9 +435,15 @@ Secrets on the host that the render doesn't list are reported, never removed.
 **Provisioning a new host.**
 
 ```bash
-dk <env> host create --dry-run   # the plan: volume (new, or the one kept), droplet, DNS
+dk <env> host create --dry-run   # the plan: volume (new, or the one kept), droplet, firewall, DNS, known_hosts
 dk <env> host create             # then provisions it; on a new volume, restores first
 ```
+
+`--dry-run` runs the same checks on your settings as the real run (no DigitalOcean project configured
+stops it too) and lists every step: the cloud firewall rules, the DNS records, `docker_host` and the
+SSH host keys. The new IP shows as `<droplet-ip>`. It cannot ask DigitalOcean whether a named project,
+droplet or volume exists, nor whether attaching a compose host's storage volumes will work (that
+needs the droplet), so those failures only show in the real run.
 
 `host create` (tooling 2.0 M6), in order:
 

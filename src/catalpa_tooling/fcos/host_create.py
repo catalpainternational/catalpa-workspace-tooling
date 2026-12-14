@@ -47,38 +47,9 @@ def _parser(env_name: str) -> argparse.ArgumentParser:
             "Ignition, the DNS records, then `host provision`."
         ),
     )
-    p.add_argument("--size", help="Droplet size (default: digitalocean.size in info.yaml, then tooling.yaml)")
-    p.add_argument(
-        "--image",
-        help="The account's Fedora CoreOS image ID (default: digitalocean.image in info.yaml, then tooling.yaml)",
-    )
-    p.add_argument("--region", help="Region (default: digitalocean.region in info.yaml, then tooling.yaml)")
-    p.add_argument(
-        "--ssh-key", action="append", dest="ssh_keys", default=[], metavar="ID|FINGERPRINT",
-        help="DigitalOcean requires one; it gets no login (Ignition sets the keys). Default: the account's",
-    )  # fmt: skip
-    p.add_argument("--project", metavar="NAME|UUID", help="Project (default: digitalocean.* in tooling.yaml)")
-    p.add_argument("--context", help="doctl authentication context")
-    p.add_argument("--dry-run", action="store_true", help="Show the plan; create nothing.")
-    p.add_argument(
-        "--no-start",
-        action="store_true",
-        help="Provision but don't start the stack: restore the database and media first, then "
-        "`host provision` starts it.",
-    )
-    p.add_argument("--no-provision", action="store_true", help="Stop once the droplet and DNS exist.")
-    p.add_argument(
-        "--no-dns",
-        action="store_true",
-        help="Do everything except the DNS records (and the host-key alias for a hostname docker_host), "
-        "so a live name keeps pointing where it does (pre-building a host); an IP docker_host "
-        "still follows the new droplet. `dk <env> host --sync-dns` does the rest later.",
-    )
-    p.add_argument(
-        "--empty",
-        action="store_true",
-        help="Start with no data even on a new volume: don't restore backups (a new env, a clean test).",
-    )
+    from catalpa_tooling.host_create_args import add_host_create_arguments
+
+    add_host_create_arguments(p, "quadlet")
     return p
 
 
@@ -217,7 +188,10 @@ def cmd_quadlet_host_create(
 
     try:
         if dry_run:
-            project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+            try:
+                project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+            except SystemExit:
+                return 1
         else:
             from catalpa_tooling.doctl_binary import ensure_doctl_available
 
@@ -281,17 +255,7 @@ def cmd_quadlet_host_create(
         return rc
     restore_note = _restore_plan(c, fresh_data=fresh_data, empty=ns.empty)
     if dry_run:
-        fw_note = "" if env_firewall_settings_dry(info) else " (no cloud firewall: digitalocean.firewall: false)"
-        print(
-            f"dry-run: then put the cloud firewall dk-{link.droplet_name} on it{fw_note}, "
-            + (
-                "leave the DNS records alone (--no-dns)"
-                if ns.no_dns
-                else "point the DNS records at the new IP"
-            )
-            + f" and run `host provision` on it. {restore_note}",
-            file=sys.stderr,
-        )
+        _dry_run_after_droplet(config, info, info_path, link.droplet_name, ns, restore_note, context=context)
         print("dry-run: nothing changed; the plan above is what it would do.", file=sys.stderr)
         return 0
 
@@ -434,10 +398,57 @@ def _restore_then_start(config, env_name: str, c, info: dict, ip: str, *, no_sta
     return rc
 
 
-def env_firewall_settings_dry(info: dict):
-    from catalpa_tooling.doctl_firewall import env_firewall_settings
+def _dry_run_after_droplet(
+    config: ProjectConfig, info: dict, info_path: Path, droplet_name: str, ns, restore_note: str, *, context
+) -> None:
+    """The steps after the droplet exists, printed and not done (#326): firewall rules, DNS
+    records, ``docker_host``, known_hosts, then provisioning."""
+    from catalpa_tooling.doctl_binary import DoctlCommandError, DoctlNotFoundError
+    from catalpa_tooling.doctl_domains import DnsConfigError, _do_hostnames, sync_host_dns
+    from catalpa_tooling.doctl_firewall import ensure_droplet_firewall, env_firewall_settings
+    from catalpa_tooling.ssh_known_hosts import ssh_host_from_docker_host
 
-    return env_firewall_settings(info) is not None
+    ip = "<droplet-ip>"
+    alias = None  # a hostname docker_host that gets the new droplet's host key
+    print("dry-run: then, once the droplet is active:", file=sys.stderr)
+    fw = env_firewall_settings(info)
+    if fw is None:
+        print("dry-run: no cloud firewall (digitalocean.firewall: false).", file=sys.stderr)
+    else:
+        ensure_droplet_firewall(droplet_name, "<droplet-id>", fw, context=context, dry_run=True)
+    if ns.no_dns:
+        print(
+            "dry-run: --no-dns: leave the DNS records alone; an IP docker_host would follow "
+            f"the new IP, a hostname one stays ({info_path})",
+            file=sys.stderr,
+        )
+    else:
+        try:
+            sync_host_dns(config, info, droplet_ip=ip, context=context, dry_run=True)
+        except (DoctlCommandError, DoctlNotFoundError) as exc:
+            try:
+                names = _do_hostnames(info, action="sync", quiet=True)
+            except DnsConfigError as e:
+                print(str(e), file=sys.stderr)
+                names = []
+            print(
+                f"dry-run: DNS: could not ask DigitalOcean which domains it manages ({exc}); would point "
+                f"{', '.join(names) if names else 'no hostnames'} at the new IP where DigitalOcean manages the zone",
+                file=sys.stderr,
+            )
+        docker_host = str(info.get("docker_host") or "")
+        _docker_host_ip_replaced(info_path, ip, dry_run=True)
+        name = ssh_host_from_docker_host(docker_host)
+        if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+            alias = name
+    if ns.no_provision:
+        print("dry-run: --no-provision: stop here.", file=sys.stderr)
+        return
+    # The real run's order: the IP's key first, then the name's alias.
+    print(f"dry-run: would register {ip}'s SSH host key in known_hosts (waits for sshd to answer)", file=sys.stderr)
+    if alias:
+        print(f"dry-run: would give {alias!r} the SSH host key of {ip}", file=sys.stderr)
+    print(f"dry-run: then run `host provision` on it. {restore_note}", file=sys.stderr)
 
 
 def _data_volume(

@@ -57,12 +57,19 @@ def describe_do_target(
     return f"DigitalOcean: {account}, project {name or '(none)'}."
 
 
+MISSING_PROJECT_MESSAGE = "Pass --project or set digitalocean.project_name / project_id in tooling.yaml"
+
+
 def resolve_project_id_dry_run(
     project: str | None,
     *,
     do_config: DigitalOceanConfig | None,
 ) -> str:
-    """Placeholder project UUID for ``droplets create --dry-run`` (no host ``doctl``)."""
+    """Placeholder project UUID for ``droplets create --dry-run`` (no host ``doctl``).
+
+    A dry run makes no ``doctl`` call, so it cannot tell whether a named project exists, but it
+    fails exactly as the real run does when no project is configured at all (#325).
+    """
     if project:
         candidate = project.strip()
         if _is_uuid(candidate):
@@ -72,7 +79,8 @@ def resolve_project_id_dry_run(
         return do_config.project_id
     if do_config and do_config.project_name:
         return f"<project:{do_config.project_name}>"
-    return "<project-id>"
+    print(MISSING_PROJECT_MESSAGE, file=sys.stderr)
+    raise SystemExit(1)
 
 
 def resolve_project_id(
@@ -102,10 +110,7 @@ def resolve_project_id(
     if do_config and do_config.project_name:
         return resolve_project_id(do_config.project_name, do_config=None, context=effective_context)
 
-    print(
-        "Pass --project or set digitalocean.project_name / project_id in tooling.yaml",
-        file=sys.stderr,
-    )
+    print(MISSING_PROJECT_MESSAGE, file=sys.stderr)
     raise SystemExit(1)
 
 
@@ -269,6 +274,23 @@ def _project_droplets(
     return matched
 
 
+def find_project_droplet_by_name(
+    project_id: str,
+    name: str,
+    *,
+    context: str | None,
+) -> dict[str, Any] | None:
+    """Return the droplet if ``name`` already exists in the project (case-insensitive)."""
+    target = name.strip().lower()
+    if not target:
+        return None
+    for droplet in _project_droplets(project_id, context=context):
+        existing = str(droplet.get("name", "")).strip().lower()
+        if existing == target:
+            return droplet
+    return None
+
+
 def find_project_droplet_id_by_name(
     project_id: str,
     name: str,
@@ -276,14 +298,8 @@ def find_project_droplet_id_by_name(
     context: str | None,
 ) -> int | None:
     """Return the droplet id if ``name`` already exists in the project (case-insensitive)."""
-    target = name.strip().lower()
-    if not target:
-        return None
-    for droplet in _project_droplets(project_id, context=context):
-        existing = str(droplet.get("name", "")).strip().lower()
-        if existing == target:
-            return int(droplet.get("id", 0))
-    return None
+    droplet = find_project_droplet_by_name(project_id, name, context=context)
+    return int(droplet.get("id", 0)) if droplet is not None else None
 
 
 def _print_droplet_table(
