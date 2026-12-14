@@ -1,0 +1,1 @@
+- Fix: the FCOS pgBackRest backup unit no longer has `Requires=db.service`, so a backup timer can't start `db` on a host built with `--no-start` (#330). With `db` stopped the backup now fails instead. Re-render and update existing hosts to pick it up.

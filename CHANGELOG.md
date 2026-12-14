@@ -2,14 +2,8 @@
 
 ## Unreleased
 
-- `dk <env> start` on a quadlet env clears failed one-shots (`migrate`, `collectstatic`) that are `PartOf=` the units it
-  starts, so one that failed at boot runs again with `django` (#331).
-- `dk <env> manage` allocates a tty only when stdin and stdout are terminals, so `dk dev manage shell < script.py`
-  works from a real terminal (#320).
-- A `-y`/`--yes` after the command of `manage`, `exec`, `run`, `docker` or `compose exec|run` now reaches that
-  command instead of being taken as dk's. dk's own flag goes before the command: `dk dev --yes manage …`.
-  `compose down -v --yes` and the other commands are unchanged (#164).
-- Fix: the FCOS pgBackRest backup unit no longer has `Requires=db.service`, so a backup timer can't start `db` on a host built with `--no-start` (#330). With `db` stopped the backup now fails instead. Re-render and update existing hosts to pick it up.
+Pending entries are one file each in [`changelog.d/`](changelog.d/README.md); `scripts/finalize-changelog.sh`
+assembles them into the next version's section at release.
 
 ## 2.0.0
 
