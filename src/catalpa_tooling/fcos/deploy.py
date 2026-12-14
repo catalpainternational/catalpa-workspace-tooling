@@ -103,11 +103,7 @@ def start_what_is_down(target: h.Host, c: h.Committed) -> list[str]:
     down = [u for u, s in zip(user_units, states, strict=False) if s != "active"]
     if not down:
         return []
-    related = sorted(
-        f"{stem}.service"
-        for stem, (_d, _t, is_user) in h._quadlets(c).items()
-        if is_user and h.long_running(c, stem) in down
-    )
+    related = h.oneshots_of(c, down)
     proxy = c.manifest.get("proxy")
     sockets = [f"{proxy}.socket"] if proxy else []
     q = " ".join(shlex.quote(u) for u in related)

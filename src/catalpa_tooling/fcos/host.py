@@ -464,6 +464,17 @@ def long_running(c: Committed, stem: str) -> str | None:
     return m.group(1) if m else None
 
 
+def oneshots_of(c: Committed, units: list[str]) -> list[str]:
+    """The account units of ``units`` and of the one-shots that are ``PartOf`` them (``migrate``,
+    ``collectstatic`` → ``django``). ``reset-failed`` on this list lets a one-shot that failed
+    earlier (say, at boot before the images were pulled) run again when ``units`` start."""
+    return sorted(
+        f"{stem}.service"
+        for stem, (_d, _t, is_user) in _quadlets(c).items()
+        if is_user and long_running(c, stem) in units
+    )
+
+
 def restarts_for(c: Committed, dests: list[str], *, secrets: list[str] = ()) -> Restarts:
     """Units to restart after ``dests`` changed (and/or ``secrets`` were replaced)."""
     r = Restarts()
