@@ -180,8 +180,8 @@ def test_normalize_dk_env_argv_trailing_yes() -> None:
         # host create parses its own options, so a --yes among them is dk's, not a passthrough's.
         (
             ["staging", "host", "create", "--yes", "--size", "s-1vcpu-1gb"],
-            "host_create_args",
-            ["--size", "s-1vcpu-1gb"],
+            "host_create_size",
+            "s-1vcpu-1gb",
         ),
     ],
 )
@@ -319,15 +319,14 @@ def test_dk_argcomplete_env_subcommands(tooling_repo: Path, monkeypatch: pytest.
     [
         (
             ["staging", "host", "create", "--ssh-key", "aa:bb", "--size", "s-4vcpu-8gb"],
-            "host_create_args",
-            ["--ssh-key", "aa:bb", "--size", "s-4vcpu-8gb"],
+            "host_create_ssh_keys",
+            ["aa:bb"],
         ),
         (
             ["staging", "--dry-run", "host", "create", "--ssh-key=aa:bb", "--size=s-4vcpu-8gb"],
-            "host_create_args",
-            ["--ssh-key=aa:bb", "--size=s-4vcpu-8gb"],
+            "host_create_size",
+            "s-4vcpu-8gb",
         ),
-        (["staging", "host", "create", "--help"], "host_create_args", ["--help"]),
         # The same leading-option refusal hit every other passthrough (#154 review).
         (["staging", "compose", "-f", "x.yml", "up"], "compose_argv", ["-f", "x.yml", "up"]),
         (["staging", "docker", "--version"], "docker_argv", ["--version"]),
@@ -458,3 +457,117 @@ def test_manage_allocates_tty_only_for_a_terminal(tooling_repo: Path, monkeypatc
         ns = dk_cli._parse_dk(config, ["local", "manage", "shell"], build_dk_parser(config))
         assert env_handlers.handle_env_command(ns, config) == 0
         assert len(seen) == 1 and ("-T" in seen[0]) is expect_T, (stdin_tty, stdout_tty, seen)
+
+
+# --- `host create` is a real subparser (#162) ---------------------------------------------------
+
+
+def _host_create_parser(tooling_repo: Path, monkeypatch: pytest.MonkeyPatch) -> argparse.ArgumentParser:
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    parser = build_dk_parser(config)
+    env = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices["staging"]
+    host = next(a for a in env._actions if isinstance(a, argparse._SubParsersAction)).choices["host"]
+    return next(a for a in host._actions if isinstance(a, argparse._SubParsersAction)).choices["create"]
+
+
+def test_host_create_subparser_lists_the_real_options(tooling_repo, monkeypatch, capsys) -> None:
+    create = _host_create_parser(tooling_repo, monkeypatch)
+    flags = {f for a in create._actions for f in a.option_strings}
+    assert {
+        "--ssh-key", "--size", "--image", "--region", "--project", "--context", "--dry-run",
+        "--timezone", "--no-monitoring", "--no-reuse-existing",
+        "--no-start", "--no-provision", "--no-dns", "--empty", "-h",
+    } <= flags  # fmt: skip
+    assert not any(a.nargs == argparse.REMAINDER for a in create._actions)
+    with pytest.raises(SystemExit) as exc:
+        create.parse_args(["-h"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "--ssh-key" in out and "--no-dns" in out and "rendered hosts" in out
+
+
+def test_host_create_options_are_declared_once() -> None:
+    """The union parser and both commands' own parsers come from one declaration."""
+    from catalpa_tooling.deploy_do_link import _host_create_parser as compose_parser
+    from catalpa_tooling.fcos.host_create import _parser as quadlet_parser
+
+    def flags(p: argparse.ArgumentParser) -> set[str]:
+        return {f for a in p._actions for f in a.option_strings}
+
+    union = argparse.ArgumentParser()
+    from catalpa_tooling.host_create_args import add_host_create_arguments
+
+    add_host_create_arguments(union)
+    assert flags(union) == flags(compose_parser("e")) | flags(quadlet_parser("e"))
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["staging", "host", "create"], []),
+        (
+            ["staging", "host", "create", "--ssh-key", "a", "--ssh-key", "b", "--size", "s", "--no-dns"],
+            ["--size", "s", "--ssh-key", "a", "--ssh-key", "b", "--no-dns"],
+        ),
+        # The old QUICKSTART spelling: options after `--`.
+        (["staging", "host", "create", "--", "--size", "s"], ["--size", "s"]),
+        # --dry-run in either place.
+        (["staging", "host", "create", "--dry-run", "--project", "P"], ["--project", "P", "--dry-run"]),
+    ],
+)
+def test_host_create_namespace_round_trips_to_argv(tooling_repo, monkeypatch, argv, expected) -> None:
+    from catalpa_tooling import dk_cli
+    from catalpa_tooling.host_create_args import host_create_argv
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    ns = dk_cli._parse_dk(config, argv, build_dk_parser(config))
+    assert host_create_argv(ns) == expected
+
+
+def test_host_create_dry_run_before_and_after_both_reach_the_command(tooling_repo, monkeypatch) -> None:
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    before = dk_cli._parse_dk(config, ["staging", "--dry-run", "host", "create"], build_dk_parser(config))
+    after = dk_cli._parse_dk(config, ["staging", "host", "create", "--dry-run"], build_dk_parser(config))
+    assert before.dry_run is True and not before.host_create_dry_run
+    assert after.dry_run is False and after.host_create_dry_run is True
+
+
+def test_host_create_unknown_option_is_refused(tooling_repo, monkeypatch, capsys) -> None:
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    with pytest.raises(SystemExit) as exc:
+        dk_cli._parse_dk(config, ["staging", "host", "create", "--bogus"], build_dk_parser(config))
+    assert exc.value.code == 2
+    assert "--bogus" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(
+    not __import__("importlib").util.find_spec("argcomplete"),
+    reason="argcomplete not installed",
+)
+def test_dk_argcomplete_offers_host_create_options(tooling_repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import subprocess
+
+    monkeypatch.chdir(tooling_repo)
+    out = tmp_path / "completions"
+    env = os.environ.copy()
+    env["_ARGCOMPLETE"] = "1"
+    line = "dk staging host create --s"
+    env["COMP_LINE"] = line
+    env["COMP_POINT"] = str(len(line))
+    env["COMP_TYPE"] = "9"
+    env["_ARGCOMPLETE_STDOUT_FILENAME"] = str(out)
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.argv = ['dk']; from catalpa_tooling.dk_cli import _main_impl; _main_impl()"],
+        cwd=tooling_repo, env=env, check=False,
+    )  # fmt: skip
+    assert result.returncode == 0
+    words = out.read_text(encoding="utf-8").split("\013")
+    assert "--size" in words

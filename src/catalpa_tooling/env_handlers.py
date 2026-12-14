@@ -509,7 +509,9 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
     if env_command == "host":
         if getattr(ns, "host_command", None) == "create":
-            tail = list(getattr(ns, "host_create_args", None) or [])
+            from catalpa_tooling.host_create_args import host_create_argv
+
+            tail = host_create_argv(ns)
             return cmd_env_host_create(
                 config,
                 env_name,
