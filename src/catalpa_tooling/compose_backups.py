@@ -156,6 +156,42 @@ def pgbackrest(b: ComposeBackend, sub: str, ns: argparse.Namespace, *, dry_run: 
     return 1
 
 
+def stanza_after_up(b: ComposeBackend) -> None:
+    """After a rendered env's ``up``: create the pgBackRest stanza if it is missing (#300).
+
+    On a fresh host ``db`` starts with ``archive_command = pgbackrest archive-push`` before any
+    stanza exists; the async push exits 103, the postmaster treats that as a crashed child and
+    restarts every ~10 s until the stanza is created. ``stanza-create --no-online`` needs an
+    initialised PGDATA, so it cannot run before the first start, but it can run right after it.
+    The flow skips when the stanza is healthy, so this is a cheap no-op on every later deploy.
+    Best effort: a failure here warns and names the manual command; it never fails the deploy.
+    """
+    from catalpa_tooling import pgbackrest_db as pg
+    from catalpa_tooling.pgbackrest_volume_config import (
+        postgres_image_from_env,
+        stanza_create_allowed,
+    )
+
+    env, n = b.env, b.env_name
+    if not (pgbackrest_restore_configured(env) and stanza_create_allowed(env)):
+        return
+    print(f"dk {n}: checking the pgBackRest stanza (a fresh `db` restarts until it exists) …", file=sys.stderr)
+    try:
+        img = postgres_image_from_env(env, config=b.config)
+        rc = pg.run_bkp_db_stanza_create_flow(
+            b.ctx.compose_file, env, image=img, config=b.config, dk_env_name=n
+        )
+    except Exception as e:  # noqa: BLE001 - never fail a deploy that already succeeded
+        print(f"dk {n}: pgBackRest stanza check failed: {e}", file=sys.stderr)
+        rc = 1
+    if rc != 0:
+        print(
+            f"dk {n}: the deploy succeeded, but the pgBackRest stanza is not confirmed. Until it exists `db` "
+            f"restarts about every 10 s. Run `dk {n} db configure stanza-create`.",
+            file=sys.stderr,
+        )
+
+
 def pgbackrest_restore(b: ComposeBackend, extra: list[str], *, yes: bool, dry_run: bool) -> int:
     """pgBackRest restore with the stack stopped (``pgbackrest_db.run_restore_offline``)."""
     from catalpa_tooling.pgbackrest_db import plan_restore_offline, run_restore_offline

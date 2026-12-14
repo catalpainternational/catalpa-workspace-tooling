@@ -186,13 +186,15 @@ What to know before the first `apply` on a host that already runs backups or the
 - **Refused on such an env:** `install-systemd`, `db init --install-systemd`, `db init`, `zabbix install`.
   The message names what to run instead (`render`, `apply`, `secrets push`; for a new host, then `dk <env>`
   and `db configure stanza-create`). `storage ensure` only attaches and mounts DigitalOcean volumes.
-- **A new host with `backups: [db]`: create the stanza promptly.** After `dk <env>` brings `db` up, run
-  `dk <env> db configure stanza-create` and then `dk <env> db configure verify` straight away. Until the
-  stanza exists, `db` restarts about every 10 seconds (the asynchronous `archive-push` exits 103 and the
-  postmaster treats that as a crash; no data is lost), and `dk <env> db info` reports a missing stanza
-  path. `secrets push` takes the stanza name from `credentials.yaml` (`pgbr_s3_write_stanza`) or, when
-  that has none, from `PGBR_S3_WRITE_STANZA` under `env:` in `info.yaml`, so it works before the first
-  `stanza-create`.
+- **A new host with `backups: [db]`: dk creates the stanza after the first `up`.** On a fresh host `db`
+  starts before any stanza exists, so the asynchronous `archive-push` exits 103 and the postmaster restarts
+  `db` about every 10 seconds (no data is lost). A rendered env's `dk <env>` therefore runs the idempotent
+  `db configure stanza-create` itself right after `up` (it skips when the stanza is healthy). If that step
+  can't finish (no repository access yet, say) the deploy still succeeds, dk warns, and you run
+  `dk <env> db configure stanza-create` and `dk <env> db configure verify` straight away; `dk <env> db info`
+  reports a missing stanza path until then. `secrets push` takes the stanza name from `credentials.yaml`
+  (`pgbr_s3_write_stanza`) or, when that has none, from `PGBR_S3_WRITE_STANZA` under `env:` in `info.yaml`,
+  so it works before the first `stanza-create`.
 - **`apply` never touches the application's containers.** Deploying is still a bare `dk <env>`.
 - **No dk on the host side:** the render directory has an `install.sh` and a README, so a host can be
   set up without dk ([HANDOVER.md](HANDOVER.md)).

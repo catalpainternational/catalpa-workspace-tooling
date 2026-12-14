@@ -253,6 +253,10 @@ def ensure_db_service_running(
     return 0
 
 
+_PGDATA_WAIT_TRIES = 30
+_PGDATA_WAIT_SECONDS = 2.0
+
+
 def run_bkp_db_stanza_create_flow(
     compose_file: str,
     env: dict[str, str],
@@ -311,7 +315,13 @@ def run_bkp_db_stanza_create_flow(
         )
         if rc != 0:
             return rc
-        if not _pgdata_has_control_file(docker_env, image, vol_data, pg1_path=pg1):
+        # `up -d` returns before initdb has finished on a fresh volume: give it a moment.
+        for attempt in range(_PGDATA_WAIT_TRIES):
+            if _pgdata_has_control_file(docker_env, image, vol_data, pg1_path=pg1):
+                break
+            if attempt < _PGDATA_WAIT_TRIES - 1:
+                time.sleep(_PGDATA_WAIT_SECONDS)
+        else:
             print(
                 "pgBackRest stanza-create: PGDATA still missing after starting `db`.",
                 file=sys.stderr,

@@ -783,7 +783,7 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     if env_command == "wipe":
         compose_args = ["down", "-v"]
 
-    return _run_compose_path(
+    rc = _run_compose_path(
         ns,
         config,
         info=info,
@@ -797,3 +797,18 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
         storage_volumes=ctx.storage_volumes,
         stack_images_already_built=stack_images_already_built,
     )
+    if rc == 0 and compose_rendered and not dry_run and _brings_up_db(compose_args, config):
+        from catalpa_tooling.compose_backups import stanza_after_up
+        from catalpa_tooling.stack_backend import ComposeBackend
+
+        stanza_after_up(ComposeBackend.with_env(ctx, env_add))
+    return rc
+
+
+def _brings_up_db(compose_args: list[str], config: ProjectConfig) -> bool:
+    """True for ``up`` with no service named (all) or with the db service among them."""
+    if not compose_args or compose_args[0] != "up":
+        return False
+    names = [a for a in compose_args[1:] if not a.startswith("-")]
+    # Flag values (`--scale db=2`, `--timeout 30`) are not services; an unnamed `up` starts all.
+    return not names or config.stack_service("db") in names
