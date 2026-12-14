@@ -155,6 +155,32 @@ def test_ensure_env_file_dry_run_unchanged_shows_existing_file(monkeypatch, caps
     assert "ZBX_SERVER_HOST=old" in out
 
 
+def test_ensure_env_file_dry_run_redacts_tls_psk(monkeypatch, capsys) -> None:
+    """#333: the dry-run preview must not print the PSK, but keeps its (non-secret) identity."""
+    monkeypatch.setattr(zs, "_read_env_file", lambda: None)
+    zs._ensure_env_file(
+        server="z.example",
+        hostname="host1",
+        active_allow=False,
+        dry_run=True,
+        env_defaults={"ZBX_TLSPSK": "deadbeefcafe", "ZBX_TLSPSKIDENTITY": "host1-psk"},
+    )
+    out = capsys.readouterr().out
+    assert "deadbeefcafe" not in out
+    assert "ZBX_TLSPSK=<redacted>" in out
+    assert "ZBX_TLSPSKIDENTITY=host1-psk" in out
+    assert "ZBX_SERVER_HOST=z.example" in out
+
+
+def test_ensure_env_file_dry_run_unchanged_redacts_existing_psk(monkeypatch, capsys) -> None:
+    existing = "ZBX_SERVER_HOST=srv\nZBX_HOSTNAME=h\nZBX_TLSPSK=deadbeefcafe\nZBX_ACTIVE_ALLOW=true\n"
+    monkeypatch.setattr(zs, "_read_env_file", lambda: existing)
+    zs._ensure_env_file(
+        server=None, hostname=None, active_allow=None, dry_run=True, env_defaults=None
+    )
+    assert "deadbeefcafe" not in capsys.readouterr().out
+
+
 def test_merge_env_keys_adds_docker_and_app_metadata_when_missing() -> None:
     existing = (
         "ZBX_SERVER_HOST=srv\n"

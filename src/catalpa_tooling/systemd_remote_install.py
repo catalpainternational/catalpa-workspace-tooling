@@ -64,6 +64,9 @@ def parse_docker_host_to_ssh_target(docker_host: str) -> str:
 
 def _secretish_key(key: str) -> bool:
     u = key.upper()
+    # A TLS PSK is a shared secret; its identity is sent in the clear and is not.
+    if "PSK" in u and not u.endswith("IDENTITY"):
+        return True
     return any(
         x in u
         for x in (
