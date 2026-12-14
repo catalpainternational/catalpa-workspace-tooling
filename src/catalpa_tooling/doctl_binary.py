@@ -214,6 +214,23 @@ def format_doctl_failure(result: subprocess.CompletedProcess[str]) -> str:
     return f"doctl exited {result.returncode}"
 
 
+def explain_doctl_failure(message: str, *, context: str | None) -> str:
+    """``message`` plus what to do about a missing login (#146). doctl says only "access token is
+    required" for an unknown context, a context without a token and no login at all, and never
+    names the context."""
+    if "access token is required" not in message.lower():
+        return message
+    if context:
+        hint = (
+            f"doctl context {context!r} has no token on this machine (not set up, or never "
+            f"logged in). Add it: dk digoc auth init --context {context}  (`dk digoc auth list` "
+            "shows the contexts there are)"
+        )
+    else:
+        hint = "doctl is not logged in: run `dk digoc auth init` (or pass --context NAME)."
+    return f"{message}\n{hint}"
+
+
 def run_doctl_json(
     args: Sequence[str],
     *,
@@ -227,7 +244,10 @@ def run_doctl_json(
     except DoctlNotFoundError:
         raise
     if result.returncode != 0:
-        raise DoctlCommandError(format_doctl_failure(result), returncode=result.returncode)
+        raise DoctlCommandError(
+            explain_doctl_failure(format_doctl_failure(result), context=context),
+            returncode=result.returncode,
+        )
     raw = (result.stdout or "").strip()
     if not raw:
         return []

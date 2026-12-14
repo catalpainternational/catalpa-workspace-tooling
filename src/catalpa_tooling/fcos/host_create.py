@@ -210,6 +210,9 @@ def cmd_quadlet_host_create(
         print(f"{label}: no region: set digitalocean.region in {info_path.name}, or pass --region.", file=sys.stderr)
         return 1
 
+    from catalpa_tooling.doctl_projects import describe_do_target
+
+    print(describe_do_target(ns.project, do_config=do_config, context=context, context_flag=ns.context), file=sys.stderr)
     if dry_run:
         project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
     else:
@@ -336,7 +339,7 @@ def cmd_quadlet_host_create(
     from catalpa_tooling.ssh_known_hosts import alias_known_host, ensure_known_host
 
     target = h.Host(ip)
-    if ensure_known_host(ip, port=target.port, recovery_env_name=env_name) != 0:
+    if ensure_known_host(ip, port=target.port, recovery_env_name=env_name, coreos=True) != 0:
         print(f"The droplet exists; `dk {env_name} host provision --host {ip}` finishes it.", file=sys.stderr)
         return 1
     name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))

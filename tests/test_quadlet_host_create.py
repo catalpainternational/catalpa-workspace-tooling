@@ -399,3 +399,10 @@ def test_a_distribution_slug_is_refused(site, do, capsys) -> None:
     assert cmd_env_host_create(config, "staging", []) == 1
     err = capsys.readouterr().err
     assert "distribution slug" in err and do["calls"] == []
+
+
+def test_host_create_says_which_account_and_project(site, do, capsys) -> None:
+    """#146: before anything is created, the account (doctl context) and project are named."""
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--dry-run", "--context", "acct-b", "--project", "Staging"]) == 0
+    assert "DigitalOcean: doctl context 'acct-b' (--context), project Staging." in capsys.readouterr().err

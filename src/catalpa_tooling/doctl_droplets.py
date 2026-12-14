@@ -93,6 +93,14 @@ def _resolve_ssh_keys(
                 file=sys.stderr,
             )
             return ()
+        except DoctlCommandError as e:
+            # No login (or no token for the context): the plan is still worth showing (#146).
+            print(
+                f"dry-run: could not list the account's SSH keys ({e}); the real run needs "
+                "them (--ssh-key or digitalocean.ssh_keys name them without a lookup).",
+                file=sys.stderr,
+            )
+            return ()
         if keys:
             print(
                 f"Using {len(keys)} SSH key(s) from account (doctl compute ssh-key list).",
@@ -385,9 +393,13 @@ def create_droplet(
         field="timezone",
         default=DEFAULT_TIMEZONE,
     )
-    resolved_keys = _resolve_ssh_keys(
-        ssh_keys, do_config, context=context, dry_run=dry_run
-    )
+    try:
+        resolved_keys = _resolve_ssh_keys(
+            ssh_keys, do_config, context=context, dry_run=dry_run
+        )
+    except DoctlCommandError as e:
+        print(str(e), file=sys.stderr)
+        return e.returncode
     resolved_monitoring = (
         enable_monitoring
         if enable_monitoring is not None

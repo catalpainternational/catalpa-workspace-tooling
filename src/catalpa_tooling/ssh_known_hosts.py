@@ -180,6 +180,7 @@ def _print_ssh_keyscan_failure(
     *,
     recovery_env_name: str | None = None,
     timed_out: bool = False,
+    coreos: bool = False,
 ) -> None:
     print(
         f"ssh-keyscan failed for {host!r} (port {port}): {err}",
@@ -196,6 +197,23 @@ def _print_ssh_keyscan_failure(
             "Ensure the host is reachable and openssh-client (ssh-keyscan) is installed.",
             file=sys.stderr,
         )
+    if coreos and timed_out:
+        # A Fedora CoreOS droplet that took the whole wait and never answered did not start
+        # slowly: it most likely failed its first boot (#146).
+        print(
+            f"{host!r} is a Fedora CoreOS droplet that never answered SSH. Most likely it failed "
+            "its first boot (https://github.com/coreos/ignition/issues/2314: some images or sizes "
+            "never get network on DigitalOcean); the same Ignition booted fine elsewhere. "
+            "Look at its console in the DigitalOcean control panel. If it is dead, recreate it, "
+            "perhaps on another FCOS image version or size:",
+            file=sys.stderr,
+        )
+        if recovery_env_name:
+            print(
+                f"  dk {recovery_env_name} host destroy --keep-volumes && dk {recovery_env_name} host create",
+                file=sys.stderr,
+            )
+        return
     print("SSH may still be starting on the new droplet. Retry:", file=sys.stderr)
     if recovery_env_name:
         print(f"  dk {recovery_env_name} host --write", file=sys.stderr)
@@ -211,8 +229,12 @@ def ensure_known_host(
     timeout_seconds: int = DEFAULT_SSH_READY_TIMEOUT_SECONDS,
     poll_interval: int = DEFAULT_SSH_READY_POLL_INTERVAL,
     recovery_env_name: str | None = None,
+    coreos: bool = False,
 ) -> int:
-    """Append ``host`` keys via ``ssh-keyscan`` if not already in known_hosts. Returns 0 on success."""
+    """Append ``host`` keys via ``ssh-keyscan`` if not already in known_hosts. Returns 0 on success.
+
+    ``coreos``: the host is a Fedora CoreOS droplet, so a wait that runs out is reported as a
+    probable failed first boot rather than a slow start."""
     h = (host or "").strip()
     if not h:
         return 0
@@ -275,6 +297,7 @@ def ensure_known_host(
         last_err or "timed out",
         recovery_env_name=recovery_env_name,
         timed_out=True,
+        coreos=coreos,
     )
     return 1
 
