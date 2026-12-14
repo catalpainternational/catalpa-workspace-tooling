@@ -545,7 +545,7 @@ the render sees both files' names, so a secret can live in either. Compose envs 
 yet.
 
 **Restoring.** Run `host provision --no-start`: on an empty data volume, starting `db` would
-initialise an empty cluster. Restore the database and media, then run `host provision`
+initialise an empty cluster (the backup timers don't start it: the backup unit only orders after `db`, #330; with `db` stopped their runs fail until you provision). Restore the database and media, then run `host provision`
 again. Creating the pgBackRest stanza and the restic repository on a new, empty repository is
 still manual (catalpa-site `docker/envs/fcos-rootless/README.md`).
 
