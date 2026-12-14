@@ -759,3 +759,49 @@ def test_dns_exclude_origins_rejects_bad_type() -> None:
 
     with pytest.raises(ValueError, match="dns_exclude_origins"):
         parse_dns_exclude_origins_from_info({"dns_exclude_origins": 5})
+
+
+# --- review follow-ups ---------------------------------------------------------------
+
+
+def test_hostname_to_zone_requires_label_boundary() -> None:
+    assert hostname_to_zone_and_record_name("notexample.com", ["example.com"]) is None
+
+
+def test_hostname_to_zone_is_case_insensitive() -> None:
+    t = hostname_to_zone_and_record_name("Stats.App.Example.COM", ["example.com"])
+    assert t is not None and (t.zone, t.record_name) == ("example.com", "stats.app")
+
+
+def test_dns_exclude_origins_case_insensitive_and_exact() -> None:
+    from catalpa_tooling.site_origin import do_dns_hostnames_from_info
+
+    info = {
+        "site_origin": ["https://App.Partner.Example", "https://www.partner.example"],
+        "dns_exclude_origins": ["app.partner.example"],
+    }
+    assert do_dns_hostnames_from_info(info) == ["www.partner.example"]
+
+
+def test_dns_exclude_origins_nested_env_form() -> None:
+    from catalpa_tooling.site_origin import do_dns_hostnames_from_info
+
+    info = {"site_origin": "https://a.example.org", "dns_origins": ["b.example.org"],
+            "env": {"dns_exclude_origins": ["b.example.org"]}}
+    assert do_dns_hostnames_from_info(info) == ["a.example.org"]
+
+
+def test_bad_dns_exclude_origins_is_a_clean_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from catalpa_tooling.doctl_domains import remove_host_dns
+
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    info = {"site_origin": "https://example.org", "dns_exclude_origins": 5}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert remove_host_dns(info, droplet_ip="203.0.113.5", context=None) == 1
+    assert capsys.readouterr().err.count("dns_exclude_origins must be") == 3
+    with pytest.raises(DnsConfigError):
+        host_dns_records_at(info, droplet_ip="203.0.113.5", context=None)

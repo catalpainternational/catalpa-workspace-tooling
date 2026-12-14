@@ -71,14 +71,19 @@ def env_shared_domains(info: dict[str, Any]) -> set[str]:
 
 def _do_hostnames(info: dict[str, Any], *, action: str, quiet: bool = False) -> list[str]:
     """Hostnames dk manages in DO DNS; says which names ``dns_exclude_origins`` leaves alone."""
+    try:
+        excluded = dns_excluded_hostnames_from_info(info)
+        hostnames = do_dns_hostnames_from_info(info)
+    except ValueError as e:  # bad dns_origins / dns_exclude_origins value
+        raise DnsConfigError(str(e)) from e
     if not quiet:
-        for host in dns_excluded_hostnames_from_info(info):
+        for host in excluded:
             print(
                 f"Note: {host!r} is externally managed (dns_exclude_origins); "
                 f"leaving DigitalOcean DNS alone, skipping DNS {action}.",
                 file=sys.stderr,
             )
-    return do_dns_hostnames_from_info(info)
+    return hostnames
 
 
 @dataclass(frozen=True)
@@ -389,11 +394,10 @@ def verify_host_dns(
 
     try:
         shared_domains = env_shared_domains(info)
+        hostnames = _do_hostnames(info, action="check")
     except DnsConfigError as e:
         print(str(e), file=sys.stderr)
         return 1
-
-    hostnames = _do_hostnames(info, action="check")
     if not hostnames:
         return 0
 
@@ -642,7 +646,11 @@ def sync_host_dns(
     dry_run: bool = False,
 ) -> int:
     """Create or update A records for ``site_origin``, ``redirect_origins`` and ``dns_origins`` hostnames."""
-    hostnames = _do_hostnames(info, action="sync")
+    try:
+        hostnames = _do_hostnames(info, action="sync")
+    except DnsConfigError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     if not hostnames:
         return 0
 
@@ -710,7 +718,7 @@ def host_dns_records_at(
 ) -> tuple[list[tuple[HostDnsTarget, dict[str, Any]]], list[str]]:
     """The env's A records (``site_origin``/``redirect_origins``/``dns_origins``) that point at ``droplet_ip``,
     and notes for those that point elsewhere: what ``remove_host_dns`` would delete."""
-    hostnames = _do_hostnames(info, action="removal", quiet=True)
+    hostnames = _do_hostnames(info, action="removal", quiet=True)  # raises DnsConfigError
     if not hostnames or not droplet_ip.strip():
         return [], []
     targets, _skipped = targets_from_site_origins(hostnames, list_registered_domains(context=context))
@@ -741,6 +749,9 @@ def remove_host_dns(
             _delete_domain_record(target.zone, record.get("id"), context=context, dry_run=dry_run)
             if not dry_run:
                 print(f"Removed A record {target.hostname!r} -> {droplet_ip}", file=sys.stderr)
+    except DnsConfigError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     except DoctlCommandError as e:
         print(str(e), file=sys.stderr)
         return e.returncode

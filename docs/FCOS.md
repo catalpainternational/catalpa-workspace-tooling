@@ -492,8 +492,8 @@ origins. Without a record Caddy's certificate request for a name fails (`NXDOMAI
 off; once the record exists, `dk <env> restart caddy` makes it ask again.
 
 A name several labels below a managed zone works (`stats.app.example.test` in `example.test`
-gets the record name `stats.app`). To keep a name out of DigitalOcean DNS altogether (its DNS is
-at a partner's registrar), list it in `dns_exclude_origins`: dk never writes, removes or reports
+gets the record name `stats.app`); `host destroy` therefore also removes a hand-made A record for such a name if it points at the droplet's IP (records pointing elsewhere are left alone; the plan is printed first). To keep a name out of DigitalOcean DNS altogether (its DNS is
+at a partner's registrar), list it in `dns_exclude_origins` (exact hostnames only: `partner.example` does not cover `www.partner.example`, list both): dk never writes, removes or reports
 it in DO DNS, and `dk <env> host` still checks it over public DNS. A zone shared by several
 projects, which belongs to none, goes in `digitalocean.shared_domains` to silence the "not
 assigned to the DigitalOcean project" warning. See the README for both.

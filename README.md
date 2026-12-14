@@ -326,11 +326,11 @@ site_origin: https://example.org
 dns_origins: [admin.example.org, stats.example.org]
 ```
 
-Names may sit several labels below a DigitalOcean zone (`stats.app-staging.example.org` in `example.org`, record name `stats.app-staging`); the zone with the longest matching suffix is used.
+Names may sit several labels below a DigitalOcean zone (`stats.app-staging.example.org` in `example.org`, record name `stats.app-staging`); the zone with the longest matching suffix is used. Such names were skipped before; now `host destroy` also removes an exact-name A record for them that points at the droplet's IP, even one made by hand with `doctl`. Records pointing elsewhere are left alone, and the plan is printed first.
 
 ### `dns_exclude_origins` in `info.yaml`
 
-Optional **`dns_exclude_origins`** (same forms as `dns_origins`) lists names whose DNS lives outside DigitalOcean, for example at a partner's registrar. dk never creates, changes, removes or reports drift for them in DigitalOcean DNS (`host create`, `host --sync-dns`, `host destroy`, the DO check of `dk <env> host`), even if your account holds a zone that matches. The rest of the DigitalOcean integration (droplet, firewall, host key) is unchanged, and `dk <env> host` still checks over public DNS that the name resolves to the droplet. Default: nothing excluded. Nested `env.dns_exclude_origins` is used only when the top-level field is empty.
+Optional **`dns_exclude_origins`** (same forms as `dns_origins`) lists names whose DNS lives outside DigitalOcean, for example at a partner's registrar. dk never creates, changes, removes or reports drift for them in DigitalOcean DNS (`host create`, `host --sync-dns`, `host destroy`, the DO check of `dk <env> host`), even if your account holds a zone that matches. The rest of the DigitalOcean integration (droplet, firewall, host key) is unchanged, and `dk <env> host` still checks over public DNS that the name resolves to the droplet. Names are matched exactly and case-insensitively: `partner.example` does not exclude `www.partner.example`; list both if needed. Default: nothing excluded. Nested `env.dns_exclude_origins` is used only when the top-level field is empty.
 
 ```yaml
 site_origin: https://app.partner.example
