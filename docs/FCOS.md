@@ -491,6 +491,13 @@ DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses, which come from
 origins. Without a record Caddy's certificate request for a name fails (`NXDOMAIN`) and backs
 off; once the record exists, `dk <env> restart caddy` makes it ask again.
 
+A name several labels below a managed zone works (`stats.app.example.test` in `example.test`
+gets the record name `stats.app`). To keep a name out of DigitalOcean DNS altogether (its DNS is
+at a partner's registrar), list it in `dns_exclude_origins`: dk never writes, removes or reports
+it in DO DNS, and `dk <env> host` still checks it over public DNS. A zone shared by several
+projects, which belongs to none, goes in `digitalocean.shared_domains` to silence the "not
+assigned to the DigitalOcean project" warning. See the README for both.
+
 `host ignition -o FILE` still compiles the Ignition on its own, for another provider.
 
 Provisioning is safe to run again.

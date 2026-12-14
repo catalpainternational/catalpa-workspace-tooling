@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 from catalpa_tooling.config import ProjectConfig
-from catalpa_tooling.site_origin import dns_hostnames_from_info
+from catalpa_tooling.site_origin import dns_excluded_hostnames_from_info, do_dns_hostnames_from_info
 
 DEFAULT_DNS_TTL = 300
 MIN_DNS_TTL = 30
@@ -36,6 +36,49 @@ def env_dns_ttl(info: dict[str, Any]) -> int:
             f"digitalocean.dns_ttl must be between {MIN_DNS_TTL} and {MAX_DNS_TTL}, got {value}"
         )
     return value
+
+
+class DnsConfigError(ValueError):
+    """Invalid DNS setting in env ``info.yaml`` (``digitalocean.shared_domains``)."""
+
+
+def env_shared_domains(info: dict[str, Any]) -> set[str]:
+    """Zones from ``digitalocean.shared_domains`` (lowercase), exempt from the project-assignment check.
+
+    A zone shared by several projects' envs is deliberately in no single DO project, so dk
+    does not ask for it to be assigned to this env's project. Default: none.
+    """
+    raw = info.get("digitalocean")
+    value = raw.get("shared_domains") if isinstance(raw, dict) else None
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        items: list[Any] = [t for t in re.split(r"[,\s]+", value) if t]
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise DnsConfigError(
+            "digitalocean.shared_domains must be a YAML list of zone names "
+            f"(or a comma-separated string), got {type(value).__name__}"
+        )
+    zones: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise DnsConfigError(f"digitalocean.shared_domains entries must be zone names, got {item!r}")
+        zones.add(item.strip().lower().rstrip("."))
+    return zones
+
+
+def _do_hostnames(info: dict[str, Any], *, action: str, quiet: bool = False) -> list[str]:
+    """Hostnames dk manages in DO DNS; says which names ``dns_exclude_origins`` leaves alone."""
+    if not quiet:
+        for host in dns_excluded_hostnames_from_info(info):
+            print(
+                f"Note: {host!r} is externally managed (dns_exclude_origins); "
+                f"leaving DigitalOcean DNS alone, skipping DNS {action}.",
+                file=sys.stderr,
+            )
+    return do_dns_hostnames_from_info(info)
 
 
 @dataclass(frozen=True)
@@ -83,7 +126,9 @@ def hostname_to_zone_and_record_name(hostname: str, registered_zones: list[str])
         suffix = f".{zone}"
         if host.endswith(suffix):
             label = host[: -len(suffix)]
-            if label and "." not in label:
+            if label:
+                # Names several labels below the zone keep their dots (``stats.app`` in
+                # ``example.org``); DO takes a dotted ``--record-name``.
                 return HostDnsTarget(hostname=host, zone=zone, record_name=label)
     return None
 
@@ -342,7 +387,13 @@ def verify_host_dns(
         resolve_project_id,
     )
 
-    hostnames = dns_hostnames_from_info(info)
+    try:
+        shared_domains = env_shared_domains(info)
+    except DnsConfigError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    hostnames = _do_hostnames(info, action="check")
     if not hostnames:
         return 0
 
@@ -381,7 +432,11 @@ def verify_host_dns(
             pass
         else:
             zones_seen.add(target.zone)
-            if effective_project_id and target.zone.lower() not in project_domains:
+            if (
+                effective_project_id
+                and target.zone.lower() not in project_domains
+                and target.zone.lower() not in shared_domains
+            ):
                 failures.append(
                     f"Domain {target.zone!r} is not assigned to the configured DigitalOcean "
                     f"project. Assign it, e.g.:\n"
@@ -587,7 +642,7 @@ def sync_host_dns(
     dry_run: bool = False,
 ) -> int:
     """Create or update A records for ``site_origin``, ``redirect_origins`` and ``dns_origins`` hostnames."""
-    hostnames = dns_hostnames_from_info(info)
+    hostnames = _do_hostnames(info, action="sync")
     if not hostnames:
         return 0
 
@@ -655,7 +710,7 @@ def host_dns_records_at(
 ) -> tuple[list[tuple[HostDnsTarget, dict[str, Any]]], list[str]]:
     """The env's A records (``site_origin``/``redirect_origins``/``dns_origins``) that point at ``droplet_ip``,
     and notes for those that point elsewhere: what ``remove_host_dns`` would delete."""
-    hostnames = dns_hostnames_from_info(info)
+    hostnames = _do_hostnames(info, action="removal", quiet=True)
     if not hostnames or not droplet_ip.strip():
         return [], []
     targets, _skipped = targets_from_site_origins(hostnames, list_registered_domains(context=context))

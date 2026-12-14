@@ -326,6 +326,26 @@ site_origin: https://example.org
 dns_origins: [admin.example.org, stats.example.org]
 ```
 
+Names may sit several labels below a DigitalOcean zone (`stats.app-staging.example.org` in `example.org`, record name `stats.app-staging`); the zone with the longest matching suffix is used.
+
+### `dns_exclude_origins` in `info.yaml`
+
+Optional **`dns_exclude_origins`** (same forms as `dns_origins`) lists names whose DNS lives outside DigitalOcean, for example at a partner's registrar. dk never creates, changes, removes or reports drift for them in DigitalOcean DNS (`host create`, `host --sync-dns`, `host destroy`, the DO check of `dk <env> host`), even if your account holds a zone that matches. The rest of the DigitalOcean integration (droplet, firewall, host key) is unchanged, and `dk <env> host` still checks over public DNS that the name resolves to the droplet. Default: nothing excluded. Nested `env.dns_exclude_origins` is used only when the top-level field is empty.
+
+```yaml
+site_origin: https://app.partner.example
+dns_exclude_origins: [app.partner.example]
+```
+
+### `digitalocean.shared_domains` in `info.yaml`
+
+`dk <env> host` warns when a DNS zone holding the env's names is not assigned to the env's DigitalOcean project. A zone shared by several projects' envs is deliberately in no single project; list it under **`digitalocean.shared_domains`** (YAML list or comma-separated string) to stop that warning for it. Default: none, so every zone is checked.
+
+```yaml
+digitalocean:
+  shared_domains: [temp.build]
+```
+
 ### Local dev HTTPS proxy (`local_proxy` in `info.yaml`)
 
 For local Docker environments (no `docker_host`), projects may enable a **machine-wide** Caddy reverse proxy that maps a real HTTPS hostname under `*.localdev.temp.build` to the stack's front container. See the topic guides:
