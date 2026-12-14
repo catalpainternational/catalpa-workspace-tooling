@@ -1521,6 +1521,11 @@ def test_droplet_differences() -> None:
     fcos = _existing_droplet(image={"id": 123456, "slug": ""})
     assert droplet_differences(fcos, image="123456", size=None, region=None) == []
     assert droplet_differences(fcos, image="999", size=None, region=None) == ["image 123456 (requested 999)"]
+    # A null slug (deprecated/private image) can't be compared with a requested slug: no warning.
+    null_slug = _existing_droplet(image={"id": 12345, "slug": None})
+    assert droplet_differences(null_slug, image="ubuntu-24-04-x64", size=None, region=None) == []
+    # Case and whitespace don't make a difference.
+    assert droplet_differences(d, image=" Ubuntu-24-04-X64 ", size="S-1VCPU-1GB ", region=" SGP1") == []
     # JSON without the fields: nothing to compare, nothing to warn about.
     assert droplet_differences({"id": 1}, image="x", size="y", region="z") == []
 
@@ -1561,3 +1566,24 @@ def test_reusing_a_droplet_warns_when_it_differs(
 
     assert run(image="ubuntu-24-04-x64", size="s-1vcpu-1gb", region="sgp1") == 0
     assert "Warning" not in capsys.readouterr().err
+
+
+def test_defaulted_image_does_not_warn_through_create_droplet(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Nobody requested an image, so a droplet on an older Ubuntu is not 'different'; an explicit
+    one that differs does warn (the whole path, create_droplet -> reuse)."""
+    from catalpa_tooling.doctl_droplets import create_droplet
+
+    droplet = _existing_droplet(image={"id": 1, "slug": "ubuntu-22-04-x64"})
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.find_project_droplet_id_by_name", lambda *a, **k: 42)
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.find_project_droplet_by_name", lambda *a, **k: droplet)
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.list_account_ssh_key_ids", lambda **k: ("k",))
+    common = dict(size="s-1vcpu-1gb", region="sgp1", project_id="p", reuse_existing=True)
+
+    assert create_droplet("test-prod", **common) == 0
+    err = capsys.readouterr().err
+    assert "continuing provisioning" in err and "Warning" not in err
+
+    assert create_droplet("test-prod", image="ubuntu-24-04-x64", **common) == 0
+    assert "image ubuntu-22-04-x64 (requested ubuntu-24-04-x64)" in capsys.readouterr().err

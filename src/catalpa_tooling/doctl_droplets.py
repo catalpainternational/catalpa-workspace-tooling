@@ -240,19 +240,30 @@ def droplet_differences(
     """How a droplet that exists differs from the requested ``image``, ``size`` and ``region``,
     as ``"<what> <has> (requested <wanted>)"``. A value the droplet JSON doesn't carry, or one
     that wasn't requested, is not a difference. A custom image has no slug, so its ID counts."""
+    def norm(v: object) -> str:
+        return str(v or "").strip().lower()
+
     out: list[str] = []
     img = droplet.get("image")
-    if image and isinstance(img, dict):
-        has = {str(img[k]) for k in ("slug", "id") if img.get(k)}
-        if has and str(image) not in has:
-            out.append(f"image {img.get('slug') or img.get('id')} (requested {image})")
+    want = norm(image)
+    if want and isinstance(img, dict):
+        slug, img_id = norm(img.get("slug")), norm(img.get("id"))
+        if want.isdigit():
+            # A custom image is requested by ID (it has no slug).
+            known, differs = img_id, bool(img_id) and want != img_id
+        else:
+            # A slug can only be compared with a slug: DigitalOcean returns none for deprecated,
+            # private and custom images, and an ID says nothing about the distribution.
+            known, differs = slug, bool(slug) and want != slug
+        if differs:
+            out.append(f"image {known} (requested {str(image).strip()})")
     size_obj = droplet.get("size")
     size_has = droplet.get("size_slug") or (size_obj.get("slug") if isinstance(size_obj, dict) else None)
-    if size and size_has and size != size_has:
+    if norm(size) and norm(size_has) and norm(size) != norm(size_has):
         out.append(f"size {size_has} (requested {size})")
     reg = droplet.get("region")
     region_has = reg.get("slug") if isinstance(reg, dict) else None
-    if region and region_has and region != region_has:
+    if norm(region) and norm(region_has) and norm(region) != norm(region_has):
         out.append(f"region {region_has} (requested {region})")
     return out
 
@@ -502,7 +513,8 @@ def create_droplet(
             project_id=project_id,
             context=context,
             reuse_existing=reuse_existing,
-            image=resolved_image,
+            # Only an image somebody asked for: the default says nothing about this droplet.
+            image=_pick(image, do_config.image if do_config else None, env_value=env_image, field="image") or None,
             size=resolved_size,
             region=resolved_region,
         )
