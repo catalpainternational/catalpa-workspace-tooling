@@ -805,10 +805,24 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     return rc
 
 
+#: `docker compose up` flags that take a separate value argument.
+_UP_FLAGS_WITH_VALUE = frozenset(
+    {"-t", "--timeout", "--scale", "--wait-timeout", "--pull", "--attach", "--no-attach", "--exit-code-from",
+     "--abort-on-container-exit-code", "--progress", "--parallel", "--profile", "--env-file", "-f", "--file",
+     "-p", "--project-name"}
+)
+
+
 def _brings_up_db(compose_args: list[str], config: ProjectConfig) -> bool:
     """True for ``up`` with no service named (all) or with the db service among them."""
     if not compose_args or compose_args[0] != "up":
         return False
-    names = [a for a in compose_args[1:] if not a.startswith("-")]
-    # Flag values (`--scale db=2`, `--timeout 30`) are not services; an unnamed `up` starts all.
+    names: list[str] = []
+    args = iter(compose_args[1:])
+    for a in args:
+        if a.startswith("-"):
+            if "=" not in a and a in _UP_FLAGS_WITH_VALUE:
+                next(args, None)  # `--timeout 30`: the value is not a service
+            continue
+        names.append(a)
     return not names or config.stack_service("db") in names

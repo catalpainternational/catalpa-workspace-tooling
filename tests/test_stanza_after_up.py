@@ -29,6 +29,13 @@ def _backend() -> MagicMock:
         (["up", "-d", "--build"], True),
         (["up", "-d", "db"], True),
         (["up", "-d", "web"], False),
+        (["up", "-d", "--timeout", "30"], True),
+        (["up", "-d", "-t", "30"], True),
+        (["up", "-d", "--timeout=30"], True),
+        (["up", "-d", "--scale", "web=2"], True),
+        (["up", "-d", "--scale=web=2"], True),
+        (["up", "--wait-timeout", "60", "db"], True),
+        (["up", "-d", "--scale", "web=2", "web"], False),
         (["down"], False),
         (["logs", "db"], False),
         ([], False),
@@ -76,28 +83,87 @@ def test_failure_warns_and_names_the_manual_command(failure, capsys) -> None:
     assert "dk dev db configure stanza-create" in capsys.readouterr().err
 
 
-@patch("catalpa_tooling.pgbackrest_db.time.sleep")
-@patch("catalpa_tooling.pgbackrest_db.run_pgbackrest_stanza_create", return_value=0)
-@patch("catalpa_tooling.pgbackrest_db.ensure_db_service_running", return_value=0)
-@patch("catalpa_tooling.pgbackrest_db._pgdata_has_control_file", side_effect=[False, False, False, True])
-@patch("catalpa_tooling.pgbackrest_db.pgbackrest_stanza_exists_in_repo", return_value=False)
-@patch("catalpa_tooling.pgbackrest_db.pgbackrest_managed_conf_materialized", return_value=True)
-def test_flow_waits_for_initdb_after_starting_db(_m, _e, _pg, _ensure, stanza, sleep) -> None:
-    rc = pgbackrest_db.run_bkp_db_stanza_create_flow("c.yml", {"COMPOSE_PROJECT_NAME": "p"}, image="i")
+class _Clock:
+    """A fake wall clock: `sleep` advances `monotonic`."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps = 0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, secs: float) -> None:
+        self.sleeps += 1
+        self.now += secs
+
+
+def _flow(control, state, *, start_db=True, clock=None):
+    clock = clock or _Clock()
+    with (
+        patch("catalpa_tooling.pgbackrest_db.time.sleep", clock.sleep),
+        patch("catalpa_tooling.pgbackrest_db.time.monotonic", clock.monotonic),
+        patch("catalpa_tooling.pgbackrest_db.run_pgbackrest_stanza_create", return_value=0) as stanza,
+        patch("catalpa_tooling.pgbackrest_db.ensure_db_service_running", return_value=0) as ensure,
+        patch("catalpa_tooling.pgbackrest_db._pgdata_has_control_file", side_effect=control),
+        patch("catalpa_tooling.pgbackrest_db._db_container_state", side_effect=state),
+        patch("catalpa_tooling.pgbackrest_db.pgbackrest_stanza_exists_in_repo", return_value=False),
+        patch("catalpa_tooling.pgbackrest_db.pgbackrest_managed_conf_materialized", return_value=True),
+    ):
+        rc = pgbackrest_db.run_bkp_db_stanza_create_flow(
+            "c.yml", {"COMPOSE_PROJECT_NAME": "p"}, image="i", start_db=start_db
+        )
+    return rc, stanza, ensure, clock
+
+
+def test_flow_waits_for_initdb_after_starting_db() -> None:
+    rc, stanza, _ensure, clock = _flow([False, False, False, True], lambda *a: "running")
     assert rc == 0
     stanza.assert_called_once()
-    assert sleep.call_count == 2
+    assert clock.sleeps == 2
 
 
-@patch("catalpa_tooling.pgbackrest_db.time.sleep")
-@patch("catalpa_tooling.pgbackrest_db.run_pgbackrest_stanza_create")
-@patch("catalpa_tooling.pgbackrest_db.ensure_db_service_running", return_value=0)
-@patch("catalpa_tooling.pgbackrest_db._pgdata_has_control_file", return_value=False)
-@patch("catalpa_tooling.pgbackrest_db.pgbackrest_stanza_exists_in_repo", return_value=False)
-@patch("catalpa_tooling.pgbackrest_db.pgbackrest_managed_conf_materialized", return_value=True)
-def test_flow_gives_up_when_pgdata_never_appears(_m, _e, _pg, _ensure, stanza, _sleep) -> None:
-    assert pgbackrest_db.run_bkp_db_stanza_create_flow("c.yml", {"COMPOSE_PROJECT_NAME": "p"}, image="i") == 1
+def test_flow_gives_up_early_when_db_has_exited(capsys) -> None:
+    rc, stanza, _ensure, clock = _flow(lambda *a, **k: False, lambda *a: "exited")
+    assert rc == 1
     stanza.assert_not_called()
+    assert clock.sleeps == 0
+    assert "has exited" in capsys.readouterr().err
+
+
+def test_flow_wait_is_bounded_by_the_wall_clock(capsys) -> None:
+    rc, stanza, _ensure, clock = _flow(lambda *a, **k: False, lambda *a: "restarting")
+    assert rc == 1
+    stanza.assert_not_called()
+    assert 60 <= clock.now < 70
+    assert "60 s" in capsys.readouterr().err
+
+
+def test_after_up_flow_never_runs_up_d_db_wait() -> None:
+    _rc, _stanza, ensure, _clock = _flow([False, True], lambda *a: "running", start_db=False)
+    ensure.assert_not_called()
+
+
+@patch("catalpa_tooling.pgbackrest_db.run_bkp_db_stanza_create_flow", return_value=0)
+@patch("catalpa_tooling.pgbackrest_volume_config.postgres_image_from_env", return_value="img")
+def test_after_up_passes_start_db_false(_img, flow) -> None:
+    b = _backend()
+    b.env = {**_WRITE}
+    stanza_after_up(b)
+    assert flow.call_args.kwargs["start_db"] is False
+
+
+_WRITE = {f"PGBR_S3_WRITE_{k}": "x" for k in ("BUCKET", "REGION", "KEY", "SECRET", "REPO_PATH", "STANZA")}
+_READ = {k.replace("WRITE", "READ"): v for k, v in _WRITE.items()}
+
+
+@pytest.mark.parametrize("env", [_READ, {**_READ, **_WRITE}], ids=["read-only", "read+write"])
+@patch("catalpa_tooling.pgbackrest_db.run_bkp_db_stanza_create_flow")
+def test_real_mode_resolution_read_and_both_do_nothing(flow, env) -> None:
+    b = _backend()
+    b.env = dict(env)
+    stanza_after_up(b)
+    flow.assert_not_called()
 
 
 @pytest.fixture

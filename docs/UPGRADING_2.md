@@ -189,7 +189,7 @@ What to know before the first `apply` on a host that already runs backups or the
 - **A new host with `backups: [db]`: dk creates the stanza after the first `up`.** On a fresh host `db`
   starts before any stanza exists, so the asynchronous `archive-push` exits 103 and the postmaster restarts
   `db` about every 10 seconds (no data is lost). A rendered env's `dk <env>` therefore runs the idempotent
-  `db configure stanza-create` itself right after `up` (it skips when the stanza is healthy). If that step
+  `db configure stanza-create` itself right after `up` (write mode only: an env with only read credentials never runs it). It skips when `pgbackrest info` reports the stanza ok; a stanza with no backup yet reports `no valid backups`, so until the first backup each deploy re-runs the idempotent `stanza-create`, which changes nothing. It waits up to 60 s for initdb and never starts `db` itself. If that step
   can't finish (no repository access yet, say) the deploy still succeeds, dk warns, and you run
   `dk <env> db configure stanza-create` and `dk <env> db configure verify` straight away; `dk <env> db info`
   reports a missing stanza path until then. `secrets push` takes the stanza name from `credentials.yaml`

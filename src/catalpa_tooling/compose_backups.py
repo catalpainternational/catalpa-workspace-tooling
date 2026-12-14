@@ -179,7 +179,7 @@ def stanza_after_up(b: ComposeBackend) -> None:
     try:
         img = postgres_image_from_env(env, config=b.config)
         rc = pg.run_bkp_db_stanza_create_flow(
-            b.ctx.compose_file, env, image=img, config=b.config, dk_env_name=n
+            b.ctx.compose_file, env, image=img, config=b.config, dk_env_name=n, start_db=False
         )
     except Exception as e:  # noqa: BLE001 - never fail a deploy that already succeeded
         print(f"dk {n}: pgBackRest stanza check failed: {e}", file=sys.stderr)

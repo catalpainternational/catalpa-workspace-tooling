@@ -253,8 +253,51 @@ def ensure_db_service_running(
     return 0
 
 
-_PGDATA_WAIT_TRIES = 30
-_PGDATA_WAIT_SECONDS = 2.0
+#: Wall-clock bound on waiting for initdb after `db` was started, and the pause between probes.
+_PGDATA_WAIT_DEADLINE = 60.0
+_PGDATA_WAIT_POLL = 2.0
+
+
+def _db_container_state(compose_file: str, env: dict[str, str], service: str) -> str:
+    """The `db` container's state (``running``, ``restarting``, ``exited`` …), "" when unknown."""
+    r = run_cmd(
+        ["docker", "compose", "-f", compose_file, "ps", "-a", "--format", "{{.State}}", service],
+        env=_merged_process_env(env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        print_cmd=False,
+    )
+    return (r.stdout or "").strip().lower() if r.returncode == 0 else ""
+
+
+def _wait_for_pgdata(
+    compose_file: str,
+    env: dict[str, str],
+    docker_env: dict[str, str],
+    image: str,
+    vol_data: str,
+    pg1: str,
+    *,
+    service: str,
+) -> bool:
+    """Wait (at most ``_PGDATA_WAIT_DEADLINE`` s of wall clock) for initdb on a just-started `db`;
+    `up -d` returns before it finishes. Gives up at once when the container has exited."""
+    deadline = time.monotonic() + _PGDATA_WAIT_DEADLINE
+    while True:
+        if _pgdata_has_control_file(docker_env, image, vol_data, pg1_path=pg1):
+            return True
+        if _db_container_state(compose_file, env, service) in ("exited", "dead"):
+            print(f"pgBackRest stanza-create: `{service}` has exited; PGDATA was not initialized.", file=sys.stderr)
+            return False
+        if time.monotonic() >= deadline:
+            print(
+                f"pgBackRest stanza-create: PGDATA still missing {_PGDATA_WAIT_DEADLINE:.0f} s after starting `{service}`.",
+                file=sys.stderr,
+            )
+            return False
+        time.sleep(_PGDATA_WAIT_POLL)
 
 
 def run_bkp_db_stanza_create_flow(
@@ -264,8 +307,12 @@ def run_bkp_db_stanza_create_flow(
     image: str,
     config: ProjectConfig | None = None,
     dk_env_name: str | None = None,
+    start_db: bool = True,
 ) -> int:
     """Materialize conf if needed, ensure PGDATA, skip when stanza exists, then ``stanza-create``.
+
+    ``start_db=False`` (the after-``up`` hook): never run ``up -d db --wait``, which has no timeout
+    and could hang on a `db` that is mid-restart; just wait for the db the deploy already started.
 
     A project that opted in to secrets-as-files has no conf volume: nothing is materialized, and the
     repository probe and ``stanza-create`` run through ``pgbackrest-secret-conf`` (#149).
@@ -310,22 +357,15 @@ def run_bkp_db_stanza_create_flow(
             "pgBackRest stanza-create: initializing PostgreSQL (starting `db`) …",
             file=sys.stderr,
         )
-        rc = ensure_db_service_running(
-            compose_file, env, config=config, dk_env_name=dk_env_name
-        )
-        if rc != 0:
-            return rc
-        # `up -d` returns before initdb has finished on a fresh volume: give it a moment.
-        for attempt in range(_PGDATA_WAIT_TRIES):
-            if _pgdata_has_control_file(docker_env, image, vol_data, pg1_path=pg1):
-                break
-            if attempt < _PGDATA_WAIT_TRIES - 1:
-                time.sleep(_PGDATA_WAIT_SECONDS)
-        else:
-            print(
-                "pgBackRest stanza-create: PGDATA still missing after starting `db`.",
-                file=sys.stderr,
+        if start_db:
+            rc = ensure_db_service_running(
+                compose_file, env, config=config, dk_env_name=dk_env_name
             )
+            if rc != 0:
+                return rc
+        if not _wait_for_pgdata(
+            compose_file, env, docker_env, image, vol_data, pg1, service=_db_service_name(config)
+        ):
             return 1
 
     return run_pgbackrest_stanza_create(
