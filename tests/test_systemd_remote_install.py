@@ -74,3 +74,10 @@ def test_redact_env_file_content() -> None:
     assert "secret" not in out
     assert "<redacted>" in out
     assert "pas_indmo" in out
+
+
+def test_redact_env_file_content_hides_psk_but_not_identity() -> None:
+    out = redact_env_file_content("ZBX_TLSPSK=abc123\nZBX_TLSPSKIDENTITY=ident\n")
+    assert "abc123" not in out
+    assert "ZBX_TLSPSK=<redacted>" in out
+    assert "ZBX_TLSPSKIDENTITY=ident" in out

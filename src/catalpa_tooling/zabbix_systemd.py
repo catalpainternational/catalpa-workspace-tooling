@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from catalpa_tooling.restic_files import RESTIC_IMAGE
 from catalpa_tooling.run_cmd import run as run_cmd
+from catalpa_tooling.redact import redact_env_text
 
 UNIT_NAME = "zabbix-agent2.service"
 UNIT_DESCRIPTION_LABEL = "project"
@@ -341,7 +342,7 @@ def _print_install_dry_run_env_preview(
     print(f"[dry-run] {scope}{ENV_FILE} — {labels[reason]}", flush=True)
     content = new_body if new_body is not None else existing
     if content:
-        print("[dry-run] env file contents:\n" + content, flush=True)
+        print("[dry-run] env file contents:\n" + redact_env_text(content), flush=True)
     else:
         print("[dry-run] env file contents: (empty)", flush=True)
 

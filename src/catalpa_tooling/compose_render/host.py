@@ -193,15 +193,9 @@ def _shown(dest: str, text: str) -> str:
     install`` put secret values in them, so sensitive lines are redacted. Display only."""
     if not dest.endswith(".env"):
         return text
-    from catalpa_tooling.systemd_remote_install import _secretish_key
+    from catalpa_tooling.redact import redact_env_text
 
-    out = []
-    for line in text.splitlines():
-        key, eq, _v = line.partition("=")
-        key = key.strip()
-        sensitive = eq and not line.lstrip().startswith("#") and (_secretish_key(key) or "PSK" in key.upper())
-        out.append(f"{key}=<redacted>" if sensitive else line)
-    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+    return redact_env_text(text)
 
 
 def describe_plan(p: Plan, *, show_diff: bool = True) -> list[str]:
