@@ -1490,6 +1490,118 @@ def test_host_sync_dns_leaves_a_compose_docker_host_alone(
     assert info_path.read_text() == before
 
 
+EXPECTED_HOST = ".".join(["app", "example", "org"])
+
+
+def _words(text: str) -> set[str]:
+    """The whitespace-separated words of ``text`` without surrounding punctuation."""
+    return {w.strip(":,;()'\"") for w in text.split()}
+
+
+def _dry_run_env(tmp_path: Path, info: str = "description: test\n") -> tuple:
+    config = _load_test_config(tmp_path)
+    env_dir = tmp_path / "docker" / "envs" / "prod"
+    env_dir.mkdir(parents=True)
+    (env_dir / "info.yaml").write_text(info, encoding="utf-8")
+    return config, env_dir / "info.yaml"
+
+
+def test_host_create_dry_run_without_a_project_fails_like_the_real_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#325: no project configured and no --project: the dry run stops, as the real run does."""
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+    from catalpa_tooling.doctl_projects import MISSING_PROJECT_MESSAGE
+
+    config, _ = _dry_run_env(tmp_path)
+    created: list[str] = []
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: created.append("x") or 0)
+    assert cmd_env_host_create(config, "prod", ["--dry-run"]) == 1
+    assert MISSING_PROJECT_MESSAGE in capsys.readouterr().err
+    assert created == []
+    # ... and the global --dry-run spelling
+    assert cmd_env_host_create(config, "prod", [], global_dry_run=True) == 1
+    # a named project is enough for a dry run (it can't ask DigitalOcean whether it exists)
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda **k: [])
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "Some Project"]) == 0
+
+
+def test_host_create_dry_run_shows_firewall_dns_known_hosts_and_docker_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#326: the steps after the droplet exists are printed, and none of them is done."""
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config, info_path = _dry_run_env(
+        tmp_path,
+        "site_origin: https://app.example.org\ndocker_host: ssh://root@1.2.3.4\n",
+    )
+    before = info_path.read_text(encoding="utf-8")
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda **k: ["example.org"])
+    doctl_calls: list[list[str]] = []
+
+    def fake_doctl_json(args, **_k):  # reads only: no zone has records yet
+        doctl_calls.append(list(args))
+        return []
+
+    monkeypatch.setattr("catalpa_tooling.doctl_binary.run_doctl_json", fake_doctl_json)
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_binary.run_doctl",
+        lambda *a, **k: pytest.fail("a dry run must not change anything through doctl"),
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.ensure_known_host",
+        lambda *a, **k: pytest.fail("a dry run must not scan host keys"),
+    )
+
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "dry-run: firewall dk-" in err and "in " in err
+    assert "would set docker_host" in err and "<droplet-ip>" in err
+    assert "would register <droplet-ip>'s SSH host key" in err
+    assert EXPECTED_HOST in _words(err)
+    assert "would be pointed at <droplet-ip>" in err
+    assert info_path.read_text(encoding="utf-8") == before
+    assert all(a[:2] in (["compute", "domain"],) for a in doctl_calls)
+
+
+def test_host_create_dry_run_dns_falls_back_to_names_without_a_doctl_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+    from catalpa_tooling.doctl_binary import DoctlCommandError
+
+    config, _ = _dry_run_env(tmp_path, "site_origin: https://app.example.org\n")
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+
+    def no_login(**_k):
+        raise DoctlCommandError("access token is required", returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", no_login)
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "could not ask DigitalOcean which domains it manages" in err
+    assert EXPECTED_HOST in _words(err)
+
+
+def test_host_create_dry_run_firewall_false_and_storage_volumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config, _ = _dry_run_env(
+        tmp_path,
+        "docker_host: ssh://root@1.2.3.4\ndigitalocean:\n  firewall: false\n  region: sgp1\n  size: s-1vcpu-1gb\n"
+        "storage:\n  volumes:\n    caddy_data:\n      path: /mnt/caddy\n      digitalocean:\n        size_gib: 5\n",
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "no cloud firewall (digitalocean.firewall: false)" in err and "dry-run: firewall dk-" not in err
+    assert "DigitalOcean volume" in err and "(5 GiB)" in err and "/mnt/caddy" in err
+
 # --- a reused droplet that differs from what was requested (#160) ---------------------------------
 
 

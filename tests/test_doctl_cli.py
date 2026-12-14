@@ -267,6 +267,8 @@ def test_droplets_create_for_env(tmp_path, monkeypatch: pytest.MonkeyPatch) -> N
             "s-1vcpu-1gb",
             "--region",
             "sgp1",
+            "--project",
+            "some-project",
             "--dry-run",
         ]
     ) == 0
