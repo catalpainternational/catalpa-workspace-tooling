@@ -428,6 +428,7 @@ def _dry_run_after_droplet(
     from catalpa_tooling.ssh_known_hosts import ssh_host_from_docker_host
 
     ip = "<droplet-ip>"
+    alias = None  # a hostname docker_host that gets the new droplet's host key
     print("dry-run: then, once the droplet is active:", file=sys.stderr)
     fw = env_firewall_settings(info)
     if fw is None:
@@ -458,11 +459,14 @@ def _dry_run_after_droplet(
         _docker_host_ip_replaced(info_path, ip, dry_run=True)
         name = ssh_host_from_docker_host(docker_host)
         if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
-            print(f"dry-run: would give {name!r} the SSH host key of {ip}", file=sys.stderr)
+            alias = name
     if ns.no_provision:
         print("dry-run: --no-provision: stop here.", file=sys.stderr)
         return
+    # The real run's order: the IP's key first, then the name's alias.
     print(f"dry-run: would register {ip}'s SSH host key in known_hosts (waits for sshd to answer)", file=sys.stderr)
+    if alias:
+        print(f"dry-run: would give {alias!r} the SSH host key of {ip}", file=sys.stderr)
     print(f"dry-run: then run `host provision` on it. {restore_note}", file=sys.stderr)
 
 

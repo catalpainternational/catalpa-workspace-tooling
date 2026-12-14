@@ -1574,3 +1574,20 @@ def test_host_create_dry_run_dns_falls_back_to_names_without_a_doctl_login(
     assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
     err = capsys.readouterr().err
     assert "could not ask DigitalOcean which domains it manages" in err and "app.example.org" in err
+
+
+def test_host_create_dry_run_firewall_false_and_storage_volumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+
+    config, _ = _dry_run_env(
+        tmp_path,
+        "docker_host: ssh://root@1.2.3.4\ndigitalocean:\n  firewall: false\n  region: sgp1\n  size: s-1vcpu-1gb\n"
+        "storage:\n  volumes:\n    caddy_data:\n      path: /mnt/caddy\n      digitalocean:\n        size_gib: 5\n",
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_droplets.create_droplet", lambda *a, **k: 0)
+    assert cmd_env_host_create(config, "prod", ["--dry-run", "--project", "p"]) == 0
+    err = capsys.readouterr().err
+    assert "no cloud firewall (digitalocean.firewall: false)" in err and "dry-run: firewall dk-" not in err
+    assert "DigitalOcean volume" in err and "(5 GiB)" in err and "/mnt/caddy" in err
