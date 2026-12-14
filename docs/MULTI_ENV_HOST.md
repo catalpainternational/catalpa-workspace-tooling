@@ -37,7 +37,12 @@ branch.
 - **Accounts reach each other only through the loopback ports their slot gives them**
   (pasta's `--map-host-loopback`; Podman's `host.containers.internal` reaches only the
   server's outside address, by design). A firewall rule lets an account's ports take
-  connections only from its own env's accounts and the edge.
+  connections only from its own env's accounts and the edge, on every loopback address
+  (127.0.0.0/8 and ::1). dk's own listeners bind 127.0.0.1 only; a project's unit that binds
+  every address is also reachable on the server's outside address, which the rule doesn't cover. It tells them apart by the uid that owns the connecting socket, which
+  is the account's own for pasta and for an edge image that runs as root in its container. An
+  `edge.image` that runs as another user connects as one of the account's subordinate IDs,
+  and the firewall refuses it.
 - **A blue/green site runs the units the project ships.** Each account installs one version:
   `site` (the database, the front, the hooks' scripts), and `blue` and `green` each at their
   own version, from a git ref or a folder. dk adds one drop-in per unit that publishes a

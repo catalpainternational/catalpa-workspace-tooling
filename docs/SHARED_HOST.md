@@ -32,7 +32,12 @@ accounts:
 
 - An env has one account (role `env`, the default) or, for a blue/green site, exactly `site`,
   `blue` and `green`. `project` is the project's tooling.yaml name; `env` its env's name.
-- `names` are what the edge serves: a plain env's account, or a site's `site` account.
+- `name` can't be `root`, `core`, `edge`, or a user or group Fedora CoreOS already has
+  (`sshd`, `nobody`, `chrony`, `wheel` and the rest).
+- `names` are what the edge serves: a plain env's account, or a site's `site` account. Each is
+  a full domain name: no wildcards, since the edge's certificates come by an HTTP challenge.
+- `edge.image` replaces the edge's Caddy image. It must run as root in its container, as
+  Caddy's own image does, or the loopback firewall refuses its connections.
 - A key line may start `cert-authority` (an SSH CA for that login).
 - `insecure_registries: [host:port]` only for a test registry (the VM's); dk asks no login to pull from it.
 

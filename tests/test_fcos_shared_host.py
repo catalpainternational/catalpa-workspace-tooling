@@ -81,6 +81,14 @@ def test_accounts_of_an_env(tmp_path):
         ([{"name": "a", "slot": 5, "project": "p", "env": "e"}], "retired"),
         ([{"name": "a", "slot": 1, "project": "p", "env": "e", "names": ["x.test"]},
           {"name": "b", "slot": 2, "project": "p", "env": "f", "names": ["x.test"]}], "x.test"),
+        # Pete's review of #292: names Fedora CoreOS already has, read from the image
+        ([{"name": "sshd", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
+        ([{"name": "nobody", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
+        ([{"name": "chrony", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
+        ([{"name": "wheel", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
+        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "names": ["*"]}], "wildcards"),
+        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "names": ["*.x.test"]}], "wildcards"),
+        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "names": ["a.*.x.test"]}], "wildcards"),
     ],
 )  # fmt: skip
 def test_invalid_hosts_are_refused(tmp_path, accounts, message):
@@ -151,10 +159,14 @@ def test_edge_routes_each_name_to_its_account(tmp_path):
 def test_firewall_keeps_other_envs_off_an_accounts_ports(tmp_path):
     nft = render_host(load_host(_host(tmp_path)))["firewall/loopback.nft"]
     edge = 1000 + EDGE_SLOT
-    rule = 'oif "lo" ip daddr 127.0.0.1 tcp dport {} meta skuid != {{ {} }} counter reject with tcp reset'
-    assert rule.format("20010-20019", f"1001, {edge}") in nft
-    assert rule.format("20020-20029", f"1002, 1003, 1004, {edge}") in nft
-    assert rule.format("20030-20039", f"1002, 1003, 1004, {edge}") in nft
+    # Every loopback address (Pete's review of #292): a service bound to 0.0.0.0 also answers on
+    # 127.0.0.2, and one bound to [::] on ::1.
+    for daddr in ("ip daddr 127.0.0.0/8", "ip6 daddr ::1"):
+        rule = f'oif "lo" {daddr} tcp dport {{}} meta skuid != {{{{ {{}} }}}} counter reject with tcp reset'
+        assert rule.format("20010-20019", f"1001, {edge}") in nft
+        assert rule.format("20020-20029", f"1002, 1003, 1004, {edge}") in nft
+        assert rule.format("20030-20039", f"1002, 1003, 1004, {edge}") in nft
+    assert "127.0.0.1 " not in nft
 
 
 def test_firewall_keeps_a_projects_staging_off_its_prod(tmp_path):
@@ -380,3 +392,12 @@ def test_the_firewall_loads_at_boot(tmp_path):
     units = {u["name"]: u for u in bu["systemd"]["units"]}
     assert units["dk-loopback-firewall.service"]["enabled"] is True
     assert "nft -f /etc/dk/loopback.nft" in units["dk-loopback-firewall.service"]["contents"]
+
+
+def test_the_committed_example_matches_a_fresh_render():
+    """The guide's example server is committed render output; a change to the render must
+    re-render it (round 1 of the 14 Dec review found it still had the old firewall rules)."""
+    from catalpa_tooling.fcos.render import compare_render
+
+    example = Path(__file__).resolve().parent.parent / "docs/examples/shared-host/shared-1"
+    assert compare_render(example / "generated", render_host(load_host(example))) == []
