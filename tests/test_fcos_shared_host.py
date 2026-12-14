@@ -156,6 +156,14 @@ def test_edge_routes_each_name_to_its_account(tmp_path):
     }
 
 
+def test_edge_answers_404_for_a_name_no_account_serves(tmp_path):
+    """Pete's review of #292: Caddy answers an unmatched host with an empty 200 (measured with
+    Caddy 2.11.4 on this config: 200 before this route, 404 after)."""
+    caddy = json.loads(render_host(load_host(_host(tmp_path)))["edge/caddy.json"])
+    last = caddy["apps"]["http"]["servers"]["edge"]["routes"][-1]
+    assert last == {"handle": [{"handler": "static_response", "status_code": 404}]}
+
+
 def test_firewall_keeps_other_envs_off_an_accounts_ports(tmp_path):
     nft = render_host(load_host(_host(tmp_path)))["firewall/loopback.nft"]
     edge = 1000 + EDGE_SLOT

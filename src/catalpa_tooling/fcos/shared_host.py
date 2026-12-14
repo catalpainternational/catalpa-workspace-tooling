@@ -395,6 +395,9 @@ def edge_caddy_json(host: HostConfig) -> str:
         for a in host.accounts
         if a.names
     ]
+    # A request whose Host no account serves, sent over a certificate the edge does hold, gets
+    # 404 rather than Caddy's empty 200. An unknown name in the TLS handshake fails before this.
+    routes.append({"handle": [{"handler": "static_response", "status_code": 404}]})
     config: dict = {"apps": {"http": {"servers": {"edge": {"listen": [":443"], "routes": routes}}}}}
     if host.edge_tls == "internal":
         issuer: dict = {"module": "internal"}
