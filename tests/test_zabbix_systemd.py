@@ -579,3 +579,23 @@ def test_run_zabbix_deploy_install_force_without_zbx(monkeypatch, minimal_config
     )
     assert rc == 0
     assert called.get("env_defaults") == {}
+
+
+def test_remote_install_dry_run_redacts_tls_psk(monkeypatch, capsys) -> None:
+    """#333: the remote dry-run shares the preview; the PSK must not appear anywhere in its output."""
+    monkeypatch.setattr(zs, "resolve_docker_group_gid_remote", lambda ssh, explicit=None: 999)
+    monkeypatch.setattr(zs, "_read_env_file_remote", lambda ssh: None)
+    rc = zs.cmd_install_remote(
+        "user@host",
+        image="img",
+        server="z.example",
+        hostname="host1",
+        active_allow=None,
+        dry_run=True,
+        env_defaults={"ZBX_TLSPSK": "deadbeefcafe", "ZBX_TLSPSKIDENTITY": "host1-psk"},
+    )
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "deadbeefcafe" not in out.out + out.err
+    assert "ZBX_TLSPSK=<redacted>" in out.out
+    assert "ZBX_TLSPSKIDENTITY=host1-psk" in out.out
