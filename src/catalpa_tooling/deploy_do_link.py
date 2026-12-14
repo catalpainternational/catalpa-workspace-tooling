@@ -1251,7 +1251,10 @@ def cmd_env_host_create(
         except SystemExit:
             return 1
         except DoctlCommandError as e:
-            print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
+            if "access token is required" in str(e).lower():
+                print(str(e), file=sys.stderr)  # a login problem; the message says what to run
+            else:
+                print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
             return 1
 
     rc = create_droplet(

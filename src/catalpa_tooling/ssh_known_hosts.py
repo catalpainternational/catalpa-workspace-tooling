@@ -180,7 +180,8 @@ def _print_ssh_keyscan_failure(
     *,
     recovery_env_name: str | None = None,
     timed_out: bool = False,
-    coreos: bool = False,
+    coreos_droplet: str | None = None,
+    context: str | None = None,
 ) -> None:
     print(
         f"ssh-keyscan failed for {host!r} (port {port}): {err}",
@@ -197,22 +198,24 @@ def _print_ssh_keyscan_failure(
             "Ensure the host is reachable and openssh-client (ssh-keyscan) is installed.",
             file=sys.stderr,
         )
-    if coreos and timed_out:
-        # A Fedora CoreOS droplet that took the whole wait and never answered did not start
-        # slowly: it most likely failed its first boot (#146).
+    if coreos_droplet and timed_out:
+        # A Fedora CoreOS droplet that never answered. The wait is short, so don't call it dead yet.
+        flag = f" --context {context}" if context else ""
+        env = recovery_env_name or "<env>"
         print(
-            f"{host!r} is a Fedora CoreOS droplet that never answered SSH. Most likely it failed "
-            "its first boot (https://github.com/coreos/ignition/issues/2314: some images or sizes "
-            "never get network on DigitalOcean); the same Ignition booted fine elsewhere. "
-            "Look at its console in the DigitalOcean control panel. If it is dead, recreate it, "
-            "perhaps on another FCOS image version or size:",
+            f"Fedora CoreOS droplet {coreos_droplet!r} did not answer SSH within the wait, which is "
+            "only a couple of minutes. First check that the cloud firewall allows SSH in (dk-<droplet>) "
+            "and wait a little longer: a healthy first boot can be slow. If it still never answers, it "
+            "most likely failed its first boot (https://github.com/coreos/ignition/issues/2314: some "
+            "images or sizes never get network on DigitalOcean); look at its console in the "
+            "DigitalOcean control panel. To recreate it, perhaps on another FCOS image version or "
+            f"size: destroy DELETES the droplet {coreos_droplet!r} (--keep-volumes keeps its data volume):",
             file=sys.stderr,
         )
-        if recovery_env_name:
-            print(
-                f"  dk {recovery_env_name} host destroy --keep-volumes && dk {recovery_env_name} host create",
-                file=sys.stderr,
-            )
+        print(
+            f"  dk {env} host destroy --keep-volumes{flag} && dk {env} host create{flag}",
+            file=sys.stderr,
+        )
         return
     print("SSH may still be starting on the new droplet. Retry:", file=sys.stderr)
     if recovery_env_name:
@@ -229,12 +232,14 @@ def ensure_known_host(
     timeout_seconds: int = DEFAULT_SSH_READY_TIMEOUT_SECONDS,
     poll_interval: int = DEFAULT_SSH_READY_POLL_INTERVAL,
     recovery_env_name: str | None = None,
-    coreos: bool = False,
+    coreos_droplet: str | None = None,
+    context: str | None = None,
 ) -> int:
     """Append ``host`` keys via ``ssh-keyscan`` if not already in known_hosts. Returns 0 on success.
 
-    ``coreos``: the host is a Fedora CoreOS droplet, so a wait that runs out is reported as a
-    probable failed first boot rather than a slow start."""
+    ``coreos_droplet``: the name of the Fedora CoreOS droplet being waited for, so a wait that
+    runs out is reported as a possible failed first boot, with recreate commands carrying
+    ``context``."""
     h = (host or "").strip()
     if not h:
         return 0
@@ -297,7 +302,8 @@ def ensure_known_host(
         last_err or "timed out",
         recovery_env_name=recovery_env_name,
         timed_out=True,
-        coreos=coreos,
+        coreos_droplet=coreos_droplet,
+        context=context,
     )
     return 1
 
