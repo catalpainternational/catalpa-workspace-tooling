@@ -1538,6 +1538,10 @@ def test_reusing_a_droplet_warns_when_it_differs(
         lambda *a, **k: droplet if inside else None,
     )
     monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.find_project_droplet_id_by_name",
+        lambda *a, **k: 42 if inside else None,
+    )
+    monkeypatch.setattr(
         "catalpa_tooling.deploy_do_link.find_droplet_by_name", lambda *a, **k: droplet
     )
     monkeypatch.setattr("catalpa_tooling.doctl_projects.ensure_droplet_in_project", lambda *a, **k: None)

@@ -295,15 +295,15 @@ def _resolve_existing_droplet_for_create(
     from catalpa_tooling.doctl_projects import (
         ensure_droplet_in_project,
         find_project_droplet_by_name,
+        find_project_droplet_id_by_name,
         wait_for_project_droplet_by_name,
     )
 
-    in_project = find_project_droplet_by_name(
+    existing_id = find_project_droplet_id_by_name(
         project_id,
         droplet_name,
         context=context,
     )
-    existing_id = int(in_project.get("id", 0)) if in_project is not None else None
     if existing_id is not None:
         if reuse_existing:
             print(
@@ -311,9 +311,11 @@ def _resolve_existing_droplet_for_create(
                 f"(id {existing_id}); continuing provisioning.",
                 file=sys.stderr,
             )
-            _warn_if_reused_droplet_differs(
-                in_project, droplet_name, image=image, size=size, region=region
-            )
+            in_project = find_project_droplet_by_name(project_id, droplet_name, context=context)
+            if in_project is not None:
+                _warn_if_reused_droplet_differs(
+                    in_project, droplet_name, image=image, size=size, region=region
+                )
             return 0
         print(
             f"Droplet {droplet_name!r} already exists in this project (id {existing_id}). "
