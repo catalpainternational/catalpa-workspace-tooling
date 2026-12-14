@@ -35,6 +35,6 @@ def test_login_failure_on_a_rendered_host_is_actionable(site, monkeypatch, capsy
 
     err = capsys.readouterr().err
     assert rc != 0 and calls, "doctl was asked and failed"
-    assert "access token is required" in err and "dk digoc auth init" in err
+    assert "access token is required" in err and "doctl auth init" in err
     if context:
         assert f"--context {context}" in err

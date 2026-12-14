@@ -1504,7 +1504,7 @@ def test_host_create_login_failure_is_not_reported_as_a_droplet_lookup_failure(
     monkeypatch.setattr("catalpa_tooling.deploy_do_link.find_droplet_for_link", no_login)
     assert cmd_env_host_create(config, "prod", ["--project", "p"]) == 1
     err = capsys.readouterr().err
-    assert "dk digoc auth init" in err and "Could not look up droplet" not in err
+    assert "doctl auth init" in err and "Could not look up droplet" not in err
 
 EXPECTED_HOST = ".".join(["app", "example", "org"])
 

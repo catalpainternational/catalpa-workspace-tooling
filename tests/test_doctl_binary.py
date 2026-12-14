@@ -91,5 +91,5 @@ def test_run_doctl_json_explains_a_missing_token(monkeypatch) -> None:
         lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "Error: access token is required"),
     )
     doctl_binary._json_cache.clear()
-    with pytest.raises(doctl_binary.DoctlCommandError, match="dk digoc auth init --context nope"):
+    with pytest.raises(doctl_binary.DoctlCommandError, match="doctl auth init --context nope"):
         doctl_binary.run_doctl_json(["compute", "droplet", "list"], context="nope")
