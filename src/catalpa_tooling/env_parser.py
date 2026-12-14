@@ -7,6 +7,7 @@ import argparse
 from catalpa_tooling.cli.completion import attach_choices_completer
 from catalpa_tooling.cli.parents import build_env_flags_parent
 from catalpa_tooling.config import ProjectConfig
+from catalpa_tooling.host_create_args import add_host_create_arguments
 from catalpa_tooling.fcos.cli import (
     add_host_verbs,
     add_render_verbs,
@@ -406,9 +407,17 @@ def _attach_env_command_parsers(
 
     p_host = cmd_sub.add_parser("host", help="Verify droplet / print or patch docker_host.")
     host_sub = p_host.add_subparsers(dest="host_command", required=False)
-    # add_help=False: `host create --help` goes to the command's own parser, which lists the options.
-    p_host_create = host_sub.add_parser("create", help="Provision a new droplet.", add_help=False)
-    p_host_create.add_argument("host_create_args", nargs=argparse.REMAINDER)
+    p_host_create = host_sub.add_parser(
+        "create",
+        help="Provision a new droplet.",
+        description=(
+            "Provision the env's droplet on DigitalOcean. A compose host gets the bundled "
+            "cloud-config; a rendered host (runtime: quadlet) its data volume and the render's "
+            "Ignition, then `host provision`. Each option says which it is for; the env's "
+            "info.yaml decides which runs."
+        ),
+    )
+    add_host_create_arguments(p_host_create, prefix="host_create_")
     p_host_destroy = host_sub.add_parser(
         "destroy",
         help="Destroy the env's droplet, its volumes and DNS records (digitalocean.allow_destroy only).",

@@ -1139,7 +1139,7 @@ def droplet_name_for_env(config: ProjectConfig, env_name: str) -> str | None:
 
 
 def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
-    from catalpa_tooling.cloud_config.render import DEFAULT_TIMEZONE
+    from catalpa_tooling.host_create_args import add_host_create_arguments
 
     p = argparse.ArgumentParser(
         prog=f"dk {env_name} host create",
@@ -1148,51 +1148,7 @@ def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
             "then update docker_host in info.yaml."
         ),
     )
-    p.add_argument(
-        "--project",
-        metavar="NAME|UUID",
-        help="Project name or UUID (default: digitalocean.* in tooling.yaml)",
-    )
-    p.add_argument(
-        "--size",
-        help="Droplet size slug (default: info.yaml digitalocean.size, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--image",
-        help="Image slug (default: info.yaml digitalocean.image, then tooling.yaml, then ubuntu-24-04-x64)",
-    )
-    p.add_argument(
-        "--region",
-        help="Region slug (default: info.yaml digitalocean.region, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--ssh-key",
-        action="append",
-        dest="ssh_keys",
-        default=[],
-        metavar="ID|FINGERPRINT",
-        help="SSH key ID or fingerprint (repeatable; default: all keys from host doctl)",
-    )
-    p.add_argument(
-        "--timezone",
-        help=f"IANA timezone (default: {DEFAULT_TIMEZONE} or digitalocean.timezone)",
-    )
-    p.add_argument("--context", help="Authentication context")
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print cloud-config and host doctl command without creating or patching",
-    )
-    p.add_argument(
-        "--no-monitoring",
-        action="store_true",
-        help="Omit --enable-monitoring (default: install DO metrics agent)",
-    )
-    p.add_argument(
-        "--no-reuse-existing",
-        action="store_true",
-        help="Fail if the env droplet already exists instead of finishing provisioning",
-    )
+    add_host_create_arguments(p, "compose")
     return p
 
 
