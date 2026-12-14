@@ -156,6 +156,9 @@ class FakeServer:
         self.state: dict[str, str] = {}
         self.hook_rc: dict[str, int] = {}
         self.fails_to_start: set[str] = set()
+        self.unhealthy: set[str] = set()  # starts, but its health check fails
+        self.switch_fails_to: set[str] = set()
+        self.health_checked: list[str] = []
         self.calls: list[tuple[str, str]] = []
         self.links: dict[str, set[str]] = {r: set() for r in bg.ROLES}
         self.locked = False
@@ -186,6 +189,8 @@ class FakeServer:
             name = {"take-frozen": "done", "restore": "rollback"}.get(name, name)
             self.calls.append((role, f"hook {name} {' '.join(args)}"))
             rc = self.hook_rc.get(name, 1 if name == "frozen" else 0)
+            if name == "switch" and args[1] in self.switch_fails_to:
+                rc = 1
             if name == "done" and rc == 0:
                 out = "/snapshots/staging-1.dump\n"
         elif "systemctl --user start" in command:
@@ -198,7 +203,8 @@ class FakeServer:
         elif command.startswith("curl"):
             port = int(command.split("127.0.0.1:")[1].split("/")[0])
             colour = next(r for r in bg.COLOURS if self.manifests[r]["ports"]["colour"] == port)
-            rc = 1 if colour in self.fails_to_start else 0
+            self.health_checked.append(colour)
+            rc = 1 if colour in self.fails_to_start | self.unhealthy else 0
         elif command.startswith("podman secret ls"):
             out = "\n".join(self.manifests[role]["secrets"]) + "\n"
         elif "default.target.wants" in command:
@@ -216,13 +222,15 @@ def site(tmp_path, monkeypatch):
     server = FakeServer(files)
     monkeypatch.setattr(bg, "install", lambda site, role: False)
     monkeypatch.setattr(bg, "pull", lambda site, role: None)
+    now = [0.0]  # sleeping moves this clock on, so a wait that never succeeds ends at once
     s = bg.Site(
         env_name="staging",
         manifests=server.manifests,
         committed={},
         target=server,
         say=lambda m: None,
-        sleep=lambda s: None,
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        clock=lambda: now[0],
     )
     return s, server
 
@@ -272,6 +280,45 @@ def test_a_colour_that_fails_to_start_puts_the_old_one_back(site):
     ]
     assert server.state["live"] == "blue"
     assert "mark" not in server.state and "rollback" not in server.state
+
+
+def test_a_colour_that_starts_but_fails_its_health_check_puts_the_old_one_back(site):
+    """Pete's review of #292: this branch was covered only by the cut-off sweep."""
+    s, server = site
+    server.state["live"] = "blue"
+    server.unhealthy.add("green")
+    assert bg.deploy(s) == 1
+    # green's units had started, and it was asked until the health check's time ran out
+    assert server.health_checked[0] == "green" and server.health_checked[-1] == "blue"
+    assert server.health_checked.count("green") > 1
+    assert _steps(server)[-5:] == [
+        ("green", "start"),
+        ("green", "stop"),
+        ("site", "hook thaw staging"),
+        ("blue", "start"),
+        ("site", "hook switch staging blue 20030"),
+    ]
+    assert server.state["live"] == "blue"
+    assert "mark" not in server.state and "rollback" not in server.state
+
+
+def test_a_failed_switch_puts_the_old_one_back(site):
+    """Pete's review of #292: this branch was covered only by the cut-off sweep."""
+    s, server = site
+    server.state["live"] = "blue"
+    server.switch_fails_to.add("green")
+    assert bg.deploy(s) == 1
+    assert _steps(server)[-6:] == [
+        ("green", "start"),
+        ("site", "hook switch staging green 20040"),
+        ("green", "stop"),
+        ("site", "hook thaw staging"),
+        ("blue", "start"),
+        ("site", "hook switch staging blue 20030"),
+    ]
+    assert server.state["live"] == "blue"
+    assert "mark" not in server.state and "rollback" not in server.state
+    assert server.links["blue"] == {"wanted"} and server.links["green"] == set()
 
 
 def test_a_failed_put_back_leaves_the_mark_and_refuses_later_deploys(site):
