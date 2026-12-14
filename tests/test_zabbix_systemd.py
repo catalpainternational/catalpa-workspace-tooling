@@ -155,6 +155,32 @@ def test_ensure_env_file_dry_run_unchanged_shows_existing_file(monkeypatch, caps
     assert "ZBX_SERVER_HOST=old" in out
 
 
+def test_ensure_env_file_dry_run_redacts_tls_psk(monkeypatch, capsys) -> None:
+    """#333: the dry-run preview must not print the PSK, but keeps its (non-secret) identity."""
+    monkeypatch.setattr(zs, "_read_env_file", lambda: None)
+    zs._ensure_env_file(
+        server="z.example",
+        hostname="host1",
+        active_allow=False,
+        dry_run=True,
+        env_defaults={"ZBX_TLSPSK": "deadbeefcafe", "ZBX_TLSPSKIDENTITY": "host1-psk"},
+    )
+    out = capsys.readouterr().out
+    assert "deadbeefcafe" not in out
+    assert "ZBX_TLSPSK=<redacted>" in out
+    assert "ZBX_TLSPSKIDENTITY=host1-psk" in out
+    assert "ZBX_SERVER_HOST=z.example" in out
+
+
+def test_ensure_env_file_dry_run_unchanged_redacts_existing_psk(monkeypatch, capsys) -> None:
+    existing = "ZBX_SERVER_HOST=srv\nZBX_HOSTNAME=h\nZBX_TLSPSK=deadbeefcafe\nZBX_ACTIVE_ALLOW=true\n"
+    monkeypatch.setattr(zs, "_read_env_file", lambda: existing)
+    zs._ensure_env_file(
+        server=None, hostname=None, active_allow=None, dry_run=True, env_defaults=None
+    )
+    assert "deadbeefcafe" not in capsys.readouterr().out
+
+
 def test_merge_env_keys_adds_docker_and_app_metadata_when_missing() -> None:
     existing = (
         "ZBX_SERVER_HOST=srv\n"
@@ -553,3 +579,23 @@ def test_run_zabbix_deploy_install_force_without_zbx(monkeypatch, minimal_config
     )
     assert rc == 0
     assert called.get("env_defaults") == {}
+
+
+def test_remote_install_dry_run_redacts_tls_psk(monkeypatch, capsys) -> None:
+    """#333: the remote dry-run shares the preview; the PSK must not appear anywhere in its output."""
+    monkeypatch.setattr(zs, "resolve_docker_group_gid_remote", lambda ssh, explicit=None: 999)
+    monkeypatch.setattr(zs, "_read_env_file_remote", lambda ssh: None)
+    rc = zs.cmd_install_remote(
+        "user@host",
+        image="img",
+        server="z.example",
+        hostname="host1",
+        active_allow=None,
+        dry_run=True,
+        env_defaults={"ZBX_TLSPSK": "deadbeefcafe", "ZBX_TLSPSKIDENTITY": "host1-psk"},
+    )
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "deadbeefcafe" not in out.out + out.err
+    assert "ZBX_TLSPSK=<redacted>" in out.out
+    assert "ZBX_TLSPSKIDENTITY=host1-psk" in out.out

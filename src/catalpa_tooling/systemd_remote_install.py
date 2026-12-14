@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from catalpa_tooling.config import ProjectConfig, _missing_field
+from catalpa_tooling.redact import is_secret_key, redact_env_text
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.cli_confirm import confirm_by_typing_env_name
 from catalpa_tooling.restic_files import (
@@ -62,39 +63,9 @@ def parse_docker_host_to_ssh_target(docker_host: str) -> str:
     )
 
 
-def _secretish_key(key: str) -> bool:
-    u = key.upper()
-    return any(
-        x in u
-        for x in (
-            "PASSWORD",
-            "SECRET",
-            "TOKEN",
-            "PRIVATE",
-            "ACCESS_KEY",
-            "SECRET_ACCESS",
-        )
-    )
-
-
-def redact_env_file_content(content: str) -> str:
-    """Redact values for lines whose keys look sensitive (dry-run output)."""
-    out_lines: list[str] = []
-    for line in content.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            out_lines.append(line)
-            continue
-        if "=" not in line:
-            out_lines.append(line)
-            continue
-        key, _, _val = line.partition("=")
-        key = key.strip()
-        if _secretish_key(key):
-            out_lines.append(f"{key}=<redacted>")
-        else:
-            out_lines.append(line)
-    return "\n".join(out_lines) + ("\n" if content.endswith("\n") else "")
+# Kept under their old names: callers and tests import them from here.
+_secretish_key = is_secret_key
+redact_env_file_content = redact_env_text
 
 
 def parse_install_systemd_flags(

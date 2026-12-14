@@ -395,3 +395,66 @@ def test_dk_option_not_after_passthrough_name_is_refused(
         dk_cli._parse_dk(config, argv, build_dk_parser(config))
     assert exc.value.code == 2
     assert "unrecognized arguments" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["dev", "manage", "flush", "--yes"],
+        ["dev", "manage", "somecommand", "-y"],
+        ["dev", "compose", "exec", "web", "apt-get", "install", "-y"],
+        ["dev", "compose", "run", "web", "pip", "uninstall", "foo", "-y"],
+        ["dev", "docker", "run", "alpine", "apk", "add", "curl", "-y"],
+        ["dev", "exec", "web", "apt-get", "install", "-y"],
+    ],
+)
+def test_normalize_dk_env_argv_leaves_trailing_yes_of_container_command(argv: list[str]) -> None:
+    """#164: a trailing ``-y`` after a command run in a container is that command's."""
+    assert normalize_dk_env_argv(argv) == argv
+
+
+def test_dk_parser_passes_trailing_yes_to_manage(tooling_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    ns = dk_cli._parse_dk(config, ["staging", "manage", "flush", "--yes"], build_dk_parser(config))
+    assert not ns.yes
+    assert ns.manage_args == ["flush", "--yes"]
+    ns = dk_cli._parse_dk(config, ["staging", "--yes", "manage", "flush", "-y"], build_dk_parser(config))
+    assert ns.yes is True
+    assert ns.manage_args == ["flush", "-y"]
+
+
+def test_implicit_compose_exec_keeps_yes_after_command(tooling_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from catalpa_tooling.cli.dk_argv import build_implicit_compose_namespace
+
+    ns = build_implicit_compose_namespace(["dev", "exec", "web", "apt-get", "install", "-y", "curl"])
+    assert ns.implicit_compose_argv == ["exec", "web", "apt-get", "install", "-y", "curl"]
+    assert not ns.yes
+    ns = build_implicit_compose_namespace(["dev", "--yes", "run", "--rm", "web", "pip", "uninstall", "foo", "-y"])
+    assert ns.yes is True
+    assert ns.implicit_compose_argv == ["run", "--rm", "web", "pip", "uninstall", "foo", "-y"]
+    ns = build_implicit_compose_namespace(["dev", "exec", "web", "ls", "--dry-run"])
+    assert ns.dry_run is False
+
+
+def test_manage_allocates_tty_only_for_a_terminal(tooling_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#320: redirected stdin or stdout must give ``exec -T``; a real terminal must not."""
+    from catalpa_tooling import dk_cli, env_handlers
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    seen: list[list[str]] = []
+
+    class _Done:
+        returncode = 0
+
+    monkeypatch.setattr(env_handlers, "_compose", lambda _f, *a, **_k: seen.append(list(a)) or _Done())
+    for stdin_tty, stdout_tty, expect_T in [(True, True, False), (False, True, True), (True, False, True)]:
+        seen.clear()
+        monkeypatch.setattr(sys.stdin, "isatty", lambda v=stdin_tty: v, raising=False)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda v=stdout_tty: v, raising=False)
+        ns = dk_cli._parse_dk(config, ["local", "manage", "shell"], build_dk_parser(config))
+        assert env_handlers.handle_env_command(ns, config) == 0
+        assert len(seen) == 1 and ("-T" in seen[0]) is expect_T, (stdin_tty, stdout_tty, seen)
