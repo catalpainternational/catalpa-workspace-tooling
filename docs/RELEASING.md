@@ -10,14 +10,17 @@ catalpa-workspace-tooling = { git = "https://github.com/catalpainternational/cat
 
 ## Release checklist
 
-1. **Finalize `CHANGELOG.md`** — move items from `## Unreleased` into a new `## X.Y.Z` section:
+1. **Finalize `CHANGELOG.md`** — assemble the fragments in `changelog.d/` (one file per change, see its
+   [README](../changelog.d/README.md)) into a new `## X.Y.Z` section and delete them:
 
    ```bash
    scripts/finalize-changelog.sh 0.9.1 --write
    ```
 
-   Dry-run first with `scripts/finalize-changelog.sh 0.9.1` (no `--write`).
-2. **Commit, merge to `main`**, and push.
+   Dry-run first with `scripts/finalize-changelog.sh 0.9.1` (no `--write`). The order is `breaking-*`,
+   then by issue number, then unnumbered by name. With no fragments the section reads "No user-facing
+   changes."; a badly named or malformed fragment stops the script. Add any summary paragraph by hand.
+2. **Commit** `CHANGELOG.md` and the deleted fragments (`git add -A CHANGELOG.md changelog.d`), merge to `main`, and push.
 3. **Tag from `main`** (on the machine that pushed):
 
    ```bash
@@ -54,7 +57,7 @@ the tag, so `scripts/release.sh` refuses that spelling.
 
 ```bash
 git switch dev-2.1            # pushed, clean
-scripts/finalize-changelog.sh 2.1.0b1 --write   # Unreleased → ## 2.1.0b1; commit, push
+scripts/finalize-changelog.sh 2.1.0b1 --write   # fragments → ## 2.1.0b1; commit, push
 scripts/release.sh 2.1.0b1    # on the pre-release's branch; a release is tagged on main
 ```
 

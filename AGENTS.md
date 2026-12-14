@@ -57,6 +57,13 @@ Rules:
 - Don't use bare `git stash` or `git stash pop`. The stash is shared by every worktree. Make a WIP
   commit instead.
 
+## Changelog
+
+Don't edit `CHANGELOG.md` for a change; add a fragment `changelog.d/<issue>-<slug>.md` holding one bullet
+(`breaking-` prefix for breaking changes). `scripts/finalize-changelog.sh` assembles them at release, and
+since no two PRs touch the same file they don't conflict. Docs-only, CI-only and test-only PRs add none.
+Format and order: [changelog.d/README.md](changelog.d/README.md).
+
 ## Finishing
 
 1. Commit, push the branch, and open the PR from inside the worktree.
