@@ -577,6 +577,91 @@ def _finish_host_provisioning(
     return max(rc for _, rc in failures)
 
 
+#: Stands in for the IP of a droplet a dry run does not create.
+DRY_RUN_DROPLET_IP = "<droplet-ip>"
+
+
+def _dry_run_finish_provisioning(
+    config: ProjectConfig,
+    env_name: str,
+    *,
+    context: str | None,
+) -> int:
+    """What ``_finish_host_provisioning`` does after the droplet exists, printed and not done:
+    the ``docker_host`` patch, ``known_hosts``, the cloud firewall, DigitalOcean block volumes and
+    DNS (#326). The droplet isn't made, so its IP is a placeholder and nothing here asks
+    DigitalOcean about it; DNS, which has to list the account's domains, falls back to naming the
+    hostnames when ``doctl`` can't."""
+    loaded = load_env_info(config, env_name)
+    if loaded is None:
+        return 1
+    info_path, info = loaded
+    link = resolve_env_do_link(config, env_name, info)
+    ip = DRY_RUN_DROPLET_IP
+    docker_host = format_docker_host(link.ssh_user, ip)
+    print("dry-run: then, once the droplet is active:", file=sys.stderr)
+
+    rc = patch_info_docker_host(info_path, docker_host, dry_run=True)
+    print(
+        f"dry-run: would register {ip}'s SSH host key in known_hosts (waits for sshd to answer)",
+        file=sys.stderr,
+    )
+    print(
+        f"dry-run: for a droplet made by this run (not a reused one), would record docker_group_gid in {info_path}",
+        file=sys.stderr,
+    )
+
+    from catalpa_tooling.doctl_firewall import ensure_droplet_firewall, env_firewall_settings
+
+    fw_settings = env_firewall_settings(info)
+    if fw_settings is None:
+        print("dry-run: no cloud firewall (digitalocean.firewall: false).", file=sys.stderr)
+    else:
+        print("dry-run: for a droplet made by this run (a reused droplet keeps its firewall):", file=sys.stderr)
+        ensure_droplet_firewall(link.droplet_name, "<droplet-id>", fw_settings, context=context, dry_run=True)
+
+    from catalpa_tooling.host_storage import resolve_do_volume_names
+    from catalpa_tooling.storage_config import StorageConfigError, parse_storage_volumes_from_info
+
+    try:
+        storage_specs = parse_storage_volumes_from_info(info, config)
+    except StorageConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    for key, vol_name in resolve_do_volume_names(info, storage_specs, droplet_name=link.droplet_name).items():
+        spec = storage_specs[key].digitalocean
+        print(
+            f"dry-run: would create (or reuse) DigitalOcean volume {vol_name} ({spec.size_gib} GiB), "
+            f"attach it to the droplet and mount it at {storage_specs[key].path}",
+            file=sys.stderr,
+        )
+
+    from catalpa_tooling.doctl_binary import DoctlCommandError, DoctlNotFoundError
+    from catalpa_tooling.doctl_domains import DnsConfigError, _do_hostnames, sync_host_dns
+
+    try:
+        dns_rc = sync_host_dns(config, info, droplet_ip=ip, context=context, dry_run=True)
+    except (DoctlCommandError, DoctlNotFoundError) as exc:
+        # Which names are in DigitalOcean's domains needs a login; the plan can still say which
+        # names it would try.
+        try:
+            names = _do_hostnames(info, action="sync", quiet=True)
+        except DnsConfigError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(
+            f"dry-run: DNS: could not ask DigitalOcean which domains it manages ({exc}); would point "
+            f"{', '.join(names) if names else 'no hostnames'} at the new IP where DigitalOcean manages the zone",
+            file=sys.stderr,
+        )
+        dns_rc = 0
+    print(
+        f"dry-run: then check public DNS for those names against {ip} (`dk {env_name} host` repeats the check)",
+        file=sys.stderr,
+    )
+    return rc or dns_rc
+
+
 def _print_no_doctl_hints(
     *,
     env_name: str,
@@ -1231,7 +1316,10 @@ def cmd_env_host_create(
 
     overridden = _with_do_overrides(config, project=ns.project, context=ns.context)
     if dry_run:
-        project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+        try:
+            project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+        except SystemExit:
+            return 1
         existed = False
     else:
         from catalpa_tooling.doctl_binary import DoctlCommandError
@@ -1270,8 +1358,10 @@ def cmd_env_host_create(
         enable_monitoring=False if ns.no_monitoring else None,
         reuse_existing=not ns.no_reuse_existing,
     )
-    if rc != 0 or dry_run:
+    if rc != 0:
         return rc
+    if dry_run:
+        return _dry_run_finish_provisioning(overridden, env_name, context=context)
     if not existed:
         # Only a droplet this run built has the bundled cloud-config's docker group: one it reused
         # keeps whatever ID it has, so an older host never gets the marker.

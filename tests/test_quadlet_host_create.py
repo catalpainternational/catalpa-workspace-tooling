@@ -210,9 +210,16 @@ def test_dry_run_creates_nothing(site, do, capsys) -> None:
     config, info = site
     before = info.read_text()
     assert cmd_env_host_create(config, "staging", ["--dry-run"]) == 0
-    assert names(do["calls"]) == ["create_droplet"] and do["calls"][0][2]["dry_run"] is True
+    assert do["calls"][0][2]["dry_run"] is True
+    # The finishing steps are shown (#326), against placeholders, and make no real calls.
+    assert names(do["calls"]) == ["create_droplet", "firewall", "dns"]
+    assert do["calls"][1][2] == "<droplet-id>" and do["calls"][2][1] == "<droplet-ip>"
     assert info.read_text() == before
-    assert "would create volume site-staging-data (10 GiB, sgp1)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "would create volume site-staging-data (10 GiB, sgp1)" in err
+    assert "would give 'staging.site.example' the SSH host key of <droplet-ip>" in err
+    assert "would register <droplet-ip>'s SSH host key in known_hosts" in err
+    assert "then run `host provision` on it" in err
 
 
 def test_no_docker_host_is_refused_before_anything(site, do, capsys) -> None:
@@ -264,14 +271,27 @@ def test_dry_run_with_no_dns_says_so_and_changes_nothing(site, do, capsys) -> No
     config, info = site
     before = info.read_text()
     assert cmd_env_host_create(config, "staging", ["--dry-run", "--no-dns"]) == 0
-    assert names(do["calls"]) == ["create_droplet"] and info.read_text() == before
-    assert "leave the DNS records alone (--no-dns)" in capsys.readouterr().err
+    assert names(do["calls"]) == ["create_droplet", "firewall"] and info.read_text() == before
+    assert "--no-dns: leave the DNS records alone" in capsys.readouterr().err
 
 
 def test_dry_run_without_no_dns_says_it_would_point_the_records(site, do, capsys) -> None:
     config, _ = site
     assert cmd_env_host_create(config, "staging", ["--dry-run"]) == 0
-    assert "point the DNS records at the new IP" in capsys.readouterr().err
+    assert ("dns", "<droplet-ip>") in do["calls"]
+
+
+def test_dry_run_with_no_project_fails_like_the_real_run(site, do, monkeypatch, capsys) -> None:
+    """#325: the dry run is where this has to show up."""
+    import importlib
+
+    import catalpa_tooling.doctl_projects as dp
+
+    importlib.reload(dp)  # the real resolver, not the fixture's stand-in; no project is configured
+    MISSING_PROJECT_MESSAGE = dp.MISSING_PROJECT_MESSAGE
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--dry-run"]) == 1
+    assert MISSING_PROJECT_MESSAGE in capsys.readouterr().err
 
 
 def test_docker_host_by_ip_follows_the_new_droplet(site, do) -> None:

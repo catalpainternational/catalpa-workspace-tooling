@@ -39,12 +39,19 @@ def _projects_list(*, context: str | None) -> list[dict[str, Any]]:
     return []
 
 
+MISSING_PROJECT_MESSAGE = "Pass --project or set digitalocean.project_name / project_id in tooling.yaml"
+
+
 def resolve_project_id_dry_run(
     project: str | None,
     *,
     do_config: DigitalOceanConfig | None,
 ) -> str:
-    """Placeholder project UUID for ``droplets create --dry-run`` (no host ``doctl``)."""
+    """Placeholder project UUID for ``droplets create --dry-run`` (no host ``doctl``).
+
+    A dry run makes no ``doctl`` call, so it cannot tell whether a named project exists, but it
+    fails exactly as the real run does when no project is configured at all (#325).
+    """
     if project:
         candidate = project.strip()
         if _is_uuid(candidate):
@@ -54,7 +61,8 @@ def resolve_project_id_dry_run(
         return do_config.project_id
     if do_config and do_config.project_name:
         return f"<project:{do_config.project_name}>"
-    return "<project-id>"
+    print(MISSING_PROJECT_MESSAGE, file=sys.stderr)
+    raise SystemExit(1)
 
 
 def resolve_project_id(
@@ -84,10 +92,7 @@ def resolve_project_id(
     if do_config and do_config.project_name:
         return resolve_project_id(do_config.project_name, do_config=None, context=effective_context)
 
-    print(
-        "Pass --project or set digitalocean.project_name / project_id in tooling.yaml",
-        file=sys.stderr,
-    )
+    print(MISSING_PROJECT_MESSAGE, file=sys.stderr)
     raise SystemExit(1)
 
 
