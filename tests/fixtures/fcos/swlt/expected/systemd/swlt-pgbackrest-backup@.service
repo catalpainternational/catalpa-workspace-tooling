@@ -3,7 +3,9 @@
 #   systemctl --user start swlt-pgbackrest-backup@full.service
 [Unit]
 Description=pgBackRest %i backup
-Requires=db.service
+# Ordering only, no Requires=: a timer must never start db (a --no-start host keeps it
+# stopped on purpose, #330). With db stopped the exec below fails, so the outage shows
+# as a failed backup instead of being skipped.
 After=db.service
 
 [Service]

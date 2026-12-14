@@ -14,11 +14,15 @@ in "The real cutover" below. Steps still marked **not yet** were not covered by 
 
 Same shape as the day below, with these differences. Each one was found on the day.
 
-- **The pre-built host must not run its backup timers.** The pgBackRest backup unit has
+- **The pre-built host must not run its backup timers.** The pgBackRest backup unit had
   `Requires=db.service`, so on a `--no-start` host the timer started `db` before the cutover. That
   replayed WAL and forked a timeline (#330). The recovery was a **full** final backup on the old
   host and `dk <env> restore -- --target-timeline=current`; the new `db` then came up on the next
-  timeline. Check the host's timers and `db` state just before the window, and stop `db` if it ran.
+  timeline. Since #330 the unit only orders after `db` (no `Requires=`), so a timer can no longer
+  start it: on a host built with `--no-start` the backups fail (`podman exec` finds no running
+  `db`) until `host provision` starts the stack. Hosts rendered before that fix keep the old unit
+  until they are re-rendered and updated; check the host's timers and `db` state just before the
+  window, and stop `db` if it ran.
 - **`docker_host` is the new IP by hand.** `host --write` refuses a rendered host, and `restore`,
   `start` and `manage` have no `--host`, so until the DNS flip `docker_host` must be the new droplet's
   address (#248). Run the old host's commands from a checkout of the old `main`, the new host's from

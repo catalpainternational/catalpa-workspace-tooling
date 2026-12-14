@@ -108,6 +108,19 @@ def test_render_holds_no_secret_value_and_names_secrets() -> None:
 
 
 @needs_compose
+@pytest.mark.parametrize("name", ["bero", "swlt"])
+def test_pgbackrest_backup_unit_cannot_start_db(name: str) -> None:
+    """A timer firing on a `--no-start` host must not start `db` (#330): the backup unit orders
+    after `db` but does not require, want or bind it."""
+    _config, render = _render(name)
+    units = [t for path, t in render.files.items() if path.startswith("systemd/") and "pgbackrest-backup@" in path]
+    assert len(units) == 1
+    deps = [ln for ln in units[0].splitlines() if ln.split("=", 1)[0] in ("Requires", "Wants", "BindsTo", "Upholds")]
+    assert deps == []
+    assert "\nAfter=db.service\n" in units[0]
+
+
+@needs_compose
 def test_pgbr_start_fast_is_written_only_when_asked_for(monkeypatch) -> None:
     """`PGBR_START_FAST=y` adds `start-fast=y` to the pgBackRest drop-in (#250); unset, the golden
     renders (which don't have it) stay byte for byte."""
