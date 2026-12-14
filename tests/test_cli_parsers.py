@@ -499,7 +499,8 @@ def test_host_create_options_are_declared_once() -> None:
     from catalpa_tooling.host_create_args import add_host_create_arguments
 
     add_host_create_arguments(union)
-    assert flags(union) == flags(compose_parser("e")) | flags(quadlet_parser("e"))
+    # (--wait/--no-wait are hidden in the union only: cmd_env_host_create refuses them itself.)
+    assert flags(union) - {"--wait", "--no-wait"} == flags(compose_parser("e")) | flags(quadlet_parser("e"))
 
 
 @pytest.mark.parametrize(
@@ -571,3 +572,40 @@ def test_dk_argcomplete_offers_host_create_options(tooling_repo: Path, monkeypat
     assert result.returncode == 0
     words = out.read_text(encoding="utf-8").split("\013")
     assert "--size" in words
+
+
+@pytest.mark.parametrize("flag", ["--wait", "--no-wait"])
+def test_host_create_wait_flags_still_reach_the_command_and_its_message(tooling_repo, monkeypatch, capsys, flag) -> None:
+    """They parse (hidden), so `cmd_env_host_create` can say it always waits, as before #162."""
+    from catalpa_tooling import dk_cli
+    from catalpa_tooling.deploy_do_link import cmd_env_host_create
+    from catalpa_tooling.host_create_args import host_create_argv
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    ns = dk_cli._parse_dk(config, ["staging", "host", "create", flag], build_dk_parser(config))
+    argv = host_create_argv(ns)
+    assert argv == [flag]
+    assert cmd_env_host_create(config, "staging", argv) == 1
+    assert "always waits for the droplet" in capsys.readouterr().err
+
+
+def test_host_create_help_has_metavars_not_raw_dests(tooling_repo, monkeypatch, capsys) -> None:
+    create = _host_create_parser(tooling_repo, monkeypatch)
+    with pytest.raises(SystemExit):
+        create.parse_args(["-h"])
+    out = capsys.readouterr().out
+    assert "HOST_CREATE_" not in out and "--size SIZE" in out and "--wait" not in out
+
+
+def test_host_create_abbreviations_follow_argparse(tooling_repo, monkeypatch, capsys) -> None:
+    """Unknown options fail up front, and in the union `--no` / `--s` are ambiguous."""
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    for abbrev in ("--no", "--s"):
+        with pytest.raises(SystemExit) as exc:
+            dk_cli._parse_dk(config, ["staging", "host", "create", abbrev], build_dk_parser(config))
+        assert exc.value.code == 2
+        assert "ambiguous" in capsys.readouterr().err

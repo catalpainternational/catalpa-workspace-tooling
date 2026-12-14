@@ -21,37 +21,40 @@ _OPTIONS: list[tuple[tuple[str, ...], str, dict[str, Any], dict[str, str]]] = [
          "quadlet": "Project name or UUID (default: digitalocean.* in tooling.yaml)"},
     ),
     (
-        ("--size",), "size", {},
+        ("--size",), "size", {"metavar": "SIZE"},
         {"compose": "Droplet size slug (default: info.yaml digitalocean.size, then tooling.yaml)",
-         "quadlet": "Droplet size (default: digitalocean.size in info.yaml, then tooling.yaml)"},
+         "quadlet": "Droplet size slug (default: info.yaml digitalocean.size, then tooling.yaml)"},
     ),
     (
-        ("--image",), "image", {},
-        {"compose": "Image slug (default: info.yaml digitalocean.image, then tooling.yaml, then ubuntu-24-04-x64)",
+        ("--image",), "image", {"metavar": "IMAGE"},
+        {"union": "Image: a slug (compose host) or the account's Fedora CoreOS image ID (rendered host); default: info.yaml digitalocean.image, then tooling.yaml",
+         "compose": "Image slug (default: info.yaml digitalocean.image, then tooling.yaml, then ubuntu-24-04-x64)",
          "quadlet": "The account's Fedora CoreOS image ID (default: digitalocean.image in info.yaml, then tooling.yaml)"},
     ),
     (
-        ("--region",), "region", {},
+        ("--region",), "region", {"metavar": "REGION"},
         {"compose": "Region slug (default: info.yaml digitalocean.region, then tooling.yaml)",
-         "quadlet": "Region (default: digitalocean.region in info.yaml, then tooling.yaml)"},
+         "quadlet": "Region slug (default: info.yaml digitalocean.region, then tooling.yaml)"},
     ),
     (
         ("--ssh-key",), "ssh_keys",
         {"action": "append", "default": [], "metavar": "ID|FINGERPRINT"},
-        {"compose": "SSH key ID or fingerprint (repeatable; default: all keys from host doctl)",
+        {"union": "SSH key ID or fingerprint (repeatable; default: the account's keys)",
+         "compose": "SSH key ID or fingerprint (repeatable; default: all keys from host doctl)",
          "quadlet": "DigitalOcean requires one; it gets no login (Ignition sets the keys). Default: the account's (repeatable)"},
     ),
     (
-        ("--timezone",), "timezone", {},
+        ("--timezone",), "timezone", {"metavar": "TZ"},
         {"compose": "IANA timezone (default: {tz} or digitalocean.timezone)"},
     ),
     (
-        ("--context",), "context", {},
+        ("--context",), "context", {"metavar": "CONTEXT"},
         {"compose": "doctl authentication context", "quadlet": "doctl authentication context"},
     ),
     (
         ("--dry-run",), "dry_run", {"action": "store_true"},
-        {"compose": "Print the plan (cloud-config, doctl command, and the steps after the droplet exists); create and patch nothing",
+        {"union": "Print the plan and create nothing (compose: cloud-config and doctl command too)",
+         "compose": "Print the plan (cloud-config, doctl command, and the steps after the droplet exists); create and patch nothing",
          "quadlet": "Show the plan; create nothing"},
     ),
     (
@@ -81,12 +84,20 @@ _OPTIONS: list[tuple[tuple[str, ...], str, dict[str, Any], dict[str, str]]] = [
         ("--empty",), "empty", {"action": "store_true"},
         {"quadlet": "Start with no data even on a new volume: don't restore backups (a new env, a clean test)"},
     ),
+    # Hidden: refused by `cmd_env_host_create` with its own message ("always waits"), as before #162.
+    (("--wait",), "wait", {"action": "store_true"}, {"hidden": argparse.SUPPRESS}),
+    (("--no-wait",), "no_wait", {"action": "store_true"}, {"hidden": argparse.SUPPRESS}),
 ]  # fmt: skip
 
 _RUNTIME_NAME = {"compose": "compose hosts", "quadlet": "rendered hosts (runtime: quadlet)"}
 
 
 def _union_help(helps: dict[str, str]) -> str:
+    if "hidden" in helps:
+        return argparse.SUPPRESS
+    if "union" in helps:
+        return helps["union"]
+    helps = {r: t for r, t in helps.items() if r in _RUNTIME_NAME}
     if len(helps) == 1:
         (runtime, text), = helps.items()
         return f"{text} [{_RUNTIME_NAME[runtime]} only]"
@@ -104,7 +115,7 @@ def add_host_create_arguments(
     env parser)."""
     for flags, dest, kwargs, helps in _OPTIONS:
         if runtime is not None and runtime not in helps:
-            continue
+            continue  # (the hidden --wait/--no-wait are in the union only)
         text = _union_help(helps) if runtime is None else helps[runtime]
         if "{tz}" in text:
             from catalpa_tooling.cloud_config.render import DEFAULT_TIMEZONE
