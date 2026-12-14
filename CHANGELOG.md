@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `dk <env> manage` allocates a tty only when stdin and stdout are terminals, so `dk dev manage shell < script.py`
+  works from a real terminal (#320).
+- A `-y`/`--yes` after the command of `manage`, `exec`, `run`, `docker` or `compose exec|run` now reaches that
+  command instead of being taken as dk's. dk's own flag goes before the command: `dk dev --yes manage …`.
+  `compose down -v --yes` and the other commands are unchanged (#164).
+
 ## 2.0.0
 
 Tooling 2.0 makes `dk <env> …` mean the same thing on every runtime: Docker Compose on Ubuntu and rootless

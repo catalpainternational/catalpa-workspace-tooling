@@ -763,7 +763,7 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
             return 1
         return _compose(
             compose_file,
-            *manage_exec_args(config, manage_args, tty=True, user=getattr(ns, "user", None)),
+            *manage_exec_args(config, manage_args, tty=sys.stdin.isatty() and sys.stdout.isatty(), user=getattr(ns, "user", None)),
             env_add=env_add,
         ).returncode
 

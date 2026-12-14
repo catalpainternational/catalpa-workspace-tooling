@@ -184,6 +184,21 @@ def _passes_args_on(words: list[str]) -> bool:
     return first in ("db", "bkp_db") and second == "pgdump"
 
 
+def _runs_container_command(words: list[str]) -> bool:
+    """True when the rest of the line is a command run inside a container (#164, #320).
+
+    ``manage``, ``exec``/``run`` (typed straight after the env, or after ``compose``) and
+    ``docker``. A ``-y`` anywhere after the command name, trailing included, belongs to that
+    command; dk's own ``--yes`` goes before it (``dk dev --yes manage …``).
+    """
+    if not words:
+        return False
+    first, second = words[0], (words[1] if len(words) > 1 else "")
+    if first in ("manage", "docker", "exec", "run"):
+        return True
+    return first == "compose" and second in ("exec", "run")
+
+
 def normalize_dk_env_argv(argv: list[str]) -> list[str]:
     """Rewrite argv for ``dk <env> …`` (no ``dk`` token).
 
@@ -196,8 +211,9 @@ def normalize_dk_env_argv(argv: list[str]) -> list[str]:
       untouched (``db restore --yes -- --type=immediate``). For commands that pass their
       arguments to another program (compose verbs, ``compose``, ``docker``, ``manage``,
       ``pgdump``) only a trailing ``--yes`` is moved, so it is not swallowed by REMAINDER.
-      Compose verbs typed straight after the env (``dk dev exec …``) lose every ``-y`` anyway,
-      in ``_split_env_flags``; see GitHub #164.
+      Commands that run a program in a container (``manage``, ``exec``, ``run``, ``docker``,
+      ``compose exec|run``) keep every ``-y``, trailing included: it belongs to that program
+      (#164). Put dk's own before the command: ``dk dev --yes manage …``.
 
     The first two rules follow the POSIX Utility Syntax Guidelines, guideline 10 (``--`` ends
     the options; what follows is operands even if it starts with ``-``,
@@ -212,8 +228,9 @@ def normalize_dk_env_argv(argv: list[str]) -> list[str]:
         return ["--help"]
     if len(out) < 3 or out[0].startswith("-"):
         return out
-    if _passes_args_on(_command_words(out[1:])):
-        if out[-1] in YES_FLAGS:
+    words = _command_words(out[1:])
+    if _passes_args_on(words):
+        if out[-1] in YES_FLAGS and not _runs_container_command(words):
             yes_flag = out.pop()
             out.insert(1, yes_flag)
         return out
@@ -252,6 +269,10 @@ def _split_env_flags(tokens: list[str]) -> tuple[dict[str, Any], list[str]]:
             continue
         rest.append(tok)
         i += 1
+        if not rest[1:] and tok in ("exec", "run"):
+            # The command after exec/run is another program's: keep its -y and flags (#164).
+            rest.extend(tokens[i:])
+            break
     return {"dry_run": dry_run, "yes": yes, "tag": tag}, rest
 
 
