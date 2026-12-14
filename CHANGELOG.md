@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- DigitalOcean DNS sync, verify and `host destroy` handle names several labels below a managed zone
-  (`stats.app-staging.example.org` in `example.org`) instead of calling them "not under a managed domain" (#324).
-- `digitalocean.shared_domains: [zone, …]` in `info.yaml` silences the "not assigned to the DigitalOcean project"
-  warning for zones shared between projects. Default unchanged: every zone is checked (#328).
-- `dns_exclude_origins: [name, …]` in `info.yaml` keeps named hosts out of DigitalOcean DNS (sync, verify, destroy)
-  while the rest of the DO integration and the public-DNS check still apply. Default: nothing excluded (#329).
 - `dk <env> start` on a quadlet env clears failed one-shots (`migrate`, `collectstatic`) that are `PartOf=` the units it
   starts, so one that failed at boot runs again with `django` (#331).
 - `dk <env> manage` allocates a tty only when stdin and stdout are terminals, so `dk dev manage shell < script.py`
