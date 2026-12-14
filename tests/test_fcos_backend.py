@@ -119,6 +119,26 @@ def test_unit_verbs(site) -> None:
     assert r.calls[-1][-1] == "systemctl --user restart caddy.service db.service django.service"
 
 
+def test_start_resets_failed_oneshots(site) -> None:
+    """A one-shot left failed (collectstatic at boot, before the images were pulled) runs again
+    with django: ``start`` clears its failure first, as ``dk <env>`` does."""
+    for argv in (["django"], ["migrate", "django"], []):
+        rc, r = run(site, "start", *argv)
+        assert rc == 0
+        reset, start = r.calls[-1][-1].split("; ")
+        assert reset.startswith("systemctl --user reset-failed ")
+        assert "collectstatic.service" in reset and "migrate.service" in reset
+        assert start.startswith("systemctl --user start ")
+    # caddy has no one-shot: only itself is cleared.
+    rc, r = run(site, "start", "caddy")
+    assert r.calls[-1][-1] == (
+        "systemctl --user reset-failed caddy.service 2>/dev/null; systemctl --user start caddy.service"
+    )
+    # stop and restart are left alone.
+    rc, r = run(site, "restart", "django")
+    assert "reset-failed" not in r.calls[-1][-1]
+
+
 @pytest.mark.parametrize(
     "argv",
     [["up", "-d"], ["down"], ["pull"], ["build"], ["run", "django", "sh"], ["config"]],

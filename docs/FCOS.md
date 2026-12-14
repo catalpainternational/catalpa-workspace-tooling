@@ -424,6 +424,10 @@ Secrets on the host that the render doesn't list are reported, never removed.
   belongs to a long-running unit (`migrate`, `collectstatic`, through `PartOf=`) runs again
   when that unit restarts. A one-shot a timer starts (restic) is never restarted. A changed
   timer is restarted, which reschedules it.
+- `dk <env> start` (a named unit, `django`, or no arguments) runs `reset-failed` on the units it
+  starts and on the one-shots that are `PartOf=` them first, as `dk <env>` does. A `collectstatic`
+  that failed at boot, before the images were pulled, runs again with `django`. `ps` shows
+  one-shot states already; `restart` and `stop` are unchanged.
 - Podman keeps an existing network or named volume when its `.network`/`.volume` file changes.
   `apply` says so and leaves it: stop its users, remove it, start them.
 - Anything host.bu sets outside the install map (users, sysctl, sshd, Zincati) needs a new host.

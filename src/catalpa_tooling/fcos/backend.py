@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 
 from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.config import ProjectConfig
-from catalpa_tooling.fcos.host import Committed, Host, HostError, load_committed, run, stack_units
+from catalpa_tooling.fcos.host import Committed, Host, HostError, load_committed, oneshots_of, run, stack_units
 from catalpa_tooling.fcos.render import generated_dir
 
 UNIT_VERBS = ("restart", "stop", "start")
@@ -1070,6 +1070,17 @@ class Backend:
                 "restart": user_units,
             }[verb]
         cmd = f"systemctl --user {verb} " + " ".join(shlex.quote(u) for u in units)
+        if verb == "start":
+            # A one-shot that failed earlier (at boot, before the images were pulled) stays
+            # failed and would not run again with django: clear it first, as `dk <env>` does.
+            related = oneshots_of(self.committed, units)
+            if related:
+                cmd = (
+                    "systemctl --user reset-failed "
+                    + " ".join(shlex.quote(u) for u in related)
+                    + " 2>/dev/null; "
+                    + cmd
+                )
         print(f"{self.host.address}: systemctl --user {verb} {' '.join(units)}", file=sys.stderr)
         return self._ssh(cmd, tty=False)
 

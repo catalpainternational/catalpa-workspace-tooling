@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dk <env> start` on a quadlet env clears failed one-shots (`migrate`, `collectstatic`) that are `PartOf=` the units it
+  starts, so one that failed at boot runs again with `django` (#331).
 - `dk <env> manage` allocates a tty only when stdin and stdout are terminals, so `dk dev manage shell < script.py`
   works from a real terminal (#320).
 - A `-y`/`--yes` after the command of `manage`, `exec`, `run`, `docker` or `compose exec|run` now reaches that
