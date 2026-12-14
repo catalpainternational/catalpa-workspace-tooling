@@ -289,17 +289,26 @@ def patch_info_docker_host(
     *,
     dry_run: bool = False,
 ) -> int:
-    with open(info_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        data = {}
-    data["docker_host"] = docker_host
+    """Set ``docker_host`` in ``info.yaml``, changing nothing else in the file (#323): the
+    key's own line is replaced (or the key appended), so comments, quoting and layout stay."""
+    from catalpa_tooling.yaml_text_edit import UnsupportedEdit, set_top_level_scalar
+
     if dry_run:
         print(f"dry-run: would set docker_host in {info_path}:", file=sys.stderr)
         print(f"  docker_host: {docker_host}", file=sys.stderr)
         return 0
-    with open(info_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
+    text = info_path.read_text(encoding="utf-8")
+    try:
+        new = set_top_level_scalar(text, "docker_host", docker_host)
+    except UnsupportedEdit as exc:
+        print(
+            f"{info_path}: {exc}; set docker_host to {docker_host} by hand (dk won't rewrite the "
+            "whole file and lose its comments).",
+            file=sys.stderr,
+        )
+        return 1
+    if new != text:
+        info_path.write_text(new, encoding="utf-8")
     print(f"Updated {info_path}", file=sys.stderr)
     return 0
 
