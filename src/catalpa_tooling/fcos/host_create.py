@@ -199,14 +199,21 @@ def cmd_quadlet_host_create(
     # Before anything is created: `host provision` refuses a secret Podman can't hold (empty or
     # absent in credentials.yaml), and by then the droplet is paid for (#357). The same function,
     # so the same refusals and the same fix text. Only problems are used; no value is printed.
-    refusal = _secrets_problem(config, env_name, c, label=label)
+    refusal, made_note = _secrets_problem(config, env_name, c, label=label)
+    if made_note:
+        print(
+            f"{made_note}\n{label}: dk makes those itself after the host exists (see above); "
+            "`host provision` will name them again.",
+            file=sys.stderr,
+        )
     if refusal:
         if ns.no_provision or dry_run:
             why = "--no-provision" if ns.no_provision else "--dry-run"
             print(f"{refusal}\n{label}: {why}: continuing, but fix this before `host provision`.", file=sys.stderr)
         else:
             print(
-                f"{refusal}\n{label}: not creating a host that `host provision` would then refuse.",
+                f"{refusal}\n{label}: not creating a host that `host provision` would then refuse. "
+                "(--no-provision creates it without provisioning.)",
                 file=sys.stderr,
             )
             return 1
@@ -421,10 +428,14 @@ def cmd_quadlet_host_create(
         return 1
 
 
-def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> str:
-    """What `host provision` would refuse about the secrets, as text ("" when nothing).
+def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> tuple[str, str]:
+    """(refusal, note): what `host provision` would refuse about the secrets, as text ("" when
+    nothing), and what it would report but dk itself fixes later.
 
     The same ``secret_values`` over the same credentials and committed render as `host provision`.
+    A secret whose key dk makes itself (``h._makes``: the backups' write/read keys, made by
+    `db configure stanza-create`, `files init`, `secrets read-key` after `host provision`) is
+    legitimately absent on a new env, so it is a note, not a refusal; empty counts as absent.
     Unreadable credentials (no sops, no key) are reported the way provision would fail."""
     from catalpa_tooling.fcos import host as h
     from catalpa_tooling.fcos.cli import _credentials
@@ -433,9 +444,23 @@ def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> 
     try:
         creds = _credentials(config, env_name)
     except (SopsNotFoundError, SopsCommandError) as exc:
-        return f"{label}: can't read credentials.yaml, which `host provision` needs: {exc}"
-    _values, problems = h.secret_values(c, creds, None)
-    return "\n".join(f"{label}: {p}" for p in problems)
+        return f"{label}: can't read credentials.yaml, which `host provision` needs: {exc}", ""
+    made: list[str] = []
+    other: list[str] = []
+    composed = c.manifest.get("composed_secrets") or {}
+    keyed = {**(c.manifest.get("secrets") or {}), **(c.manifest.get("system_secrets") or {})}
+    keyed.update({name: "" for name in composed})
+    for name, key in keyed.items():
+        keys = list((composed[name].get("from") or {}).values()) if name in composed else [key]
+        (made if any(h._makes(str(k)) for k in keys) else other).append(name)
+
+    def problems(names: list[str]) -> str:
+        if not names:  # secret_values treats an empty list as "all"
+            return ""
+        _values, found = h.secret_values(c, creds, sorted(names))
+        return "\n".join(f"{label}: {p}" for p in found)
+
+    return problems(other), problems(made)
 
 
 def _restore_plan(c, *, fresh_data: bool, empty: bool) -> str:

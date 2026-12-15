@@ -85,7 +85,7 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def do(monkeypatch: pytest.MonkeyPatch):
     """Records what would change on DigitalOcean and the host."""
-    state = {"droplet": None, "created": False, "volume": None, "calls": []}
+    state = {"droplet": None, "created": False, "volume": None, "calls": [], "lookups": []}
     calls = state["calls"]
 
     monkeypatch.setattr("catalpa_tooling.fcos.render.render_env", lambda config, env: object())
@@ -95,19 +95,26 @@ def do(monkeypatch: pytest.MonkeyPatch):
     state["creds"] = {k: "x" for k in (manifest.get("secrets") or {}).values()}
     monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", lambda config, env: dict(state["creds"]))
     monkeypatch.setattr("catalpa_tooling.fcos.host.compile_ignition", lambda gen_dir: b'{"ignition":{}}')
-    monkeypatch.setattr("catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: None)
-    monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id", lambda *a, **k: "proj")
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: state["lookups"].append("doctl") or None
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.resolve_project_id",
+        lambda *a, **k: state["lookups"].append("project") or "proj",
+    )
     from catalpa_tooling import doctl_projects
 
     real_dry_run_resolver = doctl_projects.resolve_project_id_dry_run
     state["real_project_resolver"] = False  # a test sets it to use the real dry-run resolver
 
     def dry_run_project(*a, **k):
+        state["lookups"].append("project")
         return real_dry_run_resolver(*a, **k) if state["real_project_resolver"] else "proj"
 
     monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id_dry_run", dry_run_project)
 
     def find_droplet(config, link, **k):
+        state["lookups"].append("droplet")
         if state["created"]:
             return {"id": 7, "name": link.droplet_name, "networks": {"v4": [{"type": "public", "ip_address": IP}]}}
         return state["droplet"]
@@ -116,7 +123,8 @@ def do(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("catalpa_tooling.deploy_do_link._orphan_droplet_message", lambda *a, **k: None)
     monkeypatch.setattr(
         "catalpa_tooling.doctl_block_storage.find_volume_by_name",
-        lambda name, **k: state["volume"] if state["volume"] and state["volume"]["name"] == name else None,
+        lambda name, **k: state["lookups"].append("volume")
+        or (state["volume"] if state["volume"] and state["volume"]["name"] == name else None),
     )
 
     def create_volume(name, size, region, **k):
@@ -197,6 +205,7 @@ def test_an_empty_credential_is_refused_before_anything_is_created(site, do, cap
     do["creds"][_first_secret_key()] = ""
     assert cmd_env_host_create(config, "staging", []) == 1
     assert do["calls"] == []  # no volume, droplet, firewall, DNS or provision
+    assert do["lookups"] == []  # and no doctl lookup at all
     err = capsys.readouterr().err
     assert "host create:" in err and "not creating a host that `host provision` would then refuse" in err
     assert FIX_TEXT in err and "x-dk-optional" in err
@@ -206,7 +215,7 @@ def test_a_missing_credential_is_refused_the_same_way(site, do, capsys) -> None:
     config, _ = site
     del do["creds"][_first_secret_key()]
     assert cmd_env_host_create(config, "staging", []) == 1
-    assert do["calls"] == []
+    assert do["calls"] == [] and do["lookups"] == []
     assert "has no " in capsys.readouterr().err
 
 
@@ -260,7 +269,7 @@ def unreadable(do, monkeypatch):
 def test_unreadable_credentials_refuse_a_real_run_before_anything(site, do, unreadable, capsys) -> None:
     config, _ = site
     assert cmd_env_host_create(config, "staging", []) == 1
-    assert do["calls"] == []
+    assert do["calls"] == [] and do["lookups"] == []
     assert "can't read credentials.yaml" in capsys.readouterr().err
 
 
@@ -269,6 +278,49 @@ def test_unreadable_credentials_only_note_with_no_provision_or_dry_run(site, do,
     config, _ = site
     assert cmd_env_host_create(config, "staging", ["--", flag]) == 0
     assert "can't read credentials.yaml" in capsys.readouterr().err
+
+
+@pytest.fixture
+def dk_made(do, monkeypatch):
+    """The committed render has the backups' own keys (dk makes them after `host provision`)."""
+    from catalpa_tooling.fcos import host as h
+
+    real = h.load_committed
+
+    def committed(gen_dir):
+        c = real(gen_dir)
+        c.manifest["secrets"]["pgbr_s3_write_key"] = "PGBR_S3_WRITE_KEY"
+        c.manifest["composed_secrets"] = {
+            "restic_aws": {"format": "aws-credentials", "from": {"access_key_id": "RESTIC_WRITE_KEY_ID",
+                                                                  "secret_access_key": "RESTIC_WRITE_SECRET"}}
+        }
+        return c
+
+    monkeypatch.setattr(h, "load_committed", committed)
+
+
+def test_keys_dk_makes_itself_are_a_note_not_a_refusal(site, do, dk_made, capsys) -> None:
+    """The documented new-env flow: `host create`, `stanza-create` makes the keys, `provision` again."""
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 0
+    assert "create_droplet" in names(do["calls"]) and "provision" in names(do["calls"])
+    err = capsys.readouterr().err
+    assert "pgbr_s3_write_key" in err and "dk makes those itself" in err
+
+
+def test_an_empty_dk_made_key_is_the_same_as_a_missing_one(site, do, dk_made) -> None:
+    config, _ = site
+    do["creds"]["PGBR_S3_WRITE_KEY"] = ""
+    assert cmd_env_host_create(config, "staging", []) == 0
+
+
+def test_another_empty_key_is_still_refused_beside_dk_made_ones(site, do, dk_made, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == [] and do["lookups"] == []
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "not creating a host that `host provision` would then refuse" in err
 
 
 def test_a_kept_volume_is_reused_and_no_start_is_passed_on(site, do, capsys) -> None:

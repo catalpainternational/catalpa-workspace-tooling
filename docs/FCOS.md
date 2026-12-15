@@ -457,8 +457,12 @@ droplet's, in the same run. A hostname value (`ssh://deploy@<env>.<zone>`) is ne
    user data;
    also checks, before anything is created, that `host provision` can push every secret: a
    credential empty or missing in `credentials.yaml` is refused with the fix `provision` prints,
-   so no droplet is paid for first. `--no-provision` and `--dry-run` print the same problems as a
-   warning and carry on;
+   so no droplet is paid for first. Keys dk makes itself after the host exists (the backups'
+   `PGBR_S3_WRITE_*`/`RESTIC_WRITE_*`, and the `*_READ_*` ones) are left out: they are only
+   noted, and `host provision` names them again until `db configure stanza-create` /
+   `files init` has made them. `--no-provision` and `--dry-run` print the problems as a warning
+   and carry on; `--dry-run` now reads `credentials.yaml` with sops (still read-only, no
+   doctl), so it can ask for a key (gpg/yubikey) where it didn't before;
 2. refuses if the droplet exists: Ignition runs only on first boot (`host provision` finishes
    one that exists; `host destroy --keep-volumes` makes room for a new one);
 3. the data volume: the env's detached one is reused with its data (a rebuild after
