@@ -1,0 +1,1 @@
+- `dk <env> host provision` (and any other ssh step) that fails with exit 255 and no ssh output now says ssh printed nothing and that this usually means a dropped connection (the host rebooting, the network); a failed image pull adds that re-running is safe. Before, the message ended at the colon (#360).

@@ -485,6 +485,8 @@ def _pull_images(c, target, creds: dict, *, env_name: str, label: str) -> int:
         return 1
     except h.HostError as exc:
         print(f"{label}: pulling the images failed: {exc}", file=sys.stderr)
+        if " failed (255): " in str(exc):
+            print("The pull is safe to run again: re-run the same command.", file=sys.stderr)
         return 1
     return 0
 

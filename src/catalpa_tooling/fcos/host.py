@@ -156,6 +156,12 @@ class Host:
                     "~/.config/containers/auth.json. For an `fcos.auto_update` env run "
                     "`dk <env> host login`; see docs/FCOS.md, Registry login. The tag itself is fine.)"
                 )
+            if r.returncode == 255 and not err:
+                err = (
+                    "ssh printed nothing; exit 255 is ssh's own failure, usually a dropped connection "
+                    f"(the host rebooting or still booting, or the network). Check {self.address} is "
+                    "up and reachable, then try again"
+                )
             raise HostError(f"ssh {login}@{self.address} failed ({r.returncode}): {err}")
         return r
 
