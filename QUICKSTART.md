@@ -428,7 +428,7 @@ digitalocean:
 
 ### Auth
 
-4. Install host `doctl`. Run `uv run dk digoc auth init` once per machine (remove a stale token with `dk digoc auth remove --context default`, or pass `-t TOKEN`).
+4. Install host `doctl`. Run `doctl auth init` once per machine (if a stored token is invalid, `doctl auth remove --context default` and then `doctl auth init` again, or pass `-t TOKEN`).
 5. The PAT must be able to **create a droplet and write DNS**. **Full Access** (`api:write`) is the simple choice. Granular scopes and 403 recipes: [README.md](README.md#digitalocean-pat-scopes).
 6. SSH keys must already exist on the DigitalOcean account. If the token cannot list keys, pass `--ssh-key ID` (repeatable) or set `digitalocean.ssh_keys`.
 

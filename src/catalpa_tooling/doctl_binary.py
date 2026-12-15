@@ -223,11 +223,11 @@ def explain_doctl_failure(message: str, *, context: str | None) -> str:
     if context:
         hint = (
             f"doctl context {context!r} has no token on this machine (not set up, or never "
-            f"logged in). Add it: dk digoc auth init --context {context}  (`dk digoc auth list` "
+            f"logged in). Add it: doctl auth init --context {context}  (`doctl auth list` "
             "shows the contexts there are)"
         )
     else:
-        hint = "doctl is not logged in: run `dk digoc auth init` (or pass --context NAME)."
+        hint = "doctl is not logged in: run `doctl auth init` (or pass --context NAME)."
     return f"{message}\n{hint}"
 
 

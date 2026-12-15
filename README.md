@@ -195,7 +195,7 @@ uv run dk digoc --help
 - Python 3.12+
 - Consumer repo must include a valid `tooling.yaml` (see [tests/fixtures/indmo_reference_tooling.yaml](tests/fixtures/indmo_reference_tooling.yaml) or [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) for examples)
 - Host tools for deploy workflows: Docker, `uv`, `sops`, `age` (as needed by your project)
-- For DigitalOcean: install the official [doctl](https://docs.digitalocean.com/reference/doctl/) on `PATH` (or set `DOCTL_BIN`). First droplet + deploy: [QUICKSTART.md](QUICKSTART.md#7-first-remote-environment-digitalocean-droplet-and-deploy). Auth: `dk digoc auth init` once per machine (`dk digoc auth remove --context default` if a stale token is stored, or `dk digoc auth init -t TOKEN`). `dk <env> host create` prints the doctl context and project it will use before it creates anything; `dk digoc auth list` shows the contexts on this machine.
+- For DigitalOcean: install the official [doctl](https://docs.digitalocean.com/reference/doctl/) on `PATH` (or set `DOCTL_BIN`). First droplet + deploy: [QUICKSTART.md](QUICKSTART.md#7-first-remote-environment-digitalocean-droplet-and-deploy). Auth: run `doctl auth init` once per machine (if a stored token is invalid, `doctl auth remove --context default` and then `doctl auth init` again; `doctl auth init -t TOKEN` also works). `dk <env> host create` prints the doctl context and project it will use before it creates anything; `doctl auth list` shows the contexts on this machine.
 
 ### DigitalOcean PAT scopes
 

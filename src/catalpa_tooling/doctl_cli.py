@@ -84,8 +84,9 @@ def _cmd_auth_init(ns_or_argv: argparse.Namespace | list[str]) -> int:
     else:
         print(
             f"{PROG} auth init: not a TTY and no --access-token given.\n"
-            "Run in a terminal, pass -t TOKEN, or clear a bad token with:\n"
-            "  dk digoc auth remove --context default",
+            "Run in a terminal, pass -t TOKEN, or, if the stored token is invalid, run\n"
+            "  doctl auth remove --context default\n"
+            "and then `doctl auth init`.",
             file=sys.stderr,
         )
         return 1

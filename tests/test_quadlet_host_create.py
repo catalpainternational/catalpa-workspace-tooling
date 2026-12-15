@@ -468,5 +468,5 @@ def test_a_missing_doctl_login_is_a_message_not_a_traceback(site, do, monkeypatc
     config, _ = site
     assert cmd_env_host_create(config, "staging", ["--context", "acct-b"]) == 1
     err = capsys.readouterr().err
-    assert "dk digoc auth init --context acct-b" in err and "Traceback" not in err
+    assert "doctl auth init --context acct-b" in err and "Traceback" not in err
     assert do["calls"] == []
