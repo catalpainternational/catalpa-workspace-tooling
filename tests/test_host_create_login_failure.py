@@ -6,6 +6,7 @@ autouse doctl mocks in conftest) and fakes only ``run_doctl``, the subprocess ca
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -25,6 +26,12 @@ def test_login_failure_on_a_rendered_host_is_actionable(site, monkeypatch, capsy
 
     monkeypatch.setattr("catalpa_tooling.fcos.render.render_env", lambda config, env: object())
     monkeypatch.setattr("catalpa_tooling.fcos.cli._check", lambda *a, **k: 0)
+    # The secrets preflight (#357) reads credentials; give every secret a value (never real sops).
+    from tests.test_quadlet_host_create import FIXTURES
+
+    manifest = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
+    creds = {k: "x" for k in manifest["secrets"].values()}
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", lambda config, env: dict(creds))
     monkeypatch.setattr("catalpa_tooling.fcos.host.compile_ignition", lambda gen_dir: b'{"ignition":{}}')
     monkeypatch.setattr("catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: None)
     monkeypatch.setattr("catalpa_tooling.doctl_binary.try_resolve_doctl_binary", lambda: "/fake/doctl")

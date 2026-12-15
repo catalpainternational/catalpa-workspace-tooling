@@ -3,6 +3,7 @@ shared by both runtimes. doctl, the render check, Butane and provisioning are fa
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from catalpa_tooling.config import load_project_config
 from catalpa_tooling.deploy_do_link import cmd_env_host_create
+from catalpa_tooling.fcos.render import generated_dir
 from catalpa_tooling.fcos.settings import FcosConfigError, parse_fcos_settings
 from catalpa_tooling.storage_config import (
     StorageConfigError,
@@ -88,6 +90,10 @@ def do(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr("catalpa_tooling.fcos.render.render_env", lambda config, env: object())
     monkeypatch.setattr("catalpa_tooling.fcos.cli._check", lambda *a, **k: 0)
+    # No real sops: every secret the render names has a value, unless a test changes state["creds"].
+    manifest = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
+    state["creds"] = {k: "x" for k in (manifest.get("secrets") or {}).values()}
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", lambda config, env: dict(state["creds"]))
     monkeypatch.setattr("catalpa_tooling.fcos.host.compile_ignition", lambda gen_dir: b'{"ignition":{}}')
     monkeypatch.setattr("catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: None)
     monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id", lambda *a, **k: "proj")
@@ -176,6 +182,93 @@ def test_a_new_host_gets_a_new_volume_the_ignition_dns_and_provisioning(site, do
     assert k["user_data"] == '{"ignition":{}}' and k["volume_ids"] == ("vol-new",)
     assert k["image"] == "123456" and k["enable_monitoring"] is False and k["reuse_existing"] is False
     assert calls[-1] == ("provision", IP, False)
+
+
+def _first_secret_key() -> str:
+    manifest = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
+    return next(iter(manifest["secrets"].values()))
+
+
+FIX_TEXT = "Podman can't hold an empty secret"
+
+
+def test_an_empty_credential_is_refused_before_anything_is_created(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == []  # no volume, droplet, firewall, DNS or provision
+    err = capsys.readouterr().err
+    assert "host create:" in err and "not creating a host that `host provision` would then refuse" in err
+    assert FIX_TEXT in err and "x-dk-optional" in err
+
+
+def test_a_missing_credential_is_refused_the_same_way(site, do, capsys) -> None:
+    config, _ = site
+    del do["creds"][_first_secret_key()]
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == []
+    assert "has no " in capsys.readouterr().err
+
+
+def test_the_refusal_is_the_text_provision_prints(site, do, capsys) -> None:
+    """Same function, so the two cannot drift: provision's problem text is inside create's."""
+    from catalpa_tooling.fcos import host as h
+
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    _v, problems = h.secret_values(h.load_committed(generated_dir(config, "staging")), do["creds"], None)
+    assert problems
+    assert cmd_env_host_create(config, "staging", []) == 1
+    err = capsys.readouterr().err
+    for problem in problems:
+        assert problem in err
+
+
+def test_the_same_env_with_a_value_proceeds(site, do) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 0
+    assert "create_droplet" in names(do["calls"])
+
+
+def test_no_provision_warns_but_does_not_refuse(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", ["--", "--no-provision"]) == 0
+    assert names(do["calls"])[-1] == "dns"
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "--no-provision: continuing" in err
+
+
+def test_dry_run_warns_and_still_exits_zero(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", ["--", "--dry-run"]) == 0
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "--dry-run: continuing" in err
+
+
+@pytest.fixture
+def unreadable(do, monkeypatch):
+    from catalpa_tooling.sops_credentials import SopsNotFoundError
+
+    def boom(config, env):
+        raise SopsNotFoundError("sops is not installed")
+
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", boom)
+
+
+def test_unreadable_credentials_refuse_a_real_run_before_anything(site, do, unreadable, capsys) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == []
+    assert "can't read credentials.yaml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--no-provision", "--dry-run"])
+def test_unreadable_credentials_only_note_with_no_provision_or_dry_run(site, do, unreadable, flag, capsys) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--", flag]) == 0
+    assert "can't read credentials.yaml" in capsys.readouterr().err
 
 
 def test_a_kept_volume_is_reused_and_no_start_is_passed_on(site, do, capsys) -> None:

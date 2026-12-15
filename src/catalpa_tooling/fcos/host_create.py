@@ -196,6 +196,20 @@ def cmd_quadlet_host_create(
         return 1
     gen_dir = generated_dir(config, env_name)
     c = h.load_committed(gen_dir)
+    # Before anything is created: `host provision` refuses a secret Podman can't hold (empty or
+    # absent in credentials.yaml), and by then the droplet is paid for (#357). The same function,
+    # so the same refusals and the same fix text. Only problems are used; no value is printed.
+    refusal = _secrets_problem(config, env_name, c, label=label)
+    if refusal:
+        if ns.no_provision or dry_run:
+            why = "--no-provision" if ns.no_provision else "--dry-run"
+            print(f"{refusal}\n{label}: {why}: continuing, but fix this before `host provision`.", file=sys.stderr)
+        else:
+            print(
+                f"{refusal}\n{label}: not creating a host that `host provision` would then refuse.",
+                file=sys.stderr,
+            )
+            return 1
     try:
         ignition = h.compile_ignition(gen_dir).decode()
     except h.HostError as exc:
@@ -405,6 +419,23 @@ def cmd_quadlet_host_create(
         print(f"{label}: {exc}", file=sys.stderr)
         print(f"The droplet exists; `dk {env_name} host provision --host {ip}` finishes it.", file=sys.stderr)
         return 1
+
+
+def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> str:
+    """What `host provision` would refuse about the secrets, as text ("" when nothing).
+
+    The same ``secret_values`` over the same credentials and committed render as `host provision`.
+    Unreadable credentials (no sops, no key) are reported the way provision would fail."""
+    from catalpa_tooling.fcos import host as h
+    from catalpa_tooling.fcos.cli import _credentials
+    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError
+
+    try:
+        creds = _credentials(config, env_name)
+    except (SopsNotFoundError, SopsCommandError) as exc:
+        return f"{label}: can't read credentials.yaml, which `host provision` needs: {exc}"
+    _values, problems = h.secret_values(c, creds, None)
+    return "\n".join(f"{label}: {p}" for p in problems)
 
 
 def _restore_plan(c, *, fresh_data: bool, empty: bool) -> str:

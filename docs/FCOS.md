@@ -455,6 +455,10 @@ droplet's, in the same run. A hostname value (`ssh://deploy@<env>.<zone>`) is ne
 
 1. checks the committed render is current, and that its Ignition fits DigitalOcean's 64 KiB of
    user data;
+   also checks, before anything is created, that `host provision` can push every secret: a
+   credential empty or missing in `credentials.yaml` is refused with the fix `provision` prints,
+   so no droplet is paid for first. `--no-provision` and `--dry-run` print the same problems as a
+   warning and carry on;
 2. refuses if the droplet exists: Ignition runs only on first boot (`host provision` finishes
    one that exists; `host destroy --keep-volumes` makes room for a new one);
 3. the data volume: the env's detached one is reused with its data (a rebuild after

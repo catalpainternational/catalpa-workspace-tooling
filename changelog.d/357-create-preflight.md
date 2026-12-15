@@ -1,0 +1,1 @@
+- `dk <env> host create` on a quadlet env now refuses, before creating the volume, droplet or firewall, when `host provision` would refuse a secret (a credential empty or missing in `credentials.yaml`), with the same fix text; `--no-provision` and `--dry-run` only warn. `dk <env> check` is unchanged (#357).
