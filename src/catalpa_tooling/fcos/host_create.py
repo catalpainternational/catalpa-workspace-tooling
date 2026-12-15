@@ -53,18 +53,71 @@ def _parser(env_name: str) -> argparse.ArgumentParser:
     return p
 
 
-def _docker_host_ip_replaced(info_path: Path, ip: str, *, dry_run: bool) -> None:
-    """When ``docker_host`` names an IP (not a hostname), point it at ``ip``; keep comments."""
-    text = info_path.read_text(encoding="utf-8")
-    m = re.search(r"(?m)^(docker_host:\s*\S*?@)(\d{1,3}(?:\.\d{1,3}){3})([:/]\S*)?$", text)
-    if not m or m.group(2) == ip:
-        return
+# `docker_host: ssh://user@<ipv4>[:port][/path]`, optionally quoted, with an optional trailing
+# `# comment` and trailing blanks. Only the IP (group 2) is replaced: the user, port, path, quotes,
+# comment and line ending stay as written (#358).
+_IP_DOCKER_HOST = re.compile(
+    r"""(?m)^(docker_host:[ \t]*["']?[^\s@"'#]*@)(\d{1,3}(?:\.\d{1,3}){3})((?:[:/][^\s"']*)?["']?[ \t]*(?:\#.*)?)\r?$"""
+)
+
+
+def _docker_host_ip_replaced(info_path: Path, ip: str, *, dry_run: bool) -> str:
+    """When ``docker_host`` names an IP (not a hostname), point it at ``ip``; keep comments.
+
+    Returns what happened: ``"replaced"`` (or ``"would-replace"`` for a dry run), ``"unchanged"``
+    (already ``ip``), ``"hostname"`` (a name stays: it may still be the old host's) or
+    ``"unsupported"`` (the line is not a shape this can edit; the file is untouched and the reason
+    is printed).
+    """
+    # newline="": a CRLF file stays CRLF.
+    with open(info_path, encoding="utf-8", newline="") as f:
+        text = f.read()
+    # Two `docker_host:` lines or several documents: PyYAML reads the last one, so editing the
+    # first would make "docker_host names {ip}" false. Leave the file and say so.
+    ambiguous = len(re.findall(r"(?m)^docker_host:", text)) > 1
+    if not ambiguous:
+        import yaml
+
+        try:
+            ambiguous = len(list(yaml.safe_load_all(text))) > 1
+        except yaml.YAMLError:
+            pass  # unparseable: only the duplicate-key count applies, as before
+    m = None if ambiguous else _IP_DOCKER_HOST.search(text)
+    if ambiguous:
+        print(
+            f"{info_path} has more than one `docker_host:` line or YAML document; dk does not edit it. "
+            f"Set docker_host to point at {ip} yourself.",
+            file=sys.stderr,
+        )
+        return "unsupported"
+    if not m:
+        from catalpa_tooling.ssh_known_hosts import ssh_host_from_docker_host
+
+        try:
+            import yaml
+
+            value = str((yaml.safe_load(text) or {}).get("docker_host") or "")
+        except (yaml.YAMLError, AttributeError):
+            value = ""
+        name = ssh_host_from_docker_host(value)
+        if not name or not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+            return "hostname" if name else "unsupported"
+        print(
+            f"docker_host names {name} but {info_path} has it in a form dk does not edit "
+            f"(not a one-line top-level value); set it to point at {ip} yourself.",
+            file=sys.stderr,
+        )
+        return "unsupported"
+    if m.group(2) == ip:
+        return "unchanged"
     new = text[: m.start(2)] + ip + text[m.end(2) :]
     if dry_run:
         print(f"dry-run: would point docker_host at {ip} in {info_path}", file=sys.stderr)
-        return
-    info_path.write_text(new, encoding="utf-8")
+        return "would-replace"
+    with open(info_path, "w", encoding="utf-8", newline="") as f:
+        f.write(new)
     print(f"docker_host now names {ip} ({info_path})", file=sys.stderr)
+    return "replaced"
 
 
 def _assign_volume_to_project(volume_id: str, project_id: str, *, context: str | None, dry_run: bool) -> int:
@@ -117,9 +170,17 @@ def cmd_quadlet_host_create(
         origin = info.get("site_origin")
         first = origin[0] if isinstance(origin, list) and origin else origin
         host = str(first or "<host>").split("://")[-1].split("/")[0]
+        if ns.no_dns:
+            # --no-dns leaves the name unresolvable until the DNS is pointed.
+            suggestion = (
+                f"docker_host: ssh://deploy@<droplet-ip>\n(not {host}: --no-dns leaves that name "
+                f"unresolved; use the new droplet's IP, or a placeholder IP that `host create` replaces)"
+            )
+        else:
+            suggestion = f"docker_host: ssh://deploy@{host}"
         print(
             f"{label}: info.yaml has no ssh:// docker_host, and dk's commands for this env reach "
-            f"the host through it. Add, e.g.:\n  docker_host: ssh://deploy@{host}",
+            f"the host through it. Add, e.g.:\n  {suggestion}",
             file=sys.stderr,
         )
         return 1
@@ -282,12 +343,17 @@ def cmd_quadlet_host_create(
         # An IP docker_host is this env's own address for the host (no live name involved), so it
         # follows the new droplet and dk's later commands for the env (`restore`, `db check`)
         # reach it; a hostname one is a name that may still be the old host's, and stays.
-        _docker_host_ip_replaced(info_path, ip, dry_run=False)
+        outcome = _docker_host_ip_replaced(info_path, ip, dry_run=False)
+        if outcome in {"replaced", "unchanged"}:
+            docker_host_note = f"docker_host names {ip}"
+        elif outcome == "hostname":
+            docker_host_note = "docker_host stays as it is (it names a host, not an IP)"
+        else:
+            docker_host_note = f"docker_host was NOT changed: set its address to {ip} yourself"
         print(
             f"{label}: --no-dns: left the DNS records alone; the names still point where they did. "
-            f"docker_host follows {ip} when it names an IP, and stays when it names a host: then "
-            f"dk's other commands for this env still reach that host, and "
-            f"`dk {env_name} host provision --host {ip}` works on the new one by address. "
+            f"{docker_host_note}; "
+            f"`dk {env_name} host provision --host {ip}` works on the new host by address. "
             f"`dk {env_name} host --sync-dns` later points the names (and docker_host) at {ip}, "
             f"listing the changes first.",
             file=sys.stderr,

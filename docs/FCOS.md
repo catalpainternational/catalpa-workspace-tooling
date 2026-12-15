@@ -445,6 +445,12 @@ SSH host keys. The new IP shows as `<droplet-ip>`. It cannot ask DigitalOcean wh
 droplet or volume exists, nor whether attaching a compose host's storage volumes will work (that
 needs the droplet), so those failures only show in the real run.
 
+**First-time `docker_host`.** `host create` needs an `ssh://` `docker_host` in `info.yaml` before
+it runs, and the host does not exist yet. Use a placeholder IP (for example
+`ssh://deploy@203.0.113.5/run/user/1001/podman/podman.sock`): step 5 below replaces the IP with the
+droplet's, in the same run. A hostname value (`ssh://deploy@<env>.<zone>`) is never replaced by
+`host create`, and under `--no-dns` that name does not resolve to the new host, so use the IP form.
+
 `host create` (tooling 2.0 M6), in order:
 
 1. checks the committed render is current, and that its Ignition fits DigitalOcean's 64 KiB of
@@ -465,7 +471,10 @@ needs the droplet), so those failures only show in the real run.
    the old host while the new one is pre-built (`host create --no-start --no-dns`); an IP
    `docker_host` still follows the droplet (it is this env's own address, no live name), so
    `restore` and the other commands reach the new host, and a hostname one stays. dk says what it
-   left. The deliberate flip is
+   did to `docker_host`: it names the droplet's IP, stays (a hostname), or was **not** changed
+   (an IP in a form dk does not edit, such as no `user@` or not a one-line top-level value; set
+   it yourself). The IP is replaced in place, keeping the user, port, socket path, quotes, a
+   trailing `# comment` and the line endings. The deliberate flip is
    `dk <env> host --sync-dns`: it prints each record it will create or change (`A old -> new`),
    then does it (add `--dry-run` to only look), and for a rendered host also points an IP
    `docker_host` at the droplet and gives that name the droplet's SSH host key. Until then dk's
