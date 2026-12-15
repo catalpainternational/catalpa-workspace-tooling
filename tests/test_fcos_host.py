@@ -592,7 +592,6 @@ def test_the_composed_secret_is_in_diff_push_and_rotation() -> None:
     assert "Secret=restic_write_aws_credentials," in c.files["quadlets/bero_shape-restic-files-backup.container"]
 
 
-
 def test_ssh_255_with_empty_stderr_names_the_likely_cause() -> None:
     from catalpa_tooling.fcos.host import Host, HostError
 
@@ -603,7 +602,7 @@ def test_ssh_255_with_empty_stderr_names_the_likely_cause() -> None:
         Host("203.0.113.7", runner=runner).ssh("deploy", "true")
     text = str(e.value)
     assert text.startswith("ssh deploy@203.0.113.7 failed (255): ")
-    assert "dropped connection" in text and "run this again" in text
+    assert "dropped connection" in text and "then try again" in text
 
 
 def test_ssh_255_with_stderr_and_other_codes_are_unchanged() -> None:

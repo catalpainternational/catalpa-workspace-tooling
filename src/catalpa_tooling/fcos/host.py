@@ -160,7 +160,7 @@ class Host:
                 err = (
                     "ssh printed nothing; exit 255 is ssh's own failure, usually a dropped connection "
                     f"(the host rebooting or still booting, or the network). Check {self.address} is "
-                    "up and reachable, then run this again"
+                    "up and reachable, then try again"
                 )
             raise HostError(f"ssh {login}@{self.address} failed ({r.returncode}): {err}")
         return r
