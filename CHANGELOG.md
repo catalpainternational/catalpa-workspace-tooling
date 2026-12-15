@@ -5,6 +5,82 @@
 Pending entries are one file each in [`changelog.d/`](changelog.d/README.md); `scripts/finalize-changelog.sh`
 assembles them into the next version's section at release.
 
+## 2.1.0
+
+The first release after 2.0.0, from a hand-test of everything merged since on real compose and Fedora CoreOS hosts.
+`dk <env> host create` changed most: it says which DigitalOcean account and project it uses, its dry run shows the
+whole plan, and it warns when it reuses a droplet.
+
+**Behaviour changes to know about**
+
+- `-y`/`--yes` after `manage`, `exec`, `run`, `docker` or `compose exec|run` now goes to that command. dk's own flag
+  goes before it: `dk <env> --yes manage …` (#164).
+- `dk <env> host create` rejects an option it doesn't know (exit 2), and `--no` and `--s` are ambiguous: use the full
+  name (#162).
+- `dk <env> manage` allocates a tty only when stdin and stdout are terminals (#320).
+- The FCOS backup unit no longer has `Requires=db.service`. Re-render and update existing hosts to pick it up (#330).
+
+**Changes**
+
+- `dk <env> host create` says which account and project it will use before it does anything (the doctl context,
+  from `digitalocean.context` or `--context`, and the project). A missing doctl login now says what to run: `access token
+  is required` for an unknown or empty context names the context and `doctl auth init --context NAME` (and `doctl auth list` to see the contexts), and
+  `host create --dry-run` without a login shows the plan (noting that the SSH keys couldn't be listed) instead of a
+  traceback. A Fedora CoreOS droplet that doesn't answer SSH in time gets advice to check the cloud firewall and wait, then to
+  suspect a failed first boot (coreos/ignition#2314) and recreate it (commands carry `--context`), instead of an
+  `ssh-keyscan` retry (part of #146).
+- `dk <env> host create` on an env whose droplet already exists warns when that droplet's image, size or region
+  differs from what was requested (e.g. a changed `digitalocean.image`), and says they apply only to a new droplet.
+  It still reuses the droplet and continues; both the droplet in the project and one outside it are checked (#160).
+- `dk <env> host create` is now a real subcommand: `dk <env> host create -h` and `dk <env> host -h` list its options
+  (each says whether it is for compose hosts or rendered `runtime: quadlet` hosts), and shell completion offers
+  `--ssh-key`, `--size`, `--region`, `--no-dns` and the rest. `--dry-run` works before or after `create`; the old
+  `host create -- --size …` spelling still works (#162).
+  Note: an option `host create` doesn't know now fails up front (exit 2, `dk: error: unrecognized arguments`), and
+  abbreviations resolve in the combined option list, so `--no` and `--s` are ambiguous; use the full name.
+- A `-y`/`--yes` after the command of `manage`, `exec`, `run`, `docker` or `compose exec|run` now reaches that
+  command instead of being taken as dk's. dk's own flag goes before the command: `dk dev --yes manage …`.
+  `compose down -v --yes` and the other commands are unchanged (#164).
+- dk's login hints now name plain `doctl auth init|list|remove` commands instead of `dk digoc auth …`, and for an invalid stored token they say to run `doctl auth remove --context NAME` and then `doctl auth init` (#218).
+- Fix: on a compose env with `render: true` and pgBackRest write credentials, `dk <env>` (and `dk <env> compose up`
+  that starts `db`) now creates the pgBackRest stanza right after the `up` if it is missing, so a fresh host's `db`
+  restarts (every ~10 s, archive-push exit 103) only for the seconds until the stanza exists, not until someone
+  runs `db configure stanza-create` (#300).
+  This shortens the crash loop; it is not a full fix, and #300 stays open.
+  Best effort: a failure warns and names the manual command, never fails the deploy. `stanza-create` also waits up
+  to 60 s (wall clock) for initdb, and stops at once if `db` has exited. The stanza fallback to `info.yaml` for `secrets push` (#298) was
+  already in. FCOS is unchanged.
+- `dk <env> manage` allocates a tty only when stdin and stdout are terminals, so `dk dev manage shell < script.py`
+  works from a real terminal (#320).
+- Fix: `dk <env> host create` (and `host --write`) no longer rewrite the whole `info.yaml` when they set
+  `docker_host`: they replace that one line (or append it), so comments, quoting, indentation and CRLF line endings
+  stay and the diff is just the key. If the file can't be edited safely (a duplicated or multi-line `docker_host`,
+  several YAML documents, a BOM, invalid YAML) dk leaves it untouched and says what to set by hand; `host create`
+  then reports that `docker_host` is unset instead of suggesting `host --write` (#323).
+- DigitalOcean DNS sync, verify and `host destroy` handle names several labels below a managed zone
+  (`stats.app-staging.example.org` in `example.org`) instead of calling them "not under a managed domain" (#324).
+- Fix: `dk <env> host create --dry-run` now fails exactly as the real run does when no DigitalOcean project is
+  configured (no `--project`, no `digitalocean.project_name` / `project_id`), instead of printing a plan with a
+  `<project-id>` placeholder and exiting 0. `dk digoc droplets create --dry-run` does the same (#325).
+- Fix: `dk <env> host create --dry-run` now prints the steps after the droplet exists, not only the volume and droplet:
+  the `docker_host` patch, the SSH host-key registration, the cloud firewall rules (`dk-<droplet>`), DigitalOcean block
+  volumes, and the DNS records it would create or change (or skip). Nothing is changed; the new IP is shown as
+  `<droplet-ip>`. DNS reads the account's domains, and falls back to naming the hostnames when `doctl` has no login (#326).
+- `digitalocean.shared_domains: [zone, …]` in `info.yaml` silences the "not assigned to the DigitalOcean project"
+  warning for zones shared between projects. Default unchanged: every zone is checked (#328).
+- `dns_exclude_origins: [name, …]` in `info.yaml` keeps the exact named hosts out of DigitalOcean DNS (sync, verify, destroy)
+  while the rest of the DO integration and the public-DNS check still apply. Default: nothing excluded (#329).
+- Fix: the FCOS pgBackRest backup unit no longer has `Requires=db.service`, so a backup timer can't start `db` on a host built with `--no-start` (#330). With `db` stopped the backup now fails instead. Re-render and update existing hosts to pick it up.
+- `dk <env> start` on a quadlet env clears failed one-shots (`migrate`, `collectstatic`) that are `PartOf=` the units it
+  starts, so one that failed at boot runs again with `django` (#331).
+- `dk <env> zabbix install --dry-run` no longer prints the Zabbix agent's `ZBX_TLSPSK` in its env-file preview: it
+  shows `<redacted>`. The `$ <command>` line dk echoes before it runs a command (for example `-e KEY=VALUE` options)
+  and the `diff` output go through the same helper (`catalpa_tooling/redact.py`), which is now the one place that
+  decides what counts as a secret (#333).
+- The closed-DC backup install (`dc_backup`) now creates each secret file it stages locally with mode 0600 from the
+  start, so under a permissive umask it is never briefly readable by other local users. The staging directory was
+  already private, so this closes a window and needs no action (#343).
+
 ## 2.0.0
 
 Tooling 2.0 makes `dk <env> …` mean the same thing on every runtime: Docker Compose on Ubuntu and rootless

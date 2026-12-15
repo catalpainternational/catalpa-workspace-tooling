@@ -1,1 +1,0 @@
-- dk's login hints now name plain `doctl auth init|list|remove` commands instead of `dk digoc auth …`, and for an invalid stored token they say to run `doctl auth remove --context NAME` and then `doctl auth init` (#218).
