@@ -609,3 +609,18 @@ def test_host_create_abbreviations_follow_argparse(tooling_repo, monkeypatch, ca
             dk_cli._parse_dk(config, ["staging", "host", "create", abbrev], build_dk_parser(config))
         assert exc.value.code == 2
         assert "ambiguous" in capsys.readouterr().err
+
+
+def test_zabbix_help_does_not_hardcode_a_directory_or_unit(
+    tooling_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The help is built before config is applied, so it must not name a path or unit (#332)."""
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    parser = build_dk_parser(config)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["staging", "zabbix", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "/etc/indmo" not in out
+    assert "zabbix-agent2.service" not in out
+    assert "configured Zabbix agent unit" in out

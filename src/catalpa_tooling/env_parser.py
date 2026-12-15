@@ -15,7 +15,7 @@ from catalpa_tooling.fcos.cli import (
     attach_fcos_parser,
 )
 from catalpa_tooling.remote_deploy import list_dk_env_names
-from catalpa_tooling.zabbix_systemd import DEFAULT_IMAGE, UNIT_NAME
+from catalpa_tooling.zabbix_systemd import DEFAULT_IMAGE
 
 from catalpa_tooling.cli.dk_argv import SPECIAL_ENV_COMMANDS
 
@@ -83,7 +83,10 @@ def _attach_zabbix_commands(cmd_sub: argparse._SubParsersAction, env_name: str) 
 
     p_install = zabbix_sub.add_parser(
         "install",
-        help=f"Write {UNIT_NAME} and env files under /etc/indmo; systemctl daemon-reload.",
+        help=(
+            "Write the Zabbix agent unit and env files (unit name and directory from ops.zabbix and "
+            "ops.config_dir in tooling.yaml); systemctl daemon-reload."
+        ),
     )
     p_install.add_argument("--image", default=DEFAULT_IMAGE, help="Agent image for pull/run.")
     p_install.add_argument("--server", metavar="HOST", default=None, help="Set ZBX_SERVER_HOST.")
@@ -107,10 +110,10 @@ def _attach_zabbix_commands(cmd_sub: argparse._SubParsersAction, env_name: str) 
     p_install.add_argument("--force", action="store_true")
 
     for name in ("enable", "disable", "restart"):
-        p = zabbix_sub.add_parser(name, help=f"systemctl {name} {UNIT_NAME}.")
+        p = zabbix_sub.add_parser(name, help=f"systemctl {name} the configured Zabbix agent unit.")
         p.add_argument("--dry-run", action="store_true")
 
-    p_logs = zabbix_sub.add_parser("logs", help=f"journalctl for {UNIT_NAME}.")
+    p_logs = zabbix_sub.add_parser("logs", help="journalctl for the configured Zabbix agent unit.")
     p_logs.add_argument("-n", "--lines", type=int, default=100, metavar="N")
     p_logs.add_argument("-f", "--follow", action="store_true")
 
