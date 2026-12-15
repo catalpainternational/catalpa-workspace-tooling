@@ -611,6 +611,21 @@ def test_host_create_abbreviations_follow_argparse(tooling_repo, monkeypatch, ca
         assert "ambiguous" in capsys.readouterr().err
 
 
+def test_host_create_ambiguity_message_omits_hidden_no_wait(tooling_repo, monkeypatch, capsys) -> None:
+    """`--no` lists the options a user can see, not the hidden --no-wait (#362); `--no-w` still parses."""
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(tooling_repo)
+    config = load_project_config(tooling_repo)
+    with pytest.raises(SystemExit):
+        dk_cli._parse_dk(config, ["staging", "host", "create", "--no"], build_dk_parser(config))
+    err = capsys.readouterr().err
+    assert "ambiguous option: --no could match" in err and "--no-dns" in err
+    assert "--no-wait" not in err
+    ns = dk_cli._parse_dk(config, ["staging", "host", "create", "--no-w"], build_dk_parser(config))
+    assert ns.host_create_no_wait is True
+
+
 def test_zabbix_help_does_not_hardcode_a_directory_or_unit(
     tooling_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

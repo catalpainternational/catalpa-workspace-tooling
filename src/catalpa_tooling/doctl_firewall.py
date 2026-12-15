@@ -74,7 +74,11 @@ def ensure_droplet_firewall(
     name = firewall_name(droplet_name)
     inbound, outbound = firewall_rules(settings)
     if dry_run:
-        print(f"dry-run: firewall {name}: in {inbound} | out {outbound}", file=sys.stderr)
+        print(f"dry-run: firewall {name}:", file=sys.stderr)
+        for label, rules in (("in", inbound), ("out", outbound)):
+            print(f"  {label}:", file=sys.stderr)
+            for rule in rules.split():
+                print(f"    {rule}", file=sys.stderr)
         return 0
     try:
         existing = run_doctl_json(["compute", "firewall", "list"], context=context)
