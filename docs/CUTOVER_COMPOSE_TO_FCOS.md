@@ -25,8 +25,11 @@ Same shape as the day below, with these differences. Each one was found on the d
   window, and stop `db` if it ran.
 - **`docker_host` is the new IP by hand.** `host --write` refuses a rendered host, and `restore`,
   `start` and `manage` have no `--host`, so until the DNS flip `docker_host` must be the new droplet's
-  address (#248). Run the old host's commands from a checkout of the old `main`, the new host's from
-  the cutover branch.
+  address (#248). Before the host exists, put a placeholder IP in it
+  (`ssh://deploy@203.0.113.5/run/user/1001/podman/podman.sock`): `host create` replaces the IP with the
+  droplet's, also under `--no-dns` (a trailing `# comment` and the socket path stay); it prints
+  whether it did, and if it says `docker_host` was not changed, set the IP yourself (#358). Run the
+  old host's commands from a checkout of the old `main`, the new host's from the cutover branch.
 - **Restore the media by snapshot id.** `files restore`'s `latest` takes the newest snapshot of the
   env's own host name and skipped a `dk files backup` one, which restic records under the container
   id (#245). Take the id from `dk <env> files snapshots` and run `files restore <id>`.

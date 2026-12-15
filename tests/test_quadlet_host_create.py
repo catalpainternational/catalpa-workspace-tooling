@@ -470,3 +470,137 @@ def test_a_missing_doctl_login_is_a_message_not_a_traceback(site, do, monkeypatc
     err = capsys.readouterr().err
     assert "doctl auth init --context acct-b" in err and "Traceback" not in err
     assert do["calls"] == []
+
+
+# --- #358: the docker_host IP is replaced whatever trails it, and the message says what happened ---
+
+_PLACEHOLDER = "ssh://deploy@203.0.113.5/run/user/1001/podman/podman.sock"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"docker_host: {_PLACEHOLDER}",
+        f"docker_host: {_PLACEHOLDER}  # placeholder until host create",
+        f"docker_host: {_PLACEHOLDER}   ",
+        f'docker_host: "{_PLACEHOLDER}"  # quoted',
+        f"docker_host: '{_PLACEHOLDER}'",
+        "docker_host: ssh://deploy@203.0.113.5:2222/run/x.sock",
+    ],
+)
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_docker_host_ip_replaced_keeping_everything_else(tmp_path, line, eol) -> None:
+    from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+    path = tmp_path / "info.yaml"
+    before = f"a: 1{eol}{line}{eol}b: 2{eol}"
+    path.write_bytes(before.encode())
+    assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=False) == "replaced"
+    assert path.read_bytes().decode() == before.replace("203.0.113.5", "143.198.216.225")
+
+
+def test_docker_host_hostname_and_same_ip_and_dry_run_leave_the_file(tmp_path) -> None:
+    from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+    path = tmp_path / "info.yaml"
+    for text, want in [
+        ("docker_host: ssh://deploy@h.example.org/run/x.sock\n", "hostname"),
+        ("docker_host: ssh://deploy@143.198.216.225/run/x.sock\n", "unchanged"),
+        (f"docker_host: {_PLACEHOLDER}\n", "would-replace"),
+    ]:
+        path.write_text(text)
+        assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=True) == want
+        assert path.read_text() == text
+
+
+def test_docker_host_ip_in_an_unsupported_form_is_reported_not_skipped(tmp_path, capsys) -> None:
+    from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+    path = tmp_path / "info.yaml"
+    text = "docker_host: ssh://203.0.113.5/run/x.sock\n"
+    path.write_text(text)
+    assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=False) == "unsupported"
+    assert path.read_text() == text
+    assert "143.198.216.225" in capsys.readouterr().err
+
+
+def test_no_dns_message_follows_the_ip_when_it_was_replaced_even_with_a_comment(site, do, capsys) -> None:
+    config, info = site
+    info.write_text(
+        info.read_text().replace("deploy@staging.site.example", "deploy@198.51.100.4") .replace(
+            "podman.sock", "podman.sock  # placeholder"
+        )
+    )
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    assert f"deploy@{IP}/run/user/1001/podman/podman.sock  # placeholder" in info.read_text()
+    err = capsys.readouterr().err
+    assert f"docker_host names {IP}" in err and "NOT changed" not in err
+
+
+def test_no_dns_message_does_not_claim_a_follow_for_a_hostname_or_an_unedited_ip(site, do, capsys) -> None:
+    config, info = site
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    err = capsys.readouterr().err
+    assert "docker_host stays as it is" in err and "follows" not in err
+
+
+def test_no_dns_says_an_unedited_ip_docker_host_was_not_changed(site, do, capsys) -> None:
+    config, info = site
+    info.write_text(info.read_text().replace("ssh://deploy@staging.site.example", "ssh://198.51.100.4"))
+    before = info.read_text()
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    err = capsys.readouterr().err
+    assert info.read_text() == before and "follows" not in err
+    assert "NOT changed" in err and IP in err
+
+
+def test_missing_docker_host_under_no_dns_suggests_the_ip_not_the_unresolved_name(site, do, capsys) -> None:
+    import re
+
+    config, info = site
+    info.write_text(re.sub(r"(?m)^docker_host:.*\n", "", info.read_text()))
+    assert cmd_env_host_create(config, "staging", ["--dry-run", "--no-dns"]) == 1
+    err = capsys.readouterr().err
+    assert "docker_host: ssh://deploy@<droplet-ip>" in err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "docker_host: ssh://deploy@203.0.113.5/run/x.sock\ndocker_host: ssh://deploy@203.0.113.6/run/x.sock\n",
+        "docker_host: ssh://deploy@203.0.113.5/run/x.sock\n---\nother: 1\n",
+        "---\na: 1\n---\ndocker_host: ssh://deploy@203.0.113.5/run/x.sock\n",
+        "# staging\n---\na: 1\n---\ndocker_host: ssh://deploy@203.0.113.5/run/x.sock\n",
+    ],
+)
+def test_docker_host_ambiguous_files_are_left_alone_and_reported(tmp_path, capsys, text) -> None:
+    from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+    path = tmp_path / "info.yaml"
+    path.write_text(text)
+    assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=False) == "unsupported"
+    assert path.read_text() == text
+    assert "yourself" in capsys.readouterr().err
+
+
+def test_no_dns_says_not_changed_for_a_duplicate_docker_host(site, do, capsys) -> None:
+    config, info = site
+    info.write_text(
+        info.read_text().replace("deploy@staging.site.example", "deploy@198.51.100.4")
+        + "docker_host: ssh://deploy@198.51.100.9/run/user/1001/podman/podman.sock\n"
+    )
+    before = info.read_text()
+    assert cmd_env_host_create(config, "staging", ["--no-start", "--no-dns"]) == 0
+    err = capsys.readouterr().err
+    assert info.read_text() == before and "NOT changed" in err and f"docker_host names {IP}" not in err
+
+
+@pytest.mark.parametrize("head", ["---\n", "# the staging env\n---\n", "# c\n\n---\n"])
+def test_docker_host_in_a_single_document_with_a_start_marker_is_replaced(tmp_path, head) -> None:
+    from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+    path = tmp_path / "info.yaml"
+    text = f"{head}name: x\ndocker_host: ssh://deploy@203.0.113.5/run/x.sock\n"
+    path.write_text(text)
+    assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=False) == "replaced"
+    assert path.read_text() == text.replace("203.0.113.5", "143.198.216.225")
