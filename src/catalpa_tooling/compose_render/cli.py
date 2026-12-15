@@ -65,7 +65,11 @@ def handle(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int:
                 print(f"dk {env_name} {command}: not touching the host until that is fixed.", file=sys.stderr)
             return 1
     if command == "check":
-        problems = declared_secret_problems_for_env(config, env_name)
+        try:
+            problems = declared_secret_problems_for_env(config, env_name)
+        except RenderError as exc:  # #356: compose refused (e.g. a variable credentials.yaml lacks)
+            print(f"dk {env_name} check: {exc}", file=sys.stderr)
+            return 1
         if problems:
             print("compose secrets whose source variable is not defined:", file=sys.stderr)
             for p in problems:
