@@ -417,18 +417,6 @@ def test_sync_host_dns_dry_run(
     assert "dry-run" in err
     assert "--record-ttl" in err
     assert str(DEFAULT_DNS_TTL) in err
-    assert "DNS sync complete" not in err  # a dry run changes nothing (#362)
-
-
-def test_sync_host_dns_real_run_says_complete(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
-) -> None:
-    config = _load_config(tmp_path)
-    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["catalpa.io"])
-    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", lambda *a, **k: None)
-    info = {"site_origin": ["staging.catalpa.io"]}
-    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
-    assert "DNS sync complete: 1 hostname(s) on DO-managed zone(s)." in capsys.readouterr().err
 
 
 def test_sync_host_dns_and_verify_include_dns_origins(

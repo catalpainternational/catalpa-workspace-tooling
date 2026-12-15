@@ -77,10 +77,12 @@ def _do_hostnames(info: dict[str, Any], *, action: str, quiet: bool = False) -> 
     except ValueError as e:  # bad dns_origins / dns_exclude_origins value
         raise DnsConfigError(str(e)) from e
     if not quiet:
+        # The check is DigitalOcean's only: the public DNS check still runs.
+        what = "DigitalOcean DNS check" if action == "check" else f"DNS {action}"
         for host in excluded:
             print(
                 f"Note: {host!r} is externally managed (dns_exclude_origins); "
-                f"leaving DigitalOcean DNS alone, skipping DNS {action}.",
+                f"leaving DigitalOcean DNS alone, skipping {what}.",
                 file=sys.stderr,
             )
     return hostnames
@@ -406,7 +408,7 @@ def verify_host_dns(
 
     for host in skipped:
         print(
-            f"Note: {host!r} is not under a DigitalOcean-managed domain; skipping DNS check.",
+            f"Note: {host!r} is not under a DigitalOcean-managed domain; skipping DigitalOcean DNS check.",
             file=sys.stderr,
         )
 
