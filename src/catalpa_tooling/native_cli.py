@@ -169,7 +169,7 @@ def _require_usable_custom_dump(path: Path) -> None:
             file=sys.stderr,
         )
         print(
-            "  Run `uv run dk fetch db` (or `uv run scripts fetch-db`) to download a real dump.",
+            "  Run `uv run dk fetch db` to download a real dump.",
             file=sys.stderr,
         )
         raise SystemExit(1)
