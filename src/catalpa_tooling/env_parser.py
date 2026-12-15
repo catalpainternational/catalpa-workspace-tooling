@@ -7,7 +7,7 @@ import argparse
 from catalpa_tooling.cli.completion import attach_choices_completer
 from catalpa_tooling.cli.parents import build_env_flags_parent
 from catalpa_tooling.config import ProjectConfig
-from catalpa_tooling.host_create_args import add_host_create_arguments
+from catalpa_tooling.host_create_args import HostCreateParser, add_host_create_arguments
 from catalpa_tooling.fcos.cli import (
     add_host_verbs,
     add_render_verbs,
@@ -409,7 +409,7 @@ def _attach_env_command_parsers(
     )
 
     p_host = cmd_sub.add_parser("host", help="Verify droplet / print or patch docker_host.")
-    host_sub = p_host.add_subparsers(dest="host_command", required=False)
+    host_sub = p_host.add_subparsers(dest="host_command", required=False, parser_class=HostCreateParser)
     p_host_create = host_sub.add_parser(
         "create",
         help="Provision a new droplet.",

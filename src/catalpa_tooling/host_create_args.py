@@ -10,7 +10,7 @@ the argument parser can't read, so ``dk <env> host create -h`` and shell complet
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from typing import Any, NoReturn
 
 #: (flags, dest, add_argument kwargs, {runtime: help}). ``compose`` or ``quadlet`` missing from
 #: the help dict: the option is not for that host.
@@ -122,6 +122,22 @@ def add_host_create_arguments(
 
             text = text.replace("{tz}", DEFAULT_TIMEZONE)
         parser.add_argument(*flags, dest=f"{prefix}{dest}", help=text, **kwargs)
+
+
+class HostCreateParser(argparse.ArgumentParser):
+    """Keeps the hidden ``--wait`` / ``--no-wait`` out of an "ambiguous option" message.
+
+    They still match an abbreviation, as before; they are only not offered as a candidate."""
+
+    _HIDDEN = frozenset(f for flags, _d, _k, helps in _OPTIONS if "hidden" in helps for f in flags)
+
+    def error(self, message: str) -> NoReturn:
+        head, sep, tail = message.partition(" could match ")
+        if sep and head.startswith("ambiguous option: "):
+            shown = [m for m in tail.split(", ") if m not in self._HIDDEN]
+            if len(shown) > 1:
+                message = head + sep + ", ".join(shown)
+        super().error(message)
 
 
 def host_create_argv(ns: argparse.Namespace, *, prefix: str = "host_create_") -> list[str]:
