@@ -97,8 +97,10 @@ Same shape as the day below, with these differences. Each one was found on the d
 - Lower the TTL of every live name (here 300 s) a day ahead.
 - **Pre-build the host a day ahead**: `dk <env> host create --no-start --no-dns`, so no live
   record moves (the rehearsal used temporary origins instead, before `--no-dns` existed). It makes the volume, droplet, firewall and secrets, and restores the
-  database and media from the repository, then leaves everything stopped: **4 min**
-  (3m58s). *Rehearsed*, with temporary origins. Pre-building under the live origins with
+  database and media from the repository, then leaves the app and `db` stopped: **4 min**
+  (3m58s). `--no-start` only skips the final start: units that start at first boot with nothing to wait
+  for (a hand-test saw `redis` running; no secrets, no one-shots) may already be running, and the
+  backup timers are enabled. If the cutover needs the host quiet, run `dk <env> stop` and check. *Rehearsed*, with temporary origins. Pre-building under the live origins with
   `--no-dns` is *not yet rehearsed*.
 - Reboot the new host once so it is on the current OS image (the custom image can lag the staged
   update); `dk <env> host` shows it.
