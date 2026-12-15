@@ -621,6 +621,7 @@ def _dry_run_finish_provisioning(
     env_name: str,
     *,
     context: str | None,
+    droplet_ip: str | None = None,
 ) -> int:
     """What ``_finish_host_provisioning`` does after the droplet exists, printed and not done:
     the ``docker_host`` patch, ``known_hosts``, the cloud firewall, DigitalOcean block volumes and
@@ -632,7 +633,7 @@ def _dry_run_finish_provisioning(
         return 1
     info_path, info = loaded
     link = resolve_env_do_link(config, env_name, info)
-    ip = DRY_RUN_DROPLET_IP
+    ip = droplet_ip or DRY_RUN_DROPLET_IP  # a droplet that exists has a real IP (#355)
     docker_host = format_docker_host(link.ssh_user, ip)
     print("dry-run: then, once the droplet is active:", file=sys.stderr)
 
@@ -1237,6 +1238,23 @@ def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
     return p
 
 
+def _dry_run_find_existing_droplet(name: str, *, context: str | None) -> dict[str, Any] | None:
+    """The droplet a real ``host create`` would find and reuse (#355), by the same read-only
+    ``doctl compute droplet list``. Without a doctl login (or doctl) the plan still prints: it
+    says the lookup couldn't be made and assumes a new droplet."""
+    from catalpa_tooling.doctl_binary import DoctlCommandError, DoctlNotFoundError
+
+    try:
+        return find_droplet_by_name(name, context=context)
+    except (DoctlCommandError, DoctlNotFoundError) as exc:
+        print(
+            f"dry-run: could not look up whether droplet {name!r} already exists ({exc}); "
+            "the plan below assumes it doesn't.",
+            file=sys.stderr,
+        )
+        return None
+
+
 def cmd_env_host_create(
     config: ProjectConfig,
     env_name: str,
@@ -1309,12 +1327,22 @@ def cmd_env_host_create(
     print(describe_do_target(ns.project, do_config=do_config, context=context, context_flag=ns.context), file=sys.stderr)
 
     overridden = _with_do_overrides(config, project=ns.project, context=ns.context)
+    existing: dict[str, Any] | None = None
     if dry_run:
         try:
             project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
         except SystemExit:
             return 1
         existed = False
+        existing = _dry_run_find_existing_droplet(link.droplet_name, context=context)
+        if existing is not None and ns.no_reuse_existing:
+            print(
+                f"dry-run: droplet {link.droplet_name!r} already exists (id {existing.get('id')}) and "
+                "--no-reuse-existing is set: the real run would stop here. "
+                "Choose another name or remove the existing droplet.",
+                file=sys.stderr,
+            )
+            return 1
     else:
         from catalpa_tooling.doctl_binary import DoctlCommandError
 
@@ -1336,29 +1364,46 @@ def cmd_env_host_create(
                 print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
             return 1
 
-    rc = create_droplet(
-        link.droplet_name,
-        size=ns.size,
-        image=ns.image,
-        region=ns.region,
-        env_size=link.size,
-        env_region=link.region,
-        env_image=link.image,
-        project_id=project_id,
-        ssh_keys=tuple(ns.ssh_keys),
-        timezone=ns.timezone,
-        context=context,
-        wait=True,
-        dry_run=dry_run,
-        do_config=do_config,
-        for_env=None,
-        enable_monitoring=False if ns.no_monitoring else None,
-        reuse_existing=not ns.no_reuse_existing,
-    )
+    if dry_run and existing is not None:
+        from catalpa_tooling.doctl_droplets import report_existing_droplet_for_dry_run
+
+        try:
+            report_existing_droplet_for_dry_run(
+                existing, link.droplet_name,
+                size=ns.size, image=ns.image, region=ns.region,
+                env_size=link.size, env_region=link.region, env_image=link.image,
+                do_config=do_config,
+            )  # fmt: skip
+        except SystemExit as exc:  # a missing size or region, as the real run's create step says
+            return int(exc.code or 1)
+        rc = 0
+    else:
+        rc = create_droplet(
+            link.droplet_name,
+            size=ns.size,
+            image=ns.image,
+            region=ns.region,
+            env_size=link.size,
+            env_region=link.region,
+            env_image=link.image,
+            project_id=project_id,
+            ssh_keys=tuple(ns.ssh_keys),
+            timezone=ns.timezone,
+            context=context,
+            wait=True,
+            dry_run=dry_run,
+            do_config=do_config,
+            for_env=None,
+            enable_monitoring=False if ns.no_monitoring else None,
+            reuse_existing=not ns.no_reuse_existing,
+        )
     if rc != 0:
         return rc
     if dry_run:
-        return _dry_run_finish_provisioning(overridden, env_name, context=context)
+        return _dry_run_finish_provisioning(
+            overridden, env_name, context=context,
+            droplet_ip=(public_ipv4(existing) or None) if existing is not None else None,
+        )  # fmt: skip
     if not existed:
         # Only a droplet this run built has the bundled cloud-config's docker group: one it reused
         # keeps whatever ID it has, so an older host never gets the marker.

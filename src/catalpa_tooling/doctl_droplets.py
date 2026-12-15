@@ -296,6 +296,38 @@ def _warn_if_reused_droplet_differs(
         )
 
 
+def report_existing_droplet_for_dry_run(
+    droplet: dict[str, Any],
+    droplet_name: str,
+    *,
+    size: str | None,
+    image: str | None,
+    region: str | None,
+    env_size: str | None = None,
+    env_region: str | None = None,
+    env_image: str | None = None,
+    do_config: DigitalOceanConfig | None = None,
+) -> None:
+    """A dry run that finds the droplet already there (#355): say the real run would reuse it
+    and print the same image/size/region warning it would (#160). Resolves the three values
+    as ``create_droplet`` does."""
+    print(
+        f"dry-run: droplet {droplet_name!r} already exists (id {droplet.get('id')}); "
+        "would reuse it, no create (and add it to the project if it isn't in it).",
+        file=sys.stderr,
+    )
+    _warn_if_reused_droplet_differs(
+        droplet,
+        droplet_name,
+        # Only an image somebody asked for: the default says nothing about this droplet.
+        image=_pick(image, do_config.image if do_config else None, env_value=env_image, field="image") or None,
+        size=_pick(size, do_config.size if do_config else None, env_value=env_size, field="size", required=True),
+        region=_pick(
+            region, do_config.region if do_config else None, env_value=env_region, field="region", required=True
+        ),
+    )
+
+
 def _resolve_existing_droplet_for_create(
     droplet_name: str,
     *,
