@@ -707,6 +707,12 @@ def sync_host_dns(
             return e.returncode
         raise
 
+    if dry_run:
+        print(
+            f"dry-run: DNS sync would cover {len(targets)} hostname(s) on DO-managed zone(s); nothing changed.",
+            file=sys.stderr,
+        )
+        return 0
     print(
         f"DNS sync complete: {len(targets)} hostname(s) on DO-managed zone(s).",
         file=sys.stderr,
