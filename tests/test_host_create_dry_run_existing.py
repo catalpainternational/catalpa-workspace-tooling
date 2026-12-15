@@ -60,7 +60,8 @@ def test_an_existing_droplet_is_reused_not_created(env, capsys) -> None:
     env["droplets"] = [_active_droplet("app-prod", EXISTING_IP)]
     assert _run(env) == 0
     err = capsys.readouterr().err
-    assert "droplet 'app-prod' already exists" in err and "would reuse it" in err
+    assert "droplet 'app-prod' already exists" in err and "would reuse it, no create" in err
+    assert "add it to the project if it isn't in it" in err and "as it is, no create" not in err
     assert env["creates"] == [] and "doctl compute droplet create" not in err
     assert env["dns"] == [EXISTING_IP]  # DNS is planned against its IP, not a placeholder
     assert ["compute", "droplet", "list"] in env["doctl"]

@@ -313,7 +313,7 @@ def report_existing_droplet_for_dry_run(
     as ``create_droplet`` does."""
     print(
         f"dry-run: droplet {droplet_name!r} already exists (id {droplet.get('id')}); "
-        "would reuse it as it is, no create.",
+        "would reuse it, no create (and add it to the project if it isn't in it).",
         file=sys.stderr,
     )
     _warn_if_reused_droplet_differs(
