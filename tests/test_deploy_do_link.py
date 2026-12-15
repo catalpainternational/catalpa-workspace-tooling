@@ -1580,7 +1580,8 @@ def test_host_create_dry_run_shows_firewall_dns_known_hosts_and_docker_host(
     assert EXPECTED_HOST in _words(err)
     assert "would be pointed at <droplet-ip>" in err
     assert info_path.read_text(encoding="utf-8") == before
-    assert all(a[:2] in (["compute", "domain"],) for a in doctl_calls)
+    # reads only: the domains, and (#355) the droplet list that finds a droplet to reuse
+    assert all(a[:2] == ["compute", "domain"] or a == ["compute", "droplet", "list"] for a in doctl_calls)
 
 
 def test_host_create_dry_run_dns_falls_back_to_names_without_a_doctl_login(

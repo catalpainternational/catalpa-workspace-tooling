@@ -217,8 +217,15 @@ def cmd_quadlet_host_create(
             print(f"Refusing: {orphan}", file=sys.stderr)
             return 1
     except DoctlCommandError as exc:  # e.g. no doctl login: the message says what to run
-        print(str(exc), file=sys.stderr)
-        return exc.returncode or 1
+        if not dry_run:
+            print(str(exc), file=sys.stderr)
+            return exc.returncode or 1
+        # The plan still prints without a login (#326); say what couldn't be checked (#355).
+        print(
+            f"dry-run: could not look up whether droplet {link.droplet_name!r} already exists ({exc}); "
+            "the plan below assumes it doesn't.",
+            file=sys.stderr,
+        )
 
     # 3. The data volume.
     volume_ids: tuple[str, ...] = ()

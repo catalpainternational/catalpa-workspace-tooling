@@ -470,3 +470,18 @@ def test_a_missing_doctl_login_is_a_message_not_a_traceback(site, do, monkeypatc
     err = capsys.readouterr().err
     assert "doctl auth init --context acct-b" in err and "Traceback" not in err
     assert do["calls"] == []
+
+
+def test_dry_run_without_a_doctl_login_still_prints_the_plan(site, do, monkeypatch, capsys) -> None:
+    """#355: the existing-droplet lookup fails without a login; the plan says so and goes on."""
+    from catalpa_tooling.doctl_binary import DoctlCommandError
+
+    def no_login(*a, **k):
+        raise DoctlCommandError("Error: access token is required", returncode=1)
+
+    monkeypatch.setattr("catalpa_tooling.deploy_do_link.find_droplet_for_link", no_login)
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--dry-run"]) == 0
+    err = capsys.readouterr().err
+    assert "could not look up whether droplet 'site-staging' already exists" in err
+    assert "create_droplet" in names(do["calls"])
