@@ -1,0 +1,1 @@
+- `dk <env> zabbix --help` no longer names `/etc/indmo` or `zabbix-agent2.service`: those were fixed text that did not match a project's `ops.zabbix.unit_name` and `ops.config_dir`. The help now says "the configured Zabbix agent unit" (#332).
