@@ -76,3 +76,15 @@ def test_a_droplet_already_on_its_firewall_is_left_alone(monkeypatch) -> None:
 def test_a_refused_firewall_is_reported_as_a_failure(monkeypatch) -> None:
     _fake_doctl(monkeypatch, [], fail_on="create")
     assert fw.ensure_droplet_firewall("site", 7, {}, context=None) == 5
+
+
+def test_dry_run_firewall_is_one_rule_per_line(capsys) -> None:
+    """The dry-run plan was one very long line (#362)."""
+    assert fw.ensure_droplet_firewall("site-prod", "<droplet-id>", {}, context=None, dry_run=True) == 0
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[0] == "dry-run: firewall dk-site-prod:"
+    assert "  in:" in lines and "  out:" in lines
+    assert "    protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0" in lines or any(
+        l.startswith("    protocol:tcp,ports:22,") for l in lines
+    )
+    assert max(len(l) for l in lines) < 100
