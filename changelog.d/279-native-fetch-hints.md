@@ -1,0 +1,1 @@
+- The hints `native reset-db` prints when a dump is missing, empty or fails to restore now say `uv run dk fetch db` instead of the deprecated `native fetch db`, and the `dk-stack` agent skill lists `dk fetch` among the fetches an agent must not run against a remote env. Projects get the skill text when they re-run `setup-agents` (#279).

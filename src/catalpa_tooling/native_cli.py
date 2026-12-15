@@ -131,7 +131,7 @@ def _resolve_reset_dump_path(
         return default.resolve()
     if explicit:
         print(
-            f"native reset-db: no dump at {default} — run `uv run native fetch db` first "
+            f"native reset-db: no dump at {default} — run `uv run dk fetch db` first "
             "or pass --from-dump PATH.",
             file=sys.stderr,
         )
@@ -169,7 +169,7 @@ def _require_usable_custom_dump(path: Path) -> None:
             file=sys.stderr,
         )
         print(
-            "  Run `uv run native fetch db` (or `uv run scripts fetch-db`) to download a real dump.",
+            "  Run `uv run dk fetch db` (or `uv run scripts fetch-db`) to download a real dump.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -180,7 +180,7 @@ def _require_usable_custom_dump(path: Path) -> None:
             file=sys.stderr,
         )
         print(
-            "  Run `uv run native fetch db` to replace it with a production dump.",
+            "  Run `uv run dk fetch db` to replace it with a production dump.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -342,7 +342,7 @@ def _run_reset_db_drop_create_migrate_seed(
             )
             print(
                 "  The dump may be wrong or pg_restore failed silently — "
-                "re-fetch with `uv run native fetch db` and retry.",
+                "re-fetch with `uv run dk fetch db` and retry.",
                 file=sys.stderr,
             )
             return 1
