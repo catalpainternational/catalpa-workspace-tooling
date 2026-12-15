@@ -591,3 +591,49 @@ def test_the_composed_secret_is_in_diff_push_and_rotation() -> None:
     assert r.user == [] and r.system == []
     assert "Secret=restic_write_aws_credentials," in c.files["quadlets/bero_shape-restic-files-backup.container"]
 
+
+
+def test_ssh_255_with_empty_stderr_names_the_likely_cause() -> None:
+    from catalpa_tooling.fcos.host import Host, HostError
+
+    def runner(argv, input=None):
+        return subprocess.CompletedProcess(argv, 255, b"", b"")
+
+    with pytest.raises(HostError) as e:
+        Host("203.0.113.7", runner=runner).ssh("deploy", "true")
+    text = str(e.value)
+    assert text.startswith("ssh deploy@203.0.113.7 failed (255): ")
+    assert "dropped connection" in text and "run this again" in text
+
+
+def test_ssh_255_with_stderr_and_other_codes_are_unchanged() -> None:
+    from catalpa_tooling.fcos.host import Host, HostError
+
+    for code, err in ((255, b"Connection refused"), (1, b"")):
+        def runner(argv, input=None, code=code, err=err):
+            return subprocess.CompletedProcess(argv, code, b"", err)
+
+        with pytest.raises(HostError) as e:
+            Host("203.0.113.7", runner=runner).ssh("deploy", "true")
+        assert str(e.value) == f"ssh deploy@203.0.113.7 failed ({code}): {err.decode()}"
+
+
+def test_pull_255_says_it_is_safe_to_rerun(capsys) -> None:
+    from catalpa_tooling.fcos import cli, deploy, host as h
+
+    def boom(*a, **k):
+        raise h.HostError("ssh deploy@203.0.113.7 failed (255): lost")
+
+    orig = deploy.pull
+    deploy.pull = boom
+    try:
+        class C:
+            manifest = {}
+        from unittest import mock
+        with mock.patch.object(deploy, "account_images", return_value={}), \
+             mock.patch("catalpa_tooling.fcos.registry.keeps_login", return_value=True), \
+             mock.patch.object(cli, "_registry_login", return_value=0):
+            assert cli._pull_images(C(), None, {}, env_name="x", label="dk x host provision") == 1
+    finally:
+        deploy.pull = orig
+    assert "safe to run again" in capsys.readouterr().err
