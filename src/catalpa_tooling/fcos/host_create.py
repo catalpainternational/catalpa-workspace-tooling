@@ -428,6 +428,31 @@ def cmd_quadlet_host_create(
         return 1
 
 
+def _redacted(creds: dict) -> dict:
+    """The credentials with every value replaced by a placeholder of the same *kind*, so no real
+    value can reach a message. ``secret_values`` only asks of a value: absent, a dict/list, empty,
+    and (for a composed secret, after stripping) whitespace-only, with a line break, or wrapped in
+    quotes. Each placeholder answers those the same way."""
+    out: dict = {}
+    for key, value in creds.items():
+        if value is None or isinstance(value, dict | list):
+            out[key] = {} if isinstance(value, dict) else [] if isinstance(value, list) else None
+            continue
+        text = str(value)
+        stripped = text.strip()
+        if text == "":
+            out[key] = ""
+        elif stripped == "":
+            out[key] = " "
+        elif "\r" in stripped or "\n" in stripped:
+            out[key] = "x\nx"
+        elif len(stripped) > 1 and stripped[0] == stripped[-1] and stripped[0] in "\"'":
+            out[key] = '"x"'
+        else:
+            out[key] = "x"
+    return out
+
+
 def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> tuple[str, str]:
     """(refusal, note): what `host provision` would refuse about the secrets, as text ("" when
     nothing), and what it would report but dk itself fixes later.
@@ -445,6 +470,7 @@ def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> 
         creds = _credentials(config, env_name)
     except (SopsNotFoundError, SopsCommandError) as exc:
         return f"{label}: can't read credentials.yaml, which `host provision` needs: {exc}", ""
+    creds = _redacted(creds)
     made: list[str] = []
     other: list[str] = []
     composed = c.manifest.get("composed_secrets") or {}

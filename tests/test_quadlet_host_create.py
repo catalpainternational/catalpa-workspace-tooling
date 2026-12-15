@@ -323,6 +323,52 @@ def test_another_empty_key_is_still_refused_beside_dk_made_ones(site, do, dk_mad
     assert FIX_TEXT in err and "not creating a host that `host provision` would then refuse" in err
 
 
+SENTINEL = "SENTINEL-do-not-print-7f3a"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["refusal", "dk-made note", "--no-provision", "--dry-run"],
+)
+def test_no_credential_value_reaches_the_output(site, do, dk_made, capsys, case) -> None:
+    """Every credential holds a sentinel (a composed secret's inputs too); it is printed nowhere."""
+    config, _ = site
+    for key in list(do["creds"]):
+        do["creds"][key] = SENTINEL
+    do["creds"]["RESTIC_WRITE_KEY_ID"] = SENTINEL + "\nsecond line"  # composed: a line break is refused
+    do["creds"]["PGBR_S3_WRITE_KEY"] = SENTINEL
+    argv = {"refusal": [], "dk-made note": [], "--no-provision": ["--", "--no-provision"], "--dry-run": ["--", "--dry-run"]}[case]
+    if case == "dk-made note":
+        del do["creds"]["PGBR_S3_WRITE_KEY"]
+        do["creds"]["RESTIC_WRITE_KEY_ID"] = SENTINEL
+        do["creds"].pop("RESTIC_WRITE_SECRET", None)
+    elif case == "refusal":
+        do["creds"][_first_secret_key()] = ""
+    cmd_env_host_create(config, "staging", argv)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out + out.err
+    assert (out.out + out.err).strip(), "the case printed something"
+
+
+def test_a_composed_secret_is_judged_as_provision_judges_it(site, do, dk_made) -> None:
+    """A line break in a composed secret's input is refused by provision; the placeholder keeps that."""
+    from catalpa_tooling.fcos import host as h
+
+    config, _ = site
+    for key in ("RESTIC_WRITE_KEY_ID", "RESTIC_WRITE_SECRET", "PGBR_S3_WRITE_KEY"):
+        do["creds"][key] = "good"
+    c = h.load_committed(generated_dir(config, "staging"))
+    c.manifest["composed_secrets"] = {
+        "restic_aws": {"format": "aws-credentials", "from": {"access_key_id": "OTHER_ID", "secret_access_key": "OTHER_SECRET"}}
+    }
+    from catalpa_tooling.fcos.host_create import _redacted
+
+    for bad in ("a\nb", "  ", '"quoted"', ""):
+        creds = {"OTHER_ID": bad, "OTHER_SECRET": "ok"}
+        real = h.secret_values(c, creds, ["restic_aws"])[1]
+        assert bool(real) == bool(h.secret_values(c, _redacted(creds), ["restic_aws"])[1]) and real
+
+
 def test_a_kept_volume_is_reused_and_no_start_is_passed_on(site, do, capsys) -> None:
     config, _ = site
     do["volume"] = {"id": "vol-kept", "name": "site-staging-data", "size_gigabytes": 10,
