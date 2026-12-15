@@ -72,6 +72,23 @@ def test_render_then_check(config, capsys) -> None:
     assert "differs from a fresh render" in capsys.readouterr().err
 
 
+def test_check_reports_a_compose_that_refuses_without_a_traceback(config, monkeypatch, capsys) -> None:
+    """#356: `docker compose config` refusing (a credential `credentials.yaml` lacks) is a message and exit 1."""
+    from catalpa_tooling.fcos.render import RenderError
+
+    assert handle(ns("render"), config, "prod") == 0
+
+    def refuse(*_a, **_k):
+        raise RenderError(
+            "docker compose config failed: required variable DJANGO_SECRET_KEY is missing a value"
+        )
+
+    monkeypatch.setattr("catalpa_tooling.compose_render.cli.declared_secret_problems_for_env", refuse)
+    assert handle(ns("check"), config, "prod") == 1
+    err = capsys.readouterr().err
+    assert "dk prod check: docker compose config failed: required variable DJANGO_SECRET_KEY" in err
+
+
 def test_host_commands_wait_for_a_committed_render(config, capsys) -> None:
     for command in ("diff", "apply"):
         assert handle(ns(command), config, "prod") == 1

@@ -1,0 +1,1 @@
+- `dk <env> check` on a rendered compose env prints compose's own message and exits 1, not a Python traceback, when `docker compose config` refuses (for example a variable `credentials.yaml` lacks) (#356).
