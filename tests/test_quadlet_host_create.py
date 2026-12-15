@@ -261,7 +261,7 @@ def unreadable(do, monkeypatch):
     from catalpa_tooling.sops_credentials import SopsNotFoundError
 
     def boom(config, env):
-        raise SopsNotFoundError("sops is not installed")
+        raise SopsNotFoundError(SENTINEL)
 
     monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", boom)
 
@@ -270,14 +270,14 @@ def test_unreadable_credentials_refuse_a_real_run_before_anything(site, do, unre
     config, _ = site
     assert cmd_env_host_create(config, "staging", []) == 1
     assert do["calls"] == [] and do["lookups"] == []
-    assert "can't read credentials.yaml" in capsys.readouterr().err
+    assert "sops is not installed" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("flag", ["--no-provision", "--dry-run"])
 def test_unreadable_credentials_only_note_with_no_provision_or_dry_run(site, do, unreadable, flag, capsys) -> None:
     config, _ = site
     assert cmd_env_host_create(config, "staging", ["--", flag]) == 0
-    assert "can't read credentials.yaml" in capsys.readouterr().err
+    assert "sops is not installed" in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -367,6 +367,26 @@ def test_a_composed_secret_is_judged_as_provision_judges_it(site, do, dk_made) -
         creds = {"OTHER_ID": bad, "OTHER_SECRET": "ok"}
         real = h.secret_values(c, creds, ["restic_aws"])[1]
         assert bool(real) == bool(h.secret_values(c, _redacted(creds), ["restic_aws"])[1]) and real
+
+
+@pytest.mark.parametrize("argv", [[], ["--", "--no-provision"], ["--", "--dry-run"]])
+@pytest.mark.parametrize("kind", ["not-found", "command"])
+def test_sops_error_text_never_reaches_the_output(site, do, monkeypatch, capsys, argv, kind) -> None:
+    """A failed decrypt's message (sops's stderr, or its stdout when stderr is empty) is not printed."""
+    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError
+
+    def boom(config, env):
+        if kind == "not-found":
+            raise SopsNotFoundError(SENTINEL)
+        raise SopsCommandError(SENTINEL, returncode=128)
+
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", boom)
+    cmd_env_host_create(site[0], "staging", argv)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out + out.err
+    assert "sops" in out.err
+    if kind == "command":
+        assert "exit 128" in out.err
 
 
 def test_a_kept_volume_is_reused_and_no_start_is_passed_on(site, do, capsys) -> None:

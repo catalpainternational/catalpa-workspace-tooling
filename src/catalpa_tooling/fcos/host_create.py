@@ -468,8 +468,15 @@ def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> 
 
     try:
         creds = _credentials(config, env_name)
-    except (SopsNotFoundError, SopsCommandError) as exc:
-        return f"{label}: can't read credentials.yaml, which `host provision` needs: {exc}", ""
+    except SopsNotFoundError:
+        # Fixed text, never the exception's: sops's output must not reach a message.
+        return f"{label}: sops is not installed, and `host provision` needs it to read credentials.yaml", ""
+    except SopsCommandError as exc:
+        return (
+            f"{label}: sops could not decrypt credentials.yaml (exit {int(exc.returncode)}), which "
+            "`host provision` needs; run `sops -d` on it yourself to see why",
+            "",
+        )
     creds = _redacted(creds)
     made: list[str] = []
     other: list[str] = []
