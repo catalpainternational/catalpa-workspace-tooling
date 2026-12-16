@@ -9,7 +9,7 @@ from catalpa_tooling.backup_logging_levels import (
     parse_pgbackrest_logging_from_mapping,
     parse_restic_logging_from_mapping,
 )
-from catalpa_tooling.config import ProjectConfig
+from catalpa_tooling.config import ProjectConfig, ops_or_default
 from catalpa_tooling.env_yaml import _yaml_mapping_to_env
 
 _DEFAULT_PGBR_RESTORE_CONSOLE = "detail"
@@ -48,8 +48,9 @@ def _info_section_logging(info: dict | None) -> dict[str, str]:
 
 
 def _tooling_logging(config: ProjectConfig) -> dict[str, str]:
-    pgb = config.ops.pgbackrest
-    rst = config.ops.restic
+    ops = ops_or_default(config)
+    pgb = ops.pgbackrest
+    rst = ops.restic
     pgb_map: dict[str, Any] = {}
     if pgb.log_level_console is not None:
         pgb_map["log_level_console"] = pgb.log_level_console

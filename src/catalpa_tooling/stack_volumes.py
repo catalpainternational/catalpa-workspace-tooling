@@ -13,7 +13,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 
-from catalpa_tooling.config import ProjectConfig
+from catalpa_tooling.config import ProjectConfig, ops_or_default
 from catalpa_tooling.run_cmd import format_shell_command, run as run_cmd
 from catalpa_tooling.storage_config import CADDY_DATA_VOLUME_KEY
 from catalpa_tooling.systemd_remote_install import parse_docker_host_to_ssh_target
@@ -40,7 +40,7 @@ def volume_names(env: dict[str, str], *, config: ProjectConfig | None = None) ->
 
 def _postgres_data_volume_key(config: ProjectConfig | None) -> str:
     if config is not None:
-        return config.ops.pgbackrest.data_volume
+        return ops_or_default(config).pgbackrest.data_volume
     return "postgres_data"
 
 
@@ -73,9 +73,9 @@ def stack_volume_docker_name(
 ) -> str:
     """Docker volume name for a bindable compose volume key."""
     if config is not None:
-        if volume_key == config.ops.pgbackrest.data_volume:
+        if volume_key == ops_or_default(config).pgbackrest.data_volume:
             return postgres_data_volume_name(env, config=config)
-        if volume_key == config.ops.restic.data_volume:
+        if volume_key == ops_or_default(config).restic.data_volume:
             return django_media_volume_name(env, config=config)
     if volume_key == CADDY_DATA_VOLUME_KEY:
         return caddy_data_volume_name(env, config=config)
@@ -114,7 +114,7 @@ def _extra_data_volume_keys(config: ProjectConfig | None) -> tuple[str, ...]:
     """``ops.restic.data_volumes`` after the primary media volume (issue #185)."""
     if config is None or config.ops_optional is None:
         return ()
-    primary = config.ops.restic.data_volume
+    primary = ops_or_default(config).restic.data_volume
     return tuple(k for k in config.ops.restic.extra_volumes if k != primary)
 
 
@@ -146,7 +146,7 @@ def _stack_volumes_with_compose_keys(
     """
     pg_conf, pgb_conf = volume_names(env, config=config)
     pg_data_key = _postgres_data_volume_key(config)
-    media_key = config.ops.restic.data_volume if config else "django_media"
+    media_key = ops_or_default(config).restic.data_volume if config else "django_media"
     return (
         (postgres_data_volume_name(env, config=config), pg_data_key),
         (django_media_volume_name(env, config=config), media_key),
@@ -448,7 +448,7 @@ def ensure_db_compose_volumes(
     volume_hosts = volume_hosts or {}
     create_host_paths = create_host_paths or {}
     docker_env = _docker_env_for_remote(env)
-    pg_data_key = config.ops.pgbackrest.data_volume if config else "postgres_data"
+    pg_data_key = ops_or_default(config).pgbackrest.data_volume if config else "postgres_data"
     compose_project = _compose_project_name(env, config)
     for name, volume_key in _db_volumes_with_compose_keys(env, config=config):
         host_path = None
@@ -491,7 +491,7 @@ def ensure_postgres_data_volume(
     create_host_paths = create_host_paths or {}
     docker_env = _docker_env_for_remote(env)
     name = postgres_data_volume_name(env, config=config)
-    pg_data_key = config.ops.pgbackrest.data_volume if config else "postgres_data"
+    pg_data_key = ops_or_default(config).pgbackrest.data_volume if config else "postgres_data"
     try:
         _ensure_volume(
             name,

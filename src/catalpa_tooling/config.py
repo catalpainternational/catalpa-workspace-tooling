@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -120,6 +123,43 @@ def _missing_section(section: str, *, needed_for: str) -> ProjectConfigError:
     )
 
 
+def _missing_frontend() -> ProjectConfigError:
+    """Error for a command that needs ``paths.frontend`` in a backend-only project."""
+    return ProjectConfigError(
+        "tooling.yaml has no `paths.frontend`, which is required for the frontend commands "
+        "(dk native frontend, dk tests frontend, dk tests ci's frontend build, dk tests guest / "
+        "functional, and dk tests compliance's JavaScript scan when compliance.javascript has no "
+        "`cwd`). Add `paths.frontend: <dir>` to run them."
+    )
+
+
+_LOCAL_OPS_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "catalpa_local_ops_defaults", default=False
+)
+
+
+@contextlib.contextmanager
+def local_ops_defaults() -> Iterator[None]:
+    """Within this block, :func:`ops_or_default` falls back to the ``ops: {}`` defaults (#327).
+
+    Entered only by ``dk <env> compose ...`` (``dk dev compose config|up``), which reads volume
+    names and logging defaults but runs no host op. Everywhere else a missing ``ops:`` keeps
+    raising, so backup, restore, transfer, systemd and zabbix commands behave as before.
+    """
+    token = _LOCAL_OPS_DEFAULTS.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_OPS_DEFAULTS.reset(token)
+
+
+def ops_or_default(config: ProjectConfig) -> OpsConfig:
+    """``config.ops``; inside :func:`local_ops_defaults` and with no ``ops:``, the defaults."""
+    if not _LOCAL_OPS_DEFAULTS.get() or config.has_ops:
+        return config.ops
+    return _parse_ops({}, project_name=config.meta.name)
+
+
 def _missing_field(field: str, *, needed_for: str) -> ProjectConfigError:
     """Error for an optional manifest key that a specific command needs.
 
@@ -164,8 +204,18 @@ class PathsConfig:
         A dev server, one Playwright smoke suite, one ``CATALPA_FRONTEND_DIR``:
         most commands address exactly one frontend, and that is the first
         declared. Only the ``tests ci`` build gate fans out over all of them.
+
+        Raises ``ProjectConfigError`` when ``paths.frontend`` is not set (a backend-only
+        project); commands that need a frontend call this and so fail naming the key.
         """
+        if not self.frontend:
+            raise _missing_frontend()
         return self.frontend[0]
+
+    @property
+    def has_frontend(self) -> bool:
+        """True when the manifest declares ``paths.frontend``."""
+        return bool(self.frontend)
 
     @property
     def deploy(self) -> DeployPathsConfig:
@@ -202,7 +252,7 @@ class StackConfig:
     compose_project_default: str
     services: StackServicesConfig
     images: StackImagesConfig
-    healthcheck: StackHealthcheckConfig
+    healthcheck: StackHealthcheckConfig | None
     origin_env_keys: tuple[str, ...]
     build_placeholders: dict[str, str]
     # User for `docker compose exec … ./manage.py`. exec skips the entrypoint, so images that
@@ -682,6 +732,11 @@ class ProjectConfig:
     @property
     def backend_dir(self) -> Path:
         return self.repo_root / self.paths.backend
+
+    @property
+    def has_frontend(self) -> bool:
+        """True when the manifest declares ``paths.frontend``."""
+        return self.paths.has_frontend
 
     @property
     def frontend_dir(self) -> Path:
@@ -1243,7 +1298,9 @@ def _parse_paths(paths_raw: dict[str, Any]) -> PathsConfig:
         ),
         frontend=_parse_path_list(
             paths_raw.get("frontend"), field="paths.frontend", required=True
-        ),
+        )
+        if "frontend" in paths_raw
+        else (),
         prototype=(
             _validate_rel_path(p, field="paths.prototype")
             if (p := _optional_str(paths_raw, "prototype"))
@@ -1321,7 +1378,9 @@ def _parse_stack(stack_raw: dict[str, Any]) -> StackConfig:
     services_raw = {} if services_raw is None else _require_mapping(services_raw, "stack.services")
     images_raw = _require_mapping(stack_raw.get("images"), "stack.images")
     components_raw = _require_mapping(images_raw.get("components"), "stack.images.components")
-    health_raw = _require_mapping(stack_raw.get("healthcheck"), "stack.healthcheck")
+    health_raw = stack_raw.get("healthcheck")
+    if health_raw is not None:
+        health_raw = _require_mapping(health_raw, "stack.healthcheck")
     components: dict[str, str] = {}
     for key, val in components_raw.items():
         components[str(key)] = _require_str({str(key): val}, str(key), section="stack.images.components")
@@ -1342,9 +1401,13 @@ def _parse_stack(stack_raw: dict[str, Any]) -> StackConfig:
             registry_key=_optional_str(images_raw, "registry_key") or DEFAULT_STACK_REGISTRY_KEY,
             components=components,
         ),
-        healthcheck=StackHealthcheckConfig(
-            service=_optional_str(health_raw, "service") or services.web,
-            url=_require_str(health_raw, "url", section="stack.healthcheck"),
+        healthcheck=(
+            StackHealthcheckConfig(
+                service=_optional_str(health_raw, "service") or services.web,
+                url=_require_str(health_raw, "url", section="stack.healthcheck"),
+            )
+            if health_raw is not None
+            else None
         ),
         origin_env_keys=origin_keys,
         build_placeholders=_parse_build_placeholders(stack_raw.get("build_placeholders")),
@@ -1884,7 +1947,7 @@ def _parse_compliance_python(raw: Any) -> CompliancePythonConfig | None:
     return CompliancePythonConfig(lockfiles=validated)
 
 
-def _parse_compliance_javascript(raw: Any, *, frontend: str) -> ComplianceJavascriptConfig | None:
+def _parse_compliance_javascript(raw: Any, *, frontend: str | None) -> ComplianceJavascriptConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -1908,7 +1971,7 @@ def _parse_compliance(raw: Any, *, paths: PathsConfig) -> ComplianceConfig | Non
         raise ProjectConfigError("compliance must be a mapping")
     project_license = _require_str(raw, "project_license", section="compliance")
     if "license_files" not in raw:
-        license_files = (f"{paths.frontend_primary}/LICENSE",)
+        license_files = (f"{paths.frontend[0]}/LICENSE",) if paths.frontend else ()
     else:
         license_files = _parse_string_list(
             raw.get("license_files"), field="compliance.license_files"
@@ -1932,7 +1995,9 @@ def _parse_compliance(raw: Any, *, paths: PathsConfig) -> ComplianceConfig | Non
     )
     javascript_raw = raw.get("javascript")
     javascript = (
-        _parse_compliance_javascript(javascript_raw, frontend=paths.frontend_primary)
+        _parse_compliance_javascript(
+            javascript_raw, frontend=paths.frontend[0] if paths.frontend else None
+        )
         if "javascript" in raw
         else None
     )
@@ -1981,6 +2046,8 @@ def resolve_compliance_config(config: ProjectConfig) -> ComplianceConfig | None:
         return config.compliance
     from catalpa_tooling.compliance.javascript_scan import infer_javascript_lockfile
 
+    if not config.paths.frontend:
+        return None
     lockfile = infer_javascript_lockfile(config.frontend_dir)
     if lockfile is not None:
         return _infer_compliance_config(config.paths, lockfile=lockfile)

@@ -957,6 +957,10 @@ def _run_frontend_build(
     Stops at the first frontend that fails: a red gate halts the caller anyway,
     and the failure the reader needs is the first one.
     """
+    if not config.has_frontend:
+        from catalpa_tooling.config import _missing_frontend
+
+        raise _missing_frontend()
     frontend_dirs = config.frontend_dirs
     multiple = len(frontend_dirs) > 1
     for index, frontend_dir in enumerate(frontend_dirs):
