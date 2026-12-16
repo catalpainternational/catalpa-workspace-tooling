@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -693,7 +694,9 @@ def test_ensure_proxy_running_recreates_when_caddyfile_mount_vanished(monkeypatc
     assert not any(c[:2] == ["docker", "start"] for c in calls), "must not `docker start` a stale container"
     run_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
     assert len(run_cmds) == 1
-    assert f"{live}:/etc/caddy/Caddyfile:ro" in run_cmds[0], "recreated from the live install"
+    # #183: recreated from the copy in the data dir, no longer from the venv path.
+    assert f"{tmp_path / 'ca'}/" in next(a for a in run_cmds[0] if a.endswith(":/etc/caddy/Caddyfile:ro"))
+    assert f"{live}:/etc/caddy/Caddyfile:ro" not in run_cmds[0]
 
 
 def test_ensure_proxy_running_surfaces_a_failed_removal(monkeypatch, tmp_path, capsys):
@@ -961,3 +964,117 @@ def test_sync_for_compose_action_looks_for_proxy_on_the_stack_engine(
     assert rc == 0
     assert seen == ["", ""]
     assert local_proxy.os.environ["DOCKER_HOST"] == "unix:///tmp/some-other-engine.sock"
+
+
+# --- issues #183 / #70: Caddyfile mount lives in the data dir; running proxies are checked ------
+
+
+def _running_proxy(monkeypatch, tmp_path, *, mount_source: str):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=_mounts_json(mount_source))
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(local_proxy, "run_cmd", fake_run)
+    monkeypatch.setattr(local_proxy, "require_local_docker_endpoint", lambda **_: 0)
+    monkeypatch.setattr(local_proxy, "ensure_proxy_network", lambda **_: 0)
+    monkeypatch.setattr(local_proxy, "ensure_proxy_on_network", lambda **_: 0)
+    monkeypatch.setattr(local_proxy, "proxy_container_id", lambda: "abc123")
+    monkeypatch.setattr(local_proxy, "local_proxy_data_dir", lambda: tmp_path / "ca")
+    live = tmp_path / "venv" / "Caddyfile"
+    live.parent.mkdir(parents=True)
+    live.write_text("# bundled\n", encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: live)
+    return calls, live
+
+
+def test_running_proxy_with_vanished_mount_is_reported_not_torn_down(monkeypatch, tmp_path, capsys):
+    calls, _ = _running_proxy(monkeypatch, tmp_path, mount_source=str(tmp_path / "gone" / "Caddyfile"))
+    assert local_proxy.ensure_proxy_running() == 0
+    err = capsys.readouterr().err
+    assert "no longer exists" in err and "dk proxy down" in err
+    assert not any(c[:2] in (["docker", "rm"], ["docker", "run"]) for c in calls)
+
+
+def test_running_proxy_with_live_identical_mount_is_silent(monkeypatch, tmp_path, capsys):
+    _, live = _running_proxy(monkeypatch, tmp_path, mount_source="")
+    monkeypatch.setattr(local_proxy, "proxy_caddyfile_mount_source", lambda: str(live))
+    assert local_proxy.ensure_proxy_running() == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_healthy_old_container_with_live_venv_mount_is_not_recreated(monkeypatch, tmp_path, capsys):
+    """Upgrade case (#183 Q2): an old, unlabelled proxy with a live but different venv file."""
+    old = tmp_path / "old-venv" / "Caddyfile"
+    old.parent.mkdir(parents=True)
+    old.write_text("# older bootstrap\n", encoding="utf-8")
+    calls, _ = _running_proxy(monkeypatch, tmp_path, mount_source=str(old))
+    assert local_proxy.ensure_proxy_running() == 0
+    assert not any(c[:2] in (["docker", "rm"], ["docker", "run"], ["docker", "stop"]) for c in calls)
+    assert "different bootstrap Caddyfile" in capsys.readouterr().err
+
+
+def test_export_proxy_ca_checks_mount_before_docker_cp(monkeypatch, tmp_path, capsys):
+    from catalpa_tooling import local_proxy_ca
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(local_proxy_ca, "proxy_container_id", lambda: "abc123")
+    monkeypatch.setattr(local_proxy_ca, "proxy_caddyfile_mount_is_stale", lambda: True)
+    monkeypatch.setattr(local_proxy_ca, "proxy_caddyfile_mount_warning", lambda: "mount gone; dk proxy down")
+    monkeypatch.setattr(local_proxy_ca, "local_proxy_data_dir", lambda: tmp_path / "ca")
+    monkeypatch.setattr(local_proxy_ca, "run_cmd", lambda cmd, **k: calls.append(cmd))
+    assert local_proxy_ca.export_proxy_ca_to_data_dir() is None
+    assert calls == []
+    assert "dk proxy down" in capsys.readouterr().err
+
+
+def test_new_proxy_mounts_the_data_dir_copy_not_the_venv_file(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(local_proxy, "run_cmd", lambda cmd, **k: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout=""))
+    monkeypatch.setattr(local_proxy, "require_local_docker_endpoint", lambda **_: 0)
+    monkeypatch.setattr(local_proxy, "ensure_proxy_network", lambda **_: 0)
+    monkeypatch.setattr(local_proxy, "proxy_container_id", lambda: "")
+    monkeypatch.setattr(local_proxy, "proxy_container_exists", lambda: False)
+    monkeypatch.setattr(local_proxy, "wait_for_proxy_to_stay_up", lambda **_: True)
+    data = tmp_path / "ca"
+    monkeypatch.setattr(local_proxy, "local_proxy_data_dir", lambda: data)
+    venv_file = tmp_path / "venv" / "Caddyfile"
+    venv_file.parent.mkdir(parents=True)
+    venv_file.write_text("# bundled\n", encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: venv_file)
+
+    assert local_proxy.ensure_proxy_running() == 0
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    mount = next(a for a in run if a.endswith(":/etc/caddy/Caddyfile:ro"))
+    src = Path(mount.split(":/etc/caddy")[0])
+    assert src.parent == data and src != venv_file
+    assert src.read_text(encoding="utf-8") == "# bundled\n"
+    assert str(venv_file) not in mount
+
+
+def test_install_bundled_caddyfile_keys_by_content_and_never_overwrites(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_proxy, "local_proxy_data_dir", lambda: tmp_path / "ca")
+    a = tmp_path / "a"
+    a.write_text("one\n", encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: a)
+    first = local_proxy.install_bundled_caddyfile()
+    inode = first.stat().st_ino
+    a.write_text("two\n", encoding="utf-8")
+    second = local_proxy.install_bundled_caddyfile()
+    assert first != second and first.read_text(encoding="utf-8") == "one\n"
+    a.write_text("one\n", encoding="utf-8")
+    assert local_proxy.install_bundled_caddyfile() == first and first.stat().st_ino == inode
+
+
+def test_install_bundled_caddyfile_falls_back_when_data_dir_unwritable(monkeypatch, tmp_path, capsys):
+    blocker = tmp_path / "ca"
+    blocker.write_text("a file, so mkdir fails", encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_data_dir", lambda: blocker)
+    bundled = tmp_path / "Caddyfile"
+    bundled.write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: bundled)
+    assert local_proxy.install_bundled_caddyfile() == bundled
+    assert "mounting the bundled one" in capsys.readouterr().err

@@ -1,0 +1,1 @@
+- The local dev proxy mounts a copy of its bootstrap Caddyfile kept in `~/.config/catalpa/local-proxy/` instead of the one inside one project's venv, and `dk proxy up` / `dk proxy ca` now say what is wrong and how to recover when a running proxy's Caddyfile mount has vanished or differs, instead of failing with `not a directory` (#183, #70).
