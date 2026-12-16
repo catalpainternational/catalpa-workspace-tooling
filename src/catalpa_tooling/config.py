@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -130,14 +133,29 @@ def _missing_frontend() -> ProjectConfigError:
     )
 
 
-def ops_or_default(config: ProjectConfig) -> OpsConfig:
-    """``config.ops`` when ``ops:`` is declared, else the defaults an empty ``ops: {}`` gives.
+_LOCAL_OPS_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "catalpa_local_ops_defaults", default=False
+)
 
-    For the local compose path (``dk dev compose config|up``), which reads volume names and
-    logging defaults but runs no host op. Host ops commands keep using ``config.ops``, which
-    raises when the section is absent.
+
+@contextlib.contextmanager
+def local_ops_defaults() -> Iterator[None]:
+    """Within this block, :func:`ops_or_default` falls back to the ``ops: {}`` defaults (#327).
+
+    Entered only by ``dk <env> compose ...`` (``dk dev compose config|up``), which reads volume
+    names and logging defaults but runs no host op. Everywhere else a missing ``ops:`` keeps
+    raising, so backup, restore, transfer, systemd and zabbix commands behave as before.
     """
-    if config.has_ops:
+    token = _LOCAL_OPS_DEFAULTS.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_OPS_DEFAULTS.reset(token)
+
+
+def ops_or_default(config: ProjectConfig) -> OpsConfig:
+    """``config.ops``; inside :func:`local_ops_defaults` and with no ``ops:``, the defaults."""
+    if not _LOCAL_OPS_DEFAULTS.get() or config.has_ops:
         return config.ops
     return _parse_ops({}, project_name=config.meta.name)
 

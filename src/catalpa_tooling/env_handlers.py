@@ -421,6 +421,16 @@ def _run_compose_path(
 
 def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     """Run docker compose (or backups) for docker/envs/<env>/info.yaml and credentials."""
+    if getattr(ns, "env_command", None) == "compose":
+        # `dk <env> compose ...` needs no host ops: a project without `ops:` gets its defaults (#327).
+        from catalpa_tooling.config import local_ops_defaults
+
+        with local_ops_defaults():
+            return _handle_env_command(ns, config)
+    return _handle_env_command(ns, config)
+
+
+def _handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     env_name = resolve_deploy_env_name(config, ns.env_name)
     repo_root = config.repo_root
     deploy_dir = config.deploy_envs_dir / env_name

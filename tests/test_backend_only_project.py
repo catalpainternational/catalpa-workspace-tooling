@@ -37,6 +37,15 @@ stack:
 
 
 @pytest.fixture
+def local_defaults():
+    """What `dk <env> compose ...` enters: a missing `ops:` falls back to its defaults."""
+    from catalpa_tooling.config import local_ops_defaults
+
+    with local_ops_defaults():
+        yield
+
+
+@pytest.fixture
 def backend_only(tmp_path: Path) -> ProjectConfig:
     (tmp_path / "pyproject.toml").write_text('name = "bo"\n', encoding="utf-8")
     (tmp_path / "tooling.yaml").write_text(TOOLING, encoding="utf-8")
@@ -103,14 +112,16 @@ def test_a_declared_healthcheck_is_still_parsed(tmp_path: Path) -> None:
     assert hc is not None and hc.url == "http://127.0.0.1:8000/h/" and hc.service == "django"
 
 
-def test_backup_logging_env_does_not_need_ops(backend_only: ProjectConfig) -> None:
+def test_backup_logging_env_does_not_need_ops(
+    local_defaults, backend_only: ProjectConfig) -> None:
     from catalpa_tooling.backup_logging_env import merge_backup_logging_env
 
     merged = merge_backup_logging_env(backend_only, None)
     assert merged["PGBR_RESTORE_LOG_LEVEL_CONSOLE"]
 
 
-def test_volume_names_use_ops_defaults(backend_only: ProjectConfig) -> None:
+def test_volume_names_use_ops_defaults(
+    local_defaults, backend_only: ProjectConfig) -> None:
     from catalpa_tooling import stack_volumes as sv
 
     env = {"COMPOSE_PROJECT_NAME": "bo_dev"}
@@ -256,14 +267,15 @@ def test_compliance_metadata_check_runs_without_a_frontend(tmp_path: Path) -> No
     assert "missing_license_file" not in codes  # no frontend LICENSE is demanded
 
 
-def test_media_storage_data_volume_key_defaults(backend_only: ProjectConfig) -> None:
+def test_media_storage_data_volume_key_defaults(
+    local_defaults, backend_only: ProjectConfig) -> None:
     from catalpa_tooling.media_storage import _data_volume_key
 
     assert _data_volume_key(backend_only) == "django_media"
 
 
 def test_ensure_db_volumes_and_postgres_data_volume_need_no_ops(
-    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+    local_defaults, backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from catalpa_tooling import stack_volumes as sv
 
@@ -278,7 +290,7 @@ def test_ensure_db_volumes_and_postgres_data_volume_need_no_ops(
 
 
 def test_pgbackrest_volume_config_readers_on_the_up_path_need_no_ops(
-    backend_only: ProjectConfig,
+    local_defaults, backend_only: ProjectConfig,
 ) -> None:
     from catalpa_tooling.pgbackrest_volume_config import (
         materialize_configs,
@@ -295,11 +307,80 @@ def test_pgbackrest_volume_config_readers_on_the_up_path_need_no_ops(
     assert materialize_configs({"COMPOSE_PROJECT_NAME": "p"}, dry_run=True, postgres_image="i", config=backend_only) == 0
 
 
-def test_backup_commands_still_raise_without_ops(backend_only: ProjectConfig) -> None:
-    from catalpa_tooling.pgbackrest_volume_config import _require_pgbackrest_ops
+def test_outside_compose_a_missing_ops_still_raises(
+    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backup, restore, transfer and the `tests ci` gate share these helpers; they must not
+    start proceeding with defaults when `ops:` is absent."""
+    from catalpa_tooling import stack_volumes as sv
+    from catalpa_tooling.backup_logging_env import merge_backup_logging_env
+    from catalpa_tooling.media_storage import _data_volume_key
+    from catalpa_tooling.pgbackrest_volume_config import (
+        _require_pgbackrest_ops,
+        materialize_configs,
+        postgres_image_from_env,
+        postgres_pg1_path,
+    )
+    from catalpa_tooling.restic_files import restic_backup_mount_path, restic_backup_targets
 
-    with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
-        _require_pgbackrest_ops(backend_only)
+    monkeypatch.setattr(sv, "_ensure_volume", lambda *_a, **_k: pytest.fail("created a volume"))
+    env = {"COMPOSE_PROJECT_NAME": "p"}
+    calls = {
+        "merge_backup_logging_env": lambda: merge_backup_logging_env(backend_only, None),
+        "postgres_data_volume_name": lambda: sv.postgres_data_volume_name(env, config=backend_only),
+        "django_media_volume_name": lambda: sv.django_media_volume_name(env, config=backend_only),
+        "ensure_db_compose_volumes": lambda: sv.ensure_db_compose_volumes(env, config=backend_only),
+        "ensure_postgres_data_volume": lambda: sv.ensure_postgres_data_volume(env, config=backend_only),
+        "media_storage._data_volume_key": lambda: _data_volume_key(backend_only),
+        "restic_backup_mount_path": lambda: restic_backup_mount_path(config=backend_only),
+        "restic_backup_targets": lambda: restic_backup_targets("p", config=backend_only),
+        "postgres_pg1_path": lambda: postgres_pg1_path({}, config=backend_only),
+        "postgres_image_from_env": lambda: postgres_image_from_env({}, config=backend_only),
+        "_require_pgbackrest_ops": lambda: _require_pgbackrest_ops(backend_only),
+        # db configure, db init, stanza-create, restore, `tests ci`'s gate all end here:
+        "materialize_configs": lambda: materialize_configs(
+            env, dry_run=True, postgres_image="img", config=backend_only
+        ),
+    }
+    for name, call in calls.items():
+        with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
+            call()
+        _ = name
+
+
+def test_the_fallback_is_scoped_to_the_compose_command(backend_only: ProjectConfig) -> None:
+    from catalpa_tooling.config import local_ops_defaults, ops_or_default
+
+    with pytest.raises(ProjectConfigError):
+        ops_or_default(backend_only)
+    with local_ops_defaults():
+        assert ops_or_default(backend_only).restic.data_volume == "django_media"
+    with pytest.raises(ProjectConfigError):
+        ops_or_default(backend_only)
+
+
+def test_only_the_compose_env_command_enters_the_fallback(
+    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from catalpa_tooling import env_handlers
+    from catalpa_tooling.config import ops_or_default
+
+    seen: dict[str, object] = {}
+
+    def spy(ns, config):
+        try:
+            ops_or_default(config)
+            seen[ns.env_command] = True
+        except ProjectConfigError:
+            seen[ns.env_command] = False
+        return 0
+
+    monkeypatch.setattr(env_handlers, "_handle_env_command", spy)
+    for command in ("compose", "db", "host", "wipe"):
+        env_handlers.handle_env_command(argparse.Namespace(env_command=command), backend_only)
+    assert seen == {"compose": True, "db": False, "host": False, "wipe": False}
 
 
 # --- CLI level: `dk dev compose config` on a backend-only project (the issue's three errors) ---
@@ -338,7 +419,8 @@ def test_dev_compose_config_through_the_env_handler(
         assert fragment not in err
 
 
-def test_restic_files_helpers_use_ops_defaults(backend_only: ProjectConfig) -> None:
+def test_restic_files_helpers_use_ops_defaults(
+    local_defaults, backend_only: ProjectConfig) -> None:
     from catalpa_tooling.restic_files import restic_backup_mount_path, restic_backup_targets
 
     assert restic_backup_mount_path(config=backend_only) == "/backup/django_media"
