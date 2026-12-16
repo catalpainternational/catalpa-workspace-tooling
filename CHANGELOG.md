@@ -5,6 +5,20 @@
 Pending entries are one file each in [`changelog.d/`](changelog.d/README.md); `scripts/finalize-changelog.sh`
 assembles them into the next version's section at release.
 
+## 2.1.1
+
+- The hints `native reset-db` prints when a dump is missing, empty or fails to restore now say `uv run dk fetch db` instead of the deprecated `native fetch db`, and the `dk-stack` agent skill lists `dk fetch` among the fetches an agent must not run against a remote env. Projects get the skill text when they re-run `setup-agents` (#279).
+- `dk <env> zabbix --help` no longer names `/etc/indmo` or `zabbix-agent2.service`: those were fixed text that did not match a project's `ops.zabbix.unit_name` and `ops.config_dir`. The help now says "the configured Zabbix agent unit" (#332).
+- `dk <env> host create --dry-run` now looks for the droplet a real run would reuse: it says it would reuse it (with the image/size/region warning), plans DNS and `docker_host` against its IP instead of a placeholder, and without a doctl login a compose env's dry run still prints the plan and notes that the lookup could not be made (#355).
+- `dk <env> check` on a rendered compose env prints compose's own message and exits 1, not a Python traceback, when `docker compose config` refuses (for example a variable `credentials.yaml` lacks) (#356).
+- `dk <env> host create` on a quadlet env now refuses, before creating the volume, droplet or firewall, when `host provision` would refuse a secret (a credential empty or missing in `credentials.yaml`), with the same fix text. Keys dk makes itself later (the backups' write and read keys) are left out, so a new env with `backups:` still goes `host create`, `db configure stanza-create`, `host provision`. `--no-provision` and `--dry-run` only warn; `--dry-run` now reads `credentials.yaml` with sops, which may ask for a key. `dk <env> check` is unchanged (#357).
+- `dk <env> host create --no-dns` now replaces an IP `docker_host` that has a trailing `# comment` or trailing blanks (it skipped them silently while saying it followed the new IP), keeps CRLF line endings, says when it left `docker_host` alone and why, and suggests the droplet IP rather than the unresolvable `<env>.<zone>` name when `docker_host` is missing; `docs/FCOS.md` explains the placeholder IP a first-time env starts with (#358).
+- `dk <env> host provision` (and any other ssh step) that fails with exit 255 and no ssh output now says ssh printed nothing and that this usually means a dropped connection (the host rebooting, the network); a failed image pull adds that re-running is safe. Before, the message ended at the colon (#360).
+- `dk <env> host create` wording: the `--no` ambiguity error no longer lists the hidden `--no-wait`; the
+  notes about names outside DigitalOcean DNS say "skipping DigitalOcean DNS check" (the public DNS check
+  still runs); a dry run no longer ends with "DNS sync complete"; and the dry-run firewall plan is one rule
+  per line instead of one very long line (#362)
+
 ## 2.1.0
 
 The first release after 2.0.0, from a hand-test of everything merged since on real compose and Fedora CoreOS hosts.

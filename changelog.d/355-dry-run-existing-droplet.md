@@ -1,1 +1,0 @@
-- `dk <env> host create --dry-run` now looks for the droplet a real run would reuse: it says it would reuse it (with the image/size/region warning), plans DNS and `docker_host` against its IP instead of a placeholder, and without a doctl login a compose env's dry run still prints the plan and notes that the lookup could not be made (#355).
