@@ -14,7 +14,6 @@ from catalpa_tooling.dev_lan_access import (
 )
 from catalpa_tooling.local_proxy import (
     local_proxy_data_dir,
-    proxy_caddyfile_mount_is_stale,
     proxy_caddyfile_mount_problem,
     proxy_container_id,
 )
@@ -31,10 +30,6 @@ def export_proxy_ca_to_data_dir(*, dry_run: bool = False) -> Path | None:
             file=sys.stderr,
         )
         return None
-    if proxy_caddyfile_mount_is_stale():
-        # `docker cp` fails with an opaque "not a directory" error on such a container (#183).
-        print(f"Error: {proxy_caddyfile_mount_problem()}", file=sys.stderr)
-        return None
     dest = local_proxy_data_dir() / "ca-root.crt"
     if dry_run:
         print(f"dry-run: would copy CA from {cid} to {dest}", file=sys.stderr)
@@ -47,6 +42,12 @@ def export_proxy_ca_to_data_dir(*, dry_run: bool = False) -> Path | None:
     )
     if result.returncode != 0:
         print("Failed to export local dev CA from the proxy container.", file=sys.stderr)
+        # Only now look at the mount: a working proxy must never be blocked by a check that may
+        # be wrong (host-path lookup on engines with VM-side paths). On failure it explains the
+        # opaque "not a directory" error (#183). Asked once, so it can't print "None".
+        problem = proxy_caddyfile_mount_problem()
+        if problem:
+            print(f"Error: {problem}", file=sys.stderr)
         return None
     return dest
 

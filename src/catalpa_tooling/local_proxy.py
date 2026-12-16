@@ -603,18 +603,22 @@ def expected_caddyfile_coupling() -> dict[str, str]:
 
 
 def proxy_caddyfile_mount_problem() -> str | None:
-    """Vanished-mount fault on the *existing* proxy, as plain words, or ``None``.
+    """Missing-mount fault on the *existing* proxy, as plain words, or ``None``.
 
-    The proxy still serves (it holds its mount) but cannot be restarted or copied from (#183).
-    A container with no inspectable mount counts as fine.
+    The proxy still serves (it holds its mount) but cannot be restarted (#183). "Missing" means
+    the source is absent or not a regular file: Docker creates a root-owned *directory* at a
+    missing bind source, which then fails the same way. The path is checked on this host, which
+    is unverified for engines that report a VM-side path (Docker Desktop with WSL). A container
+    with no inspectable mount counts as fine.
     """
     source = proxy_caddyfile_mount_source()
     if source is None or Path(source).is_file():
         return None
     return (
-        f"The running {LOCAL_PROXY_CONTAINER!r} bind-mounts a Caddyfile that no longer exists "
-        f"({source}), probably from a project venv that was rebuilt or removed. It keeps "
-        "serving, but it cannot be restarted or recreated until this is fixed. "
+        f"The running {LOCAL_PROXY_CONTAINER!r} bind-mounts a Caddyfile that is missing or is "
+        f"not a file ({source}), probably from a project venv that was rebuilt or removed. It "
+        "keeps serving, but it cannot be restarted until this is fixed. If a directory has "
+        "appeared at that path, remove it by hand. "
         + proxy_mount_recovery_text()
     )
 
@@ -622,7 +626,7 @@ def proxy_caddyfile_mount_problem() -> str | None:
 def proxy_caddyfile_mismatch_note() -> str | None:
     """One line when the live mount file differs from the bundled one, else ``None``.
 
-    Only for `dk proxy up` / `ca` / `status`: printing it on every compose ``up`` would nag each
+    Only for `dk proxy up` / `status`: printing it on every compose ``up`` would nag each
     project whose tooling differs from the one that made the proxy, the churn #66 avoided.
     Says whether the difference touches what the Python side relies on (#70).
     """
@@ -641,14 +645,16 @@ def proxy_caddyfile_mismatch_note() -> str | None:
     broken = [k for k, v in expected.items() if got.get(k) != v]
     if broken:
         return (
-            f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses an older bootstrap Caddyfile "
-            f"({source}) whose {', '.join(broken)} differ from what dk expects, so CA trust "
-            "or the admin API may misbehave. Run `dk proxy down` then `dk proxy up` (this "
-            "drops the routes of all local projects)."
+            f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a Caddyfile ({source}) whose "
+            f"{', '.join(broken)} differ from what this dk expects, so CA trust or the admin API "
+            "may misbehave. If you see that, `dk proxy down` then `dk proxy up` recreates it "
+            "(this drops the routes of every local project; do not do it for a proxy you built "
+            "by hand from docs/PODMAN.md)."
         )
     return (
         f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a different bootstrap Caddyfile "
-        f"({source}); the differences do not affect routing or CA trust, so no action is needed."
+        f"({source}). The CA name, admin bind and CA download path match what this dk expects, "
+        "so nothing needs doing."
     )
 
 

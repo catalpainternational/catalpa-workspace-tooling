@@ -108,10 +108,12 @@ same way dk would but without `-p 80:80 -p 443:443`:
 
 ```bash
 docker rm -f catalpa-local-proxy
-# dk copies the bundled Caddyfile to Caddyfile.<hash> in this folder when it starts the proxy;
-# use the newest copy. If there is none yet, copy catalpa_tooling/local_proxy/Caddyfile from
-# your install into the folder first.
-CADDYFILE="$(ls -t "$HOME/.config/catalpa/local-proxy"/Caddyfile.* | head -1)"
+# Run this from the project whose dk you use. It copies that install's bootstrap Caddyfile
+# into the proxy's data folder; don't pick a "Caddyfile.<hash>" there by date, and don't run
+# `dk proxy up` first (it would start a proxy that binds 80 and 443).
+mkdir -p "$HOME/.config/catalpa/local-proxy"
+CADDYFILE="$HOME/.config/catalpa/local-proxy/Caddyfile.manual"
+cp "$(uv run python -c 'from catalpa_tooling.local_proxy_assets import local_proxy_caddyfile_path as p; print(p())')" "$CADDYFILE"
 docker network create catalpa-local-proxy-net 2>/dev/null || true
 docker run -d --name catalpa-local-proxy \
   --security-opt label=disable \
