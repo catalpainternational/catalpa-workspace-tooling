@@ -16,7 +16,8 @@ def script_process_env(config: ProjectConfig) -> dict[str, str]:
     """Environment variables for ``scripts/*.sh`` and shared deploy helpers."""
     env = os.environ.copy()
     env["CATALPA_REPO_ROOT"] = str(config.repo_root)
-    env["CATALPA_FRONTEND_DIR"] = str(config.frontend_dir.relative_to(config.repo_root))
+    if config.has_frontend:
+        env["CATALPA_FRONTEND_DIR"] = str(config.frontend_dir.relative_to(config.repo_root))
     if config.native.fetch.ssh_host:
         env["FETCH_DB_SSH_HOST"] = config.native.fetch.ssh_host
     elif config.native.fetch_metabase_db.ssh_host:

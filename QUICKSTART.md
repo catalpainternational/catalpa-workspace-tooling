@@ -95,7 +95,7 @@ Local-only envs (`dev`, `full`, or names starting with `local_`) can omit creden
 
 ## 3. Write `tooling.yaml`
 
-Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) or a production consumer (ambulancia, JID, catalpa-site). Required top-level keys: `project` and `paths`. `stack:`, `ops:` and `paths.deploy` are needed only by the commands that use them; a project that leaves one out can still run `dk cut-release`, `tests compliance`, `scripts` and the shell setup commands.
+Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) or a production consumer (ambulancia, JID, catalpa-site). Required top-level keys: `project` and `paths`. `stack:`, `ops:` and `paths.deploy` are needed only by the commands that use them; `stack.healthcheck` is needed only by `dk tests smoke`, and `paths.frontend` only by the frontend commands (`native frontend`, `tests frontend`, `tests smoke`, the frontend build in `tests ci`, JS compliance). A backend-only project can leave all of these out and still run `dk dev compose config` and `up`; a command that needs a missing one fails naming it. A project that leaves one out can still run `dk cut-release`, `tests compliance`, `scripts` and the shell setup commands.
 
 **Absent vs empty.** A section that is missing, or written as a bare `ops:` with nothing under it, means *not adopted*: commands that need it fail and name the section. `ops: {}`, or any mapping, means *adopted*: every key below that has a default takes it.
 
@@ -106,7 +106,7 @@ Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_
 | `project.name`                                 | Slug for droplet names (`{name}-{env}`) and default localdev hostnames. | Prefer hyphens; underscores become hyphens on DigitalOcean. |
 | `project.root_marker`                          | File that must exist at repo root (usually `pyproject.toml`).           |                                                             |
 | `paths.backend`                                | Django project dir for `native manage` / `runserver`.                   |                                                             |
-| `paths.frontend`                               | Frontend dir for `native frontend` and smoke tests.                     | Bero stacks use `bero`.                                     |
+| `paths.frontend`                               | Frontend dir for `native frontend` and smoke tests. Optional: leave it out for a backend-only project. | Bero stacks use `bero`.                                     |
 | `paths.scripts`                                | One directory or an **ordered list** (earlier wins on name clash).      |                                                             |
 | `paths.env_local`                              | Host env file for `native` (not `dk`).                                  |                                                             |
 | `paths.email_backend_dir`                      | Default `EMAIL_BACKEND_FOLDER` for host Django.                         |                                                             |

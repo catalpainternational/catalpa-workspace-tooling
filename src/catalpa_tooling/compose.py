@@ -185,6 +185,13 @@ def _is_web_service_healthy(
 ) -> bool:
     """Return True if the configured web service healthcheck URL responds."""
     hc = config.stack.healthcheck
+    if hc is None:
+        from catalpa_tooling.config import ProjectConfigError
+
+        raise ProjectConfigError(
+            "tooling.yaml has no `stack.healthcheck` (a `url:` and optional `service:`), which "
+            "`dk tests smoke` needs to wait for the web service. Add it to run smoke tests."
+        )
     host_header = _healthcheck_host_header(
         env_add, origin_env_keys=config.stack.origin_env_keys
     )

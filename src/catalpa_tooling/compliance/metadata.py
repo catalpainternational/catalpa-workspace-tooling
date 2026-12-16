@@ -58,12 +58,15 @@ def check_metadata(config: ProjectConfig, compliance: ComplianceConfig) -> list[
                 )
             )
 
-    frontend = config.frontend_dir
-    for candidate, reader in (
-        (frontend / "package.json", _read_json_license),
-        (frontend / "pyproject.toml", _read_pyproject_license),
-        (config.repo_root / "pyproject.toml", _read_pyproject_license),
-    ):
+    candidates = [(config.repo_root / "pyproject.toml", _read_pyproject_license)]
+    if config.has_frontend:
+        frontend = config.frontend_dir
+        candidates = [
+            (frontend / "package.json", _read_json_license),
+            (frontend / "pyproject.toml", _read_pyproject_license),
+            *candidates,
+        ]
+    for candidate, reader in candidates:
         if not candidate.is_file():
             continue
         declared = reader(candidate)
