@@ -52,9 +52,8 @@ def test_loads_without_frontend_healthcheck_or_ops(backend_only: ProjectConfig) 
 
 
 def test_frontend_primary_names_the_key_instead_of_index_error(backend_only: ProjectConfig) -> None:
-    for attr in ("frontend_dir",):
-        with pytest.raises(ProjectConfigError, match=r"`paths\.frontend`"):
-            getattr(backend_only, attr)
+    with pytest.raises(ProjectConfigError, match=r"`paths\.frontend`"):
+        _ = backend_only.frontend_dir
     with pytest.raises(ProjectConfigError, match=r"`paths\.frontend`"):
         _ = backend_only.paths.frontend_primary
 
@@ -91,7 +90,7 @@ def test_compliance_block_without_frontend_loads(tmp_path: Path) -> None:
 def test_healthcheck_wait_names_the_key(backend_only: ProjectConfig) -> None:
     from catalpa_tooling.compose import _is_web_service_healthy
 
-    with pytest.raises(ProjectConfigError, match=r"`stack\.healthcheck`.*dk tests smoke"):
+    with pytest.raises(ProjectConfigError, match=r"`stack\.healthcheck`.*dk tests guest"):
         _is_web_service_healthy("compose.yml", backend_only)
 
 
@@ -165,9 +164,9 @@ def test_tests_frontend_fails_naming_the_key(
 def test_tests_smoke_fails_naming_the_key(backend_only: ProjectConfig) -> None:
     from catalpa_tooling import smoke_cli
 
-    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests smoke"):
+    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests ci"):
         smoke_cli._run_pytest_smoke(backend_only, fe_url="http://x", extra_pytest=[])
-    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests smoke"):
+    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests ci"):
         smoke_cli._run_frontend_build(backend_only)
 
 
@@ -222,3 +221,118 @@ def test_fully_configured_project_is_unchanged(tmp_path: Path) -> None:
     assert sv.postgres_data_volume_name(env, config=config) == "p_pg_vol"
     assert sv.django_media_volume_name(env, config=config) == "p_media_vol"
     assert merge_backup_logging_env(config, None)["PGBR_RESTORE_LOG_LEVEL_CONSOLE"]
+
+
+# --- Readers the first round left uncovered ---
+
+
+def test_compliance_javascript_cwd_comes_from_the_first_frontend_or_stays_unset(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('name = "bo"\n', encoding="utf-8")
+    block = "compliance:\n  project_license: MIT\n  javascript: {}\n"
+    (tmp_path / "tooling.yaml").write_text(TOOLING + block, encoding="utf-8")
+    js = load_project_config(tmp_path).compliance.javascript
+    assert js is not None and js.cwd is None
+
+    (tmp_path / "tooling.yaml").write_text(
+        TOOLING.replace("  backend: backend\n", "  backend: backend\n  frontend: web\n") + block,
+        encoding="utf-8",
+    )
+    js = load_project_config(tmp_path).compliance.javascript
+    assert js is not None and js.cwd == "web"
+
+
+def test_compliance_metadata_check_runs_without_a_frontend(tmp_path: Path) -> None:
+    from catalpa_tooling.compliance.metadata import check_metadata
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "bo"\nlicense = "GPL-3.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "tooling.yaml").write_text(
+        TOOLING + "compliance:\n  project_license: MIT\n", encoding="utf-8"
+    )
+    config = load_project_config(tmp_path)
+    assert config.compliance is not None
+    codes = [v.code for v in check_metadata(config, config.compliance)]
+    assert "missing_license_file" not in codes  # no frontend LICENSE is demanded
+
+
+def test_media_storage_data_volume_key_defaults(backend_only: ProjectConfig) -> None:
+    from catalpa_tooling.media_storage import _data_volume_key
+
+    assert _data_volume_key(backend_only) == "django_media"
+
+
+def test_ensure_db_volumes_and_postgres_data_volume_need_no_ops(
+    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalpa_tooling import stack_volumes as sv
+
+    created: list[str] = []
+    monkeypatch.setattr(sv, "_ensure_volume", lambda name, *_a, **_k: created.append(name))
+    env = {"COMPOSE_PROJECT_NAME": "bo_dev"}
+    assert sv.ensure_db_compose_volumes(env, config=backend_only) == 0
+    assert "bo_dev_postgres_data" in created
+    created.clear()
+    assert sv.ensure_postgres_data_volume(env, config=backend_only) == 0
+    assert created == ["bo_dev_postgres_data"]
+
+
+def test_pgbackrest_volume_config_readers_on_the_up_path_need_no_ops(
+    backend_only: ProjectConfig,
+) -> None:
+    from catalpa_tooling.pgbackrest_volume_config import (
+        materialize_configs,
+        postgres_image_from_env,
+        postgres_pg1_path,
+    )
+
+    (backend_only.repo_root / "docker").mkdir(exist_ok=True)
+    (backend_only.repo_root / "docker" / "images.yaml").write_text(
+        "image_registry: ghcr.io/x/bo\n", encoding="utf-8"
+    )
+    assert postgres_image_from_env({}, config=backend_only) == "ghcr.io/x/bo/bo-postgres:latest"
+    assert postgres_pg1_path({}, config=backend_only).startswith("/var/lib/postgresql/")
+    assert materialize_configs({"COMPOSE_PROJECT_NAME": "p"}, dry_run=True, postgres_image="i", config=backend_only) == 0
+
+
+def test_backup_commands_still_raise_without_ops(backend_only: ProjectConfig) -> None:
+    from catalpa_tooling.pgbackrest_volume_config import _require_pgbackrest_ops
+
+    with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
+        _require_pgbackrest_ops(backend_only)
+
+
+# --- CLI level: `dk dev compose config` on a backend-only project (the issue's three errors) ---
+
+
+def test_dev_compose_config_through_the_env_handler(
+    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from catalpa_tooling import env_handlers
+
+    root = backend_only.repo_root
+    (root / "docker" / "envs" / "dev").mkdir(parents=True)
+    (root / "docker" / "images.yaml").write_text("image_registry: ghcr.io/x/bo\n", encoding="utf-8")
+    (root / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n",
+        encoding="utf-8",
+    )
+    runs: list[tuple] = []
+    monkeypatch.setattr(
+        env_handlers,
+        "_compose",
+        lambda _f, *args, **_k: runs.append(args) or type("R", (), {"returncode": 0})(),
+    )
+    ns = argparse.Namespace(
+        env_name="dev", env_command="compose", compose_argv=["config"], dry_run=False, tag=None, yes=False
+    )
+    monkeypatch.chdir(root)
+    rc = env_handlers.handle_env_command(ns, backend_only)
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert runs and runs[0][0] == "config"
+    for fragment in ("paths.frontend", "stack.healthcheck", "no `ops:` section"):
+        assert fragment not in err

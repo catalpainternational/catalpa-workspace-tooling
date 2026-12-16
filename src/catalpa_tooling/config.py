@@ -124,8 +124,9 @@ def _missing_frontend() -> ProjectConfigError:
     """Error for a command that needs ``paths.frontend`` in a backend-only project."""
     return ProjectConfigError(
         "tooling.yaml has no `paths.frontend`, which is required for the frontend commands "
-        "(dk native frontend, dk tests frontend, dk tests smoke, dk tests ci's frontend build, "
-        "and the JavaScript part of dk tests compliance). Add `paths.frontend: <dir>` to run them."
+        "(dk native frontend, dk tests frontend, dk tests ci's frontend build, dk tests guest / "
+        "functional, and dk tests compliance's JavaScript scan when compliance.javascript has no "
+        "`cwd`). Add `paths.frontend: <dir>` to run them."
     )
 
 

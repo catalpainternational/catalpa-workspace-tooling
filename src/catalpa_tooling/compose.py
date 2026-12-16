@@ -190,7 +190,8 @@ def _is_web_service_healthy(
 
         raise ProjectConfigError(
             "tooling.yaml has no `stack.healthcheck` (a `url:` and optional `service:`), which "
-            "`dk tests smoke` needs to wait for the web service. Add it to run smoke tests."
+            "`dk tests guest` and `dk tests functional` need to wait for the web service. "
+            "Add it to run them."
         )
     host_header = _healthcheck_host_header(
         env_add, origin_env_keys=config.stack.origin_env_keys

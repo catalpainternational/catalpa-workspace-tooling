@@ -13,7 +13,7 @@ from functools import lru_cache
 from typing import Literal
 
 from catalpa_tooling import pgbackrest_oneoff as oneoff
-from catalpa_tooling.config import DEFAULT_PGBR_PG1_PATH, ProjectConfig
+from catalpa_tooling.config import DEFAULT_PGBR_PG1_PATH, ProjectConfig, ops_or_default
 from catalpa_tooling.pgbackrest_oneoff import PgbackrestHelperMissing
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.stack_volumes import (
@@ -65,7 +65,7 @@ def postgres_pg1_path(env: dict[str, str], *, config: ProjectConfig | None = Non
     if explicit:
         return explicit
     if config is not None:
-        return config.ops.pgbackrest.pg1_path
+        return ops_or_default(config).pgbackrest.pg1_path
     return DEFAULT_PGBR_PG1_PATH
 
 
@@ -441,7 +441,7 @@ def _fallback_db_registry(config: ProjectConfig) -> str:
     """
     from catalpa_tooling.config import _missing_field
 
-    explicit = (config.ops.pgbackrest.default_registry or "").strip().rstrip("/")
+    explicit = (ops_or_default(config).pgbackrest.default_registry or "").strip().rstrip("/")
     if explicit:
         return explicit
     if config.has_deploy_paths:
@@ -1325,7 +1325,10 @@ def materialize_configs(
         return 0
 
     image = postgres_image if postgres_image is not None else postgres_image_from_env(env, config=config)
-    ops = _require_pgbackrest_ops(config)
+    # Local `up` (#327): a project with no `ops:` gets the defaults an empty `ops: {}` would give.
+    if config is None:
+        _require_pgbackrest_ops(config)  # raises: ProjectConfig is required
+    ops = ops_or_default(config).pgbackrest
     postgres_conf = ops.postgres_conf
     pgbackrest_conf = ops.pgbackrest_conf
 
