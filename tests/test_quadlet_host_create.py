@@ -3,6 +3,7 @@ shared by both runtimes. doctl, the render check, Butane and provisioning are fa
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 
 from catalpa_tooling.config import load_project_config
 from catalpa_tooling.deploy_do_link import cmd_env_host_create
+from catalpa_tooling.fcos.render import generated_dir
 from catalpa_tooling.fcos.settings import FcosConfigError, parse_fcos_settings
 from catalpa_tooling.storage_config import (
     StorageConfigError,
@@ -83,25 +85,36 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def do(monkeypatch: pytest.MonkeyPatch):
     """Records what would change on DigitalOcean and the host."""
-    state = {"droplet": None, "created": False, "volume": None, "calls": []}
+    state = {"droplet": None, "created": False, "volume": None, "calls": [], "lookups": []}
     calls = state["calls"]
 
     monkeypatch.setattr("catalpa_tooling.fcos.render.render_env", lambda config, env: object())
     monkeypatch.setattr("catalpa_tooling.fcos.cli._check", lambda *a, **k: 0)
+    # No real sops: every secret the render names has a value, unless a test changes state["creds"].
+    manifest = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
+    state["creds"] = {k: "x" for k in (manifest.get("secrets") or {}).values()}
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", lambda config, env: dict(state["creds"]))
     monkeypatch.setattr("catalpa_tooling.fcos.host.compile_ignition", lambda gen_dir: b'{"ignition":{}}')
-    monkeypatch.setattr("catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: None)
-    monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id", lambda *a, **k: "proj")
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_binary.ensure_doctl_available", lambda: state["lookups"].append("doctl") or None
+    )
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.resolve_project_id",
+        lambda *a, **k: state["lookups"].append("project") or "proj",
+    )
     from catalpa_tooling import doctl_projects
 
     real_dry_run_resolver = doctl_projects.resolve_project_id_dry_run
     state["real_project_resolver"] = False  # a test sets it to use the real dry-run resolver
 
     def dry_run_project(*a, **k):
+        state["lookups"].append("project")
         return real_dry_run_resolver(*a, **k) if state["real_project_resolver"] else "proj"
 
     monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id_dry_run", dry_run_project)
 
     def find_droplet(config, link, **k):
+        state["lookups"].append("droplet")
         if state["created"]:
             return {"id": 7, "name": link.droplet_name, "networks": {"v4": [{"type": "public", "ip_address": IP}]}}
         return state["droplet"]
@@ -110,7 +123,8 @@ def do(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("catalpa_tooling.deploy_do_link._orphan_droplet_message", lambda *a, **k: None)
     monkeypatch.setattr(
         "catalpa_tooling.doctl_block_storage.find_volume_by_name",
-        lambda name, **k: state["volume"] if state["volume"] and state["volume"]["name"] == name else None,
+        lambda name, **k: state["lookups"].append("volume")
+        or (state["volume"] if state["volume"] and state["volume"]["name"] == name else None),
     )
 
     def create_volume(name, size, region, **k):
@@ -176,6 +190,203 @@ def test_a_new_host_gets_a_new_volume_the_ignition_dns_and_provisioning(site, do
     assert k["user_data"] == '{"ignition":{}}' and k["volume_ids"] == ("vol-new",)
     assert k["image"] == "123456" and k["enable_monitoring"] is False and k["reuse_existing"] is False
     assert calls[-1] == ("provision", IP, False)
+
+
+def _first_secret_key() -> str:
+    manifest = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
+    return next(iter(manifest["secrets"].values()))
+
+
+FIX_TEXT = "Podman can't hold an empty secret"
+
+
+def test_an_empty_credential_is_refused_before_anything_is_created(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == []  # no volume, droplet, firewall, DNS or provision
+    assert do["lookups"] == []  # and no doctl lookup at all
+    err = capsys.readouterr().err
+    assert "host create:" in err and "not creating a host that `host provision` would then refuse" in err
+    assert FIX_TEXT in err and "x-dk-optional" in err
+
+
+def test_a_missing_credential_is_refused_the_same_way(site, do, capsys) -> None:
+    config, _ = site
+    del do["creds"][_first_secret_key()]
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == [] and do["lookups"] == []
+    assert "has no " in capsys.readouterr().err
+
+
+def test_the_refusal_is_the_text_provision_prints(site, do, capsys) -> None:
+    """Same function, so the two cannot drift: provision's problem text is inside create's."""
+    from catalpa_tooling.fcos import host as h
+
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    _v, problems = h.secret_values(h.load_committed(generated_dir(config, "staging")), do["creds"], None)
+    assert problems
+    assert cmd_env_host_create(config, "staging", []) == 1
+    err = capsys.readouterr().err
+    for problem in problems:
+        assert problem in err
+
+
+def test_the_same_env_with_a_value_proceeds(site, do) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 0
+    assert "create_droplet" in names(do["calls"])
+
+
+def test_no_provision_warns_but_does_not_refuse(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", ["--", "--no-provision"]) == 0
+    assert names(do["calls"])[-1] == "dns"
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "--no-provision: continuing" in err
+
+
+def test_dry_run_warns_and_still_exits_zero(site, do, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", ["--", "--dry-run"]) == 0
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "--dry-run: continuing" in err
+
+
+@pytest.fixture
+def unreadable(do, monkeypatch):
+    from catalpa_tooling.sops_credentials import SopsNotFoundError
+
+    def boom(config, env):
+        raise SopsNotFoundError(SENTINEL)
+
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", boom)
+
+
+def test_unreadable_credentials_refuse_a_real_run_before_anything(site, do, unreadable, capsys) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == [] and do["lookups"] == []
+    assert "sops is not installed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--no-provision", "--dry-run"])
+def test_unreadable_credentials_only_note_with_no_provision_or_dry_run(site, do, unreadable, flag, capsys) -> None:
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", ["--", flag]) == 0
+    assert "sops is not installed" in capsys.readouterr().err
+
+
+@pytest.fixture
+def dk_made(do, monkeypatch):
+    """The committed render has the backups' own keys (dk makes them after `host provision`)."""
+    from catalpa_tooling.fcos import host as h
+
+    real = h.load_committed
+
+    def committed(gen_dir):
+        c = real(gen_dir)
+        c.manifest["secrets"]["pgbr_s3_write_key"] = "PGBR_S3_WRITE_KEY"
+        c.manifest["composed_secrets"] = {
+            "restic_aws": {"format": "aws-credentials", "from": {"access_key_id": "RESTIC_WRITE_KEY_ID",
+                                                                  "secret_access_key": "RESTIC_WRITE_SECRET"}}
+        }
+        return c
+
+    monkeypatch.setattr(h, "load_committed", committed)
+
+
+def test_keys_dk_makes_itself_are_a_note_not_a_refusal(site, do, dk_made, capsys) -> None:
+    """The documented new-env flow: `host create`, `stanza-create` makes the keys, `provision` again."""
+    config, _ = site
+    assert cmd_env_host_create(config, "staging", []) == 0
+    assert "create_droplet" in names(do["calls"]) and "provision" in names(do["calls"])
+    err = capsys.readouterr().err
+    assert "pgbr_s3_write_key" in err and "dk makes those itself" in err
+
+
+def test_an_empty_dk_made_key_is_the_same_as_a_missing_one(site, do, dk_made) -> None:
+    config, _ = site
+    do["creds"]["PGBR_S3_WRITE_KEY"] = ""
+    assert cmd_env_host_create(config, "staging", []) == 0
+
+
+def test_another_empty_key_is_still_refused_beside_dk_made_ones(site, do, dk_made, capsys) -> None:
+    config, _ = site
+    do["creds"][_first_secret_key()] = ""
+    assert cmd_env_host_create(config, "staging", []) == 1
+    assert do["calls"] == [] and do["lookups"] == []
+    err = capsys.readouterr().err
+    assert FIX_TEXT in err and "not creating a host that `host provision` would then refuse" in err
+
+
+SENTINEL = "SENTINEL-do-not-print-7f3a"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["refusal", "dk-made note", "--no-provision", "--dry-run"],
+)
+def test_no_credential_value_reaches_the_output(site, do, dk_made, capsys, case) -> None:
+    """Every credential holds a sentinel (a composed secret's inputs too); it is printed nowhere."""
+    config, _ = site
+    for key in list(do["creds"]):
+        do["creds"][key] = SENTINEL
+    do["creds"]["RESTIC_WRITE_KEY_ID"] = SENTINEL + "\nsecond line"  # composed: a line break is refused
+    do["creds"]["PGBR_S3_WRITE_KEY"] = SENTINEL
+    argv = {"refusal": [], "dk-made note": [], "--no-provision": ["--", "--no-provision"], "--dry-run": ["--", "--dry-run"]}[case]
+    if case == "dk-made note":
+        del do["creds"]["PGBR_S3_WRITE_KEY"]
+        do["creds"]["RESTIC_WRITE_KEY_ID"] = SENTINEL
+        do["creds"].pop("RESTIC_WRITE_SECRET", None)
+    elif case == "refusal":
+        do["creds"][_first_secret_key()] = ""
+    cmd_env_host_create(config, "staging", argv)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out + out.err
+    assert (out.out + out.err).strip(), "the case printed something"
+
+
+def test_a_composed_secret_is_judged_as_provision_judges_it(site, do, dk_made) -> None:
+    """A line break in a composed secret's input is refused by provision; the placeholder keeps that."""
+    from catalpa_tooling.fcos import host as h
+
+    config, _ = site
+    for key in ("RESTIC_WRITE_KEY_ID", "RESTIC_WRITE_SECRET", "PGBR_S3_WRITE_KEY"):
+        do["creds"][key] = "good"
+    c = h.load_committed(generated_dir(config, "staging"))
+    c.manifest["composed_secrets"] = {
+        "restic_aws": {"format": "aws-credentials", "from": {"access_key_id": "OTHER_ID", "secret_access_key": "OTHER_SECRET"}}
+    }
+    from catalpa_tooling.fcos.host_create import _redacted
+
+    for bad in ("a\nb", "  ", '"quoted"', ""):
+        creds = {"OTHER_ID": bad, "OTHER_SECRET": "ok"}
+        real = h.secret_values(c, creds, ["restic_aws"])[1]
+        assert bool(real) == bool(h.secret_values(c, _redacted(creds), ["restic_aws"])[1]) and real
+
+
+@pytest.mark.parametrize("argv", [[], ["--", "--no-provision"], ["--", "--dry-run"]])
+@pytest.mark.parametrize("kind", ["not-found", "command"])
+def test_sops_error_text_never_reaches_the_output(site, do, monkeypatch, capsys, argv, kind) -> None:
+    """A failed decrypt's message (sops's stderr, or its stdout when stderr is empty) is not printed."""
+    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError
+
+    def boom(config, env):
+        if kind == "not-found":
+            raise SopsNotFoundError(SENTINEL)
+        raise SopsCommandError(SENTINEL, returncode=128)
+
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", boom)
+    cmd_env_host_create(site[0], "staging", argv)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out + out.err
+    assert "sops" in out.err
+    if kind == "command":
+        assert "exit 128" in out.err
 
 
 def test_a_kept_volume_is_reused_and_no_start_is_passed_on(site, do, capsys) -> None:

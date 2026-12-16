@@ -196,6 +196,27 @@ def cmd_quadlet_host_create(
         return 1
     gen_dir = generated_dir(config, env_name)
     c = h.load_committed(gen_dir)
+    # Before anything is created: `host provision` refuses a secret Podman can't hold (empty or
+    # absent in credentials.yaml), and by then the droplet is paid for (#357). The same function,
+    # so the same refusals and the same fix text. Only problems are used; no value is printed.
+    refusal, made_note = _secrets_problem(config, env_name, c, label=label)
+    if made_note:
+        print(
+            f"{made_note}\n{label}: dk makes those itself after the host exists (see above); "
+            "`host provision` will name them again.",
+            file=sys.stderr,
+        )
+    if refusal:
+        if ns.no_provision or dry_run:
+            why = "--no-provision" if ns.no_provision else "--dry-run"
+            print(f"{refusal}\n{label}: {why}: continuing, but fix this before `host provision`.", file=sys.stderr)
+        else:
+            print(
+                f"{refusal}\n{label}: not creating a host that `host provision` would then refuse. "
+                "(--no-provision creates it without provisioning.)",
+                file=sys.stderr,
+            )
+            return 1
     try:
         ignition = h.compile_ignition(gen_dir).decode()
     except h.HostError as exc:
@@ -405,6 +426,74 @@ def cmd_quadlet_host_create(
         print(f"{label}: {exc}", file=sys.stderr)
         print(f"The droplet exists; `dk {env_name} host provision --host {ip}` finishes it.", file=sys.stderr)
         return 1
+
+
+def _redacted(creds: dict) -> dict:
+    """The credentials with every value replaced by a placeholder of the same *kind*, so no real
+    value can reach a message. ``secret_values`` only asks of a value: absent, a dict/list, empty,
+    and (for a composed secret, after stripping) whitespace-only, with a line break, or wrapped in
+    quotes. Each placeholder answers those the same way."""
+    out: dict = {}
+    for key, value in creds.items():
+        if value is None or isinstance(value, dict | list):
+            out[key] = {} if isinstance(value, dict) else [] if isinstance(value, list) else None
+            continue
+        text = str(value)
+        stripped = text.strip()
+        if text == "":
+            out[key] = ""
+        elif stripped == "":
+            out[key] = " "
+        elif "\r" in stripped or "\n" in stripped:
+            out[key] = "x\nx"
+        elif len(stripped) > 1 and stripped[0] == stripped[-1] and stripped[0] in "\"'":
+            out[key] = '"x"'
+        else:
+            out[key] = "x"
+    return out
+
+
+def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> tuple[str, str]:
+    """(refusal, note): what `host provision` would refuse about the secrets, as text ("" when
+    nothing), and what it would report but dk itself fixes later.
+
+    The same ``secret_values`` over the same credentials and committed render as `host provision`.
+    A secret whose key dk makes itself (``h._makes``: the backups' write/read keys, made by
+    `db configure stanza-create`, `files init`, `secrets read-key` after `host provision`) is
+    legitimately absent on a new env, so it is a note, not a refusal; empty counts as absent.
+    Unreadable credentials (no sops, no key) are reported the way provision would fail."""
+    from catalpa_tooling.fcos import host as h
+    from catalpa_tooling.fcos.cli import _credentials
+    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError
+
+    try:
+        creds = _credentials(config, env_name)
+    except SopsNotFoundError:
+        # Fixed text, never the exception's: sops's output must not reach a message.
+        return f"{label}: sops is not installed, and `host provision` needs it to read credentials.yaml", ""
+    except SopsCommandError as exc:
+        return (
+            f"{label}: sops could not decrypt credentials.yaml (exit {int(exc.returncode)}), which "
+            "`host provision` needs; run `sops -d` on it yourself to see why",
+            "",
+        )
+    creds = _redacted(creds)
+    made: list[str] = []
+    other: list[str] = []
+    composed = c.manifest.get("composed_secrets") or {}
+    keyed = {**(c.manifest.get("secrets") or {}), **(c.manifest.get("system_secrets") or {})}
+    keyed.update({name: "" for name in composed})
+    for name, key in keyed.items():
+        keys = list((composed[name].get("from") or {}).values()) if name in composed else [key]
+        (made if any(h._makes(str(k)) for k in keys) else other).append(name)
+
+    def problems(names: list[str]) -> str:
+        if not names:  # secret_values treats an empty list as "all"
+            return ""
+        _values, found = h.secret_values(c, creds, sorted(names))
+        return "\n".join(f"{label}: {p}" for p in found)
+
+    return problems(other), problems(made)
 
 
 def _restore_plan(c, *, fresh_data: bool, empty: bool) -> str:
