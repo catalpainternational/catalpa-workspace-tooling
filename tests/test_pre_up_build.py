@@ -160,6 +160,10 @@ def _drive_compose_up(
         env_handlers, "postgres_image_from_env", lambda *a, **k: "reg/db:x"
     )
     monkeypatch.setattr(env_handlers, "write_label_override", lambda *a, **k: None)
+    # Never start the machine's real catalpa-local-proxy: it fails when port 443 is taken.
+    monkeypatch.setattr(
+        env_handlers, "sync_local_proxy_for_compose_action", lambda *a, **k: 0
+    )
     monkeypatch.setattr(
         env_handlers, "local_proxy_extra_compose_files", lambda *a, **k: []
     )
