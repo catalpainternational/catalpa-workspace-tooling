@@ -336,3 +336,12 @@ def test_dev_compose_config_through_the_env_handler(
     assert runs and runs[0][0] == "config"
     for fragment in ("paths.frontend", "stack.healthcheck", "no `ops:` section"):
         assert fragment not in err
+
+
+def test_restic_files_helpers_use_ops_defaults(backend_only: ProjectConfig) -> None:
+    from catalpa_tooling.restic_files import restic_backup_mount_path, restic_backup_targets
+
+    assert restic_backup_mount_path(config=backend_only) == "/backup/django_media"
+    assert [t[0] for t in restic_backup_targets("p", config=backend_only)] == [
+        "django_media"
+    ]

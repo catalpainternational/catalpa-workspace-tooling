@@ -183,6 +183,18 @@ def _require_pgbackrest_conf_name(config: ProjectConfig | None) -> str:
     return _require_pgbackrest_ops(config).pgbackrest_conf
 
 
+def _local_pgbackrest_ops(config: ProjectConfig | None) -> PgbackrestOpsConfig:
+    """``ops.pgbackrest`` for the local ``up`` setup: the defaults when ``ops:`` is absent (#327)."""
+    from catalpa_tooling.config import ProjectConfigError
+
+    try:
+        return _require_pgbackrest_ops(config)
+    except ProjectConfigError:
+        if config is None:
+            raise
+        return ops_or_default(config).pgbackrest
+
+
 def _require_pgbackrest_ops(config: ProjectConfig | None) -> PgbackrestOpsConfig:
     if config is None:
         from catalpa_tooling.config import ProjectConfigError
@@ -1326,9 +1338,7 @@ def materialize_configs(
 
     image = postgres_image if postgres_image is not None else postgres_image_from_env(env, config=config)
     # Local `up` (#327): a project with no `ops:` gets the defaults an empty `ops: {}` would give.
-    if config is None:
-        _require_pgbackrest_ops(config)  # raises: ProjectConfig is required
-    ops = ops_or_default(config).pgbackrest
+    ops = _local_pgbackrest_ops(config)
     postgres_conf = ops.postgres_conf
     pgbackrest_conf = ops.pgbackrest_conf
 
