@@ -15,7 +15,7 @@ from catalpa_tooling.dev_lan_access import (
 from catalpa_tooling.local_proxy import (
     local_proxy_data_dir,
     proxy_caddyfile_mount_is_stale,
-    proxy_caddyfile_mount_warning,
+    proxy_caddyfile_mount_problem,
     proxy_container_id,
 )
 from catalpa_tooling.run_cmd import run as run_cmd
@@ -33,7 +33,7 @@ def export_proxy_ca_to_data_dir(*, dry_run: bool = False) -> Path | None:
         return None
     if proxy_caddyfile_mount_is_stale():
         # `docker cp` fails with an opaque "not a directory" error on such a container (#183).
-        print(f"Error: {proxy_caddyfile_mount_warning()}", file=sys.stderr)
+        print(f"Error: {proxy_caddyfile_mount_problem()}", file=sys.stderr)
         return None
     dest = local_proxy_data_dir() / "ca-root.crt"
     if dry_run:

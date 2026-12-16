@@ -31,7 +31,7 @@ def cmd_proxy(ns: argparse.Namespace) -> int:
         return rc
 
     if sub == "up":
-        return ensure_proxy_running(dry_run=dry_run)
+        return ensure_proxy_running(dry_run=dry_run, note_mismatch=True)
 
     if sub == "down":
         return stop_proxy(dry_run=dry_run)
@@ -56,7 +56,7 @@ def cmd_proxy(ns: argparse.Namespace) -> int:
 
     if sub == "ca":
         if not dry_run:
-            rc = ensure_proxy_running(dry_run=False)
+            rc = ensure_proxy_running(dry_run=False, note_mismatch=True)
             if rc != 0:
                 return rc
             if not wait_for_proxy_admin():

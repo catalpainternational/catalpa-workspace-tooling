@@ -1010,11 +1010,66 @@ def test_healthy_old_container_with_live_venv_mount_is_not_recreated(monkeypatch
     """Upgrade case (#183 Q2): an old, unlabelled proxy with a live but different venv file."""
     old = tmp_path / "old-venv" / "Caddyfile"
     old.parent.mkdir(parents=True)
-    old.write_text("# older bootstrap\n", encoding="utf-8")
+    old.write_text(local_proxy_caddyfile_path().read_text(encoding="utf-8") + "# older\n", encoding="utf-8")
     calls, _ = _running_proxy(monkeypatch, tmp_path, mount_source=str(old))
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", local_proxy_caddyfile_path)
     assert local_proxy.ensure_proxy_running() == 0
     assert not any(c[:2] in (["docker", "rm"], ["docker", "run"], ["docker", "stop"]) for c in calls)
-    assert "different bootstrap Caddyfile" in capsys.readouterr().err
+    # A compose `up` stays quiet about a content difference (#66 churn) ...
+    assert capsys.readouterr().err == ""
+    # ... `dk proxy up` says it, and that it does not matter.
+    assert local_proxy.ensure_proxy_running(note_mismatch=True) == 0
+    err = capsys.readouterr().err
+    assert "different bootstrap Caddyfile" in err and "no action is needed" in err
+
+
+def test_mismatch_note_names_a_difference_in_what_python_relies_on(monkeypatch, tmp_path, capsys):
+    shipped = local_proxy_caddyfile_path().read_text(encoding="utf-8")
+    old = tmp_path / "old" / "Caddyfile"
+    old.parent.mkdir()
+    old.write_text(
+        shipped.replace("Catalpa Local Dev Root", "Old Root").replace("admin 0.0.0.0:2019", "admin 127.0.0.1:2019"),
+        encoding="utf-8",
+    )
+    _running_proxy(monkeypatch, tmp_path, mount_source=str(old))
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", local_proxy_caddyfile_path)
+    note = local_proxy.proxy_caddyfile_mismatch_note()
+    assert "root_cn" in note and "admin bind" in note and "CA download path" not in note
+
+
+def test_mismatch_note_is_silent_for_identical_content(monkeypatch, tmp_path):
+    copy = tmp_path / "copy" / "Caddyfile"
+    copy.parent.mkdir()
+    copy.write_text(local_proxy_caddyfile_path().read_text(encoding="utf-8"), encoding="utf-8")
+    _running_proxy(monkeypatch, tmp_path, mount_source=str(copy))
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", local_proxy_caddyfile_path)
+    assert local_proxy.proxy_caddyfile_mismatch_note() is None
+
+
+def test_shipped_caddyfile_matches_what_the_python_side_relies_on():
+    """#70: root_cn, the admin bind and the CA download path are assumed by Python code."""
+    got = local_proxy._caddyfile_coupling(local_proxy_caddyfile_path().read_text(encoding="utf-8"))
+    assert got == local_proxy.expected_caddyfile_coupling()
+    assert got["admin bind"].endswith(":" + local_proxy.LOCAL_PROXY_ADMIN_URL.rsplit(":", 1)[1])
+
+
+def test_concurrent_installs_of_the_same_caddyfile_are_safe(monkeypatch, tmp_path):
+    import threading
+
+    monkeypatch.setattr(local_proxy, "local_proxy_data_dir", lambda: tmp_path / "ca")
+    src = tmp_path / "Caddyfile"
+    src.write_text("same\n" * 500, encoding="utf-8")
+    monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: src)
+    # Distinct temp names per writer, as two processes would have (pid differs).
+    counter = iter(range(1000))
+    monkeypatch.setattr(local_proxy.os, "getpid", lambda: next(counter))
+    results: list[Path] = []
+    threads = [threading.Thread(target=lambda: results.append(local_proxy.install_bundled_caddyfile())) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(set(results)) == 1
+    assert results[0].read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
+    assert [p.name for p in (tmp_path / "ca").iterdir()] == [results[0].name], "no temp files left"
 
 
 def test_export_proxy_ca_checks_mount_before_docker_cp(monkeypatch, tmp_path, capsys):
@@ -1023,7 +1078,7 @@ def test_export_proxy_ca_checks_mount_before_docker_cp(monkeypatch, tmp_path, ca
     calls: list[list[str]] = []
     monkeypatch.setattr(local_proxy_ca, "proxy_container_id", lambda: "abc123")
     monkeypatch.setattr(local_proxy_ca, "proxy_caddyfile_mount_is_stale", lambda: True)
-    monkeypatch.setattr(local_proxy_ca, "proxy_caddyfile_mount_warning", lambda: "mount gone; dk proxy down")
+    monkeypatch.setattr(local_proxy_ca, "proxy_caddyfile_mount_problem", lambda: "mount gone; dk proxy down")
     monkeypatch.setattr(local_proxy_ca, "local_proxy_data_dir", lambda: tmp_path / "ca")
     monkeypatch.setattr(local_proxy_ca, "run_cmd", lambda cmd, **k: calls.append(cmd))
     assert local_proxy_ca.export_proxy_ca_to_data_dir() is None
@@ -1077,4 +1132,5 @@ def test_install_bundled_caddyfile_falls_back_when_data_dir_unwritable(monkeypat
     bundled.write_text("x\n", encoding="utf-8")
     monkeypatch.setattr(local_proxy, "local_proxy_caddyfile_path", lambda: bundled)
     assert local_proxy.install_bundled_caddyfile() == bundled
-    assert "mounting the bundled one" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "mounting the bundled one" in err and str(blocker) in err and "venv" in err

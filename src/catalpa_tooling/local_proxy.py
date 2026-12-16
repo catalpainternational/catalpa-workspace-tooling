@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from catalpa_tooling.config import ProjectConfig
 
 from catalpa_tooling.dev_lan_access import (
+    LOCAL_PROXY_CA_HTTP_PATH,
     detect_dev_lan_ipv4,
     ip_to_dns_label,
     lan_access_enabled,
@@ -538,27 +539,36 @@ def install_bundled_caddyfile() -> Path:
 
     The proxy is machine-wide, so what it mounts must not live in one checkout's venv, which
     gets rebuilt or removed (#183). The copy is named by content (``Caddyfile.<sha12>``) and is
-    only ever *created*, never overwritten: tooling versions with different Caddyfiles each get
+    only ever *created*, never rewritten: tooling versions with different Caddyfiles each get
     their own file instead of fighting over one, and a running container's single-file bind
     mount (which follows the inode) is never changed under it. Old copies are tiny and left.
 
-    If the data dir cannot be written, falls back to the bundled path, as before this change.
+    Two ``dk`` processes may install the same hash at once. Each writes its own temp file
+    (named by pid) and renames it onto the same target: both hold identical bytes, rename is
+    atomic, and a reader sees either no file or a complete one, never a partial write.
+
+    If the data dir cannot be written, falls back to the bundled path (the pre-#183 behaviour)
+    and says that this brings the vanished-venv problem back.
     """
     bundled = local_proxy_caddyfile_path()
+    data_dir = local_proxy_data_dir()
+    tmp = data_dir / f".Caddyfile.{os.getpid()}.tmp"
     try:
-        data_dir = local_proxy_data_dir()
         data_dir.mkdir(parents=True, exist_ok=True)
         target = data_dir / f"Caddyfile.{_file_sha12(bundled)}"
         if not target.is_file():
-            tmp = data_dir / f".Caddyfile.{os.getpid()}.tmp"
             shutil.copyfile(bundled, tmp)
             tmp.chmod(0o644)
             os.replace(tmp, target)
         return target
     except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
         print(
-            f"Could not copy the Caddyfile into {local_proxy_data_dir()} ({exc}); "
-            f"mounting the bundled one from {bundled} instead.",
+            f"Could not copy the Caddyfile into {data_dir} ({exc}); mounting the bundled one "
+            f"from {bundled} instead. That file lives in a project venv, so if that venv is "
+            "rebuilt or removed the proxy cannot be restarted (#183). Make the folder writable "
+            "to avoid this.",
             file=sys.stderr,
         )
         return bundled
@@ -572,36 +582,74 @@ def proxy_mount_recovery_text() -> str:
     )
 
 
-def proxy_caddyfile_mount_warning() -> str | None:
-    """Plain-words problem with the *existing* proxy's Caddyfile mount, or ``None`` if fine.
+def _caddyfile_coupling(text: str) -> dict[str, str]:
+    """Values in a Caddyfile that the Python side depends on (#70)."""
+    found: dict[str, str] = {}
+    if m := re.search(r'root_cn\s+"([^"(]*?)\s*(?:\(|")', text):
+        found["CA common name (root_cn)"] = m.group(1)
+    if m := re.search(r"^\s*admin\s+(\S+)", text, re.MULTILINE):
+        found["admin bind"] = m.group(1)
+    if m := re.search(r"handle_path\s+(\S+)", text):
+        found["CA download path"] = m.group(1)
+    return found
 
-    Vanished source: the proxy still serves (it holds its mount) but cannot be restarted or
-    copied from (#183). Live source with different content: an older or newer tooling's file;
-    only noted, because recreating would bounce a proxy shared by projects on other versions
-    (#66, #70). A container with no inspectable mount counts as fine.
+
+def expected_caddyfile_coupling() -> dict[str, str]:
+    return {
+        "CA common name (root_cn)": LOCAL_PROXY_CA_COMMON_NAME,
+        "admin bind": "0.0.0.0:" + LOCAL_PROXY_ADMIN_URL.rsplit(":", 1)[1],
+        "CA download path": LOCAL_PROXY_CA_HTTP_PATH,
+    }
+
+
+def proxy_caddyfile_mount_problem() -> str | None:
+    """Vanished-mount fault on the *existing* proxy, as plain words, or ``None``.
+
+    The proxy still serves (it holds its mount) but cannot be restarted or copied from (#183).
+    A container with no inspectable mount counts as fine.
     """
     source = proxy_caddyfile_mount_source()
-    if source is None:
+    if source is None or Path(source).is_file():
         return None
-    src = Path(source)
-    if not src.is_file():
-        return (
-            f"The running {LOCAL_PROXY_CONTAINER!r} bind-mounts a Caddyfile that no longer "
-            f"exists ({source}), probably from a project venv that was rebuilt or removed. It "
-            "keeps serving, but it cannot be restarted or recreated until this is fixed. "
-            + proxy_mount_recovery_text()
-        )
+    return (
+        f"The running {LOCAL_PROXY_CONTAINER!r} bind-mounts a Caddyfile that no longer exists "
+        f"({source}), probably from a project venv that was rebuilt or removed. It keeps "
+        "serving, but it cannot be restarted or recreated until this is fixed. "
+        + proxy_mount_recovery_text()
+    )
+
+
+def proxy_caddyfile_mismatch_note() -> str | None:
+    """One line when the live mount file differs from the bundled one, else ``None``.
+
+    Only for `dk proxy up` / `ca` / `status`: printing it on every compose ``up`` would nag each
+    project whose tooling differs from the one that made the proxy, the churn #66 avoided.
+    Says whether the difference touches what the Python side relies on (#70).
+    """
+    source = proxy_caddyfile_mount_source()
+    if source is None or not Path(source).is_file():
+        return None
     try:
-        differs = _file_sha12(src) != _file_sha12(local_proxy_caddyfile_path())
-    except OSError:
+        mounted = Path(source).read_text(encoding="utf-8")
+        bundled = local_proxy_caddyfile_path().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
-    if differs:
+    if mounted == bundled:
+        return None
+    expected = expected_caddyfile_coupling()
+    got = _caddyfile_coupling(mounted)
+    broken = [k for k, v in expected.items() if got.get(k) != v]
+    if broken:
         return (
-            f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a different bootstrap Caddyfile "
-            f"({source}) than this tooling ships. Routes still work. To pick up the shipped one, "
-            "run `dk proxy down` then `dk proxy up` (this drops routes of all local projects)."
+            f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses an older bootstrap Caddyfile "
+            f"({source}) whose {', '.join(broken)} differ from what dk expects, so CA trust "
+            "or the admin API may misbehave. Run `dk proxy down` then `dk proxy up` (this "
+            "drops the routes of all local projects)."
         )
-    return None
+    return (
+        f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a different bootstrap Caddyfile "
+        f"({source}); the differences do not affect routing or CA trust, so no action is needed."
+    )
 
 
 _LOCAL_DOCKER_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -736,8 +784,13 @@ def ensure_proxy_on_network(*, dry_run: bool = False) -> int:
     return connected.returncode
 
 
-def ensure_proxy_running(*, dry_run: bool = False) -> int:
-    """Start ``catalpa-local-proxy`` if it is not already running."""
+def ensure_proxy_running(*, dry_run: bool = False, note_mismatch: bool = False) -> int:
+    """Start ``catalpa-local-proxy`` if it is not already running.
+
+    For an already-running proxy, a vanished Caddyfile mount is printed every time (a real fault)
+    but never fails the call; ``note_mismatch`` also prints a content-difference note, which only
+    the ``dk proxy`` commands ask for.
+    """
     # Guarded here rather than only in `dk proxy`, because `dk <env> up` and `worktree up` reach
     # this too — and this is where the container gets recreated.
     rc = require_local_docker_endpoint(action="start the local dev proxy")
@@ -748,9 +801,12 @@ def ensure_proxy_running(*, dry_run: bool = False) -> int:
         return rc
 
     if proxy_container_id():
-        warning = proxy_caddyfile_mount_warning()
-        if warning:
-            print(f"dk proxy: {warning}", file=sys.stderr)
+        for line in (
+            proxy_caddyfile_mount_problem(),
+            proxy_caddyfile_mismatch_note() if note_mismatch else None,
+        ):
+            if line:
+                print(f"dk proxy: {line}", file=sys.stderr)
         return ensure_proxy_on_network(dry_run=dry_run)
 
     caddyfile = local_proxy_caddyfile_path()
@@ -1296,6 +1352,10 @@ def print_proxy_status(*, file: TextIO | None = None) -> None:
     out = sys.stderr if file is None else file
     for line in proxy_status_lines():
         print(line, file=out)
+    if proxy_container_id():
+        for note in (proxy_caddyfile_mount_problem(), proxy_caddyfile_mismatch_note()):
+            if note:
+                print(note, file=out)
 
 
 def local_proxy_public_url(info: dict[str, Any], config: ProjectConfig, env_name: str) -> str:
