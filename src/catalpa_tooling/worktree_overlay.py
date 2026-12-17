@@ -149,16 +149,60 @@ def derive_worktree_site_origin(
     return normalize_site_origin_entry(f"{project}-{env}-{label}.{base}")
 
 
-def worktree_origin_from_base(base_origin: str, slug: str) -> str:
-    """Insert ``-{slug}`` after the first label: ``getbero-dev.X`` -> ``getbero-dev-{slug}.X``."""
-    host = hostnames_from_origins([base_origin])[0]
-    first, dot, rest = host.partition(".")
-    return normalize_site_origin_entry(f"{first}-{dns_label_from_slug(slug)}{dot}{rest}")
+def worktree_origin_from_base(base_origin: str, slug: str) -> str | None:
+    """Insert ``-{slug}`` after the first label: ``getbero-dev.X`` -> ``getbero-dev-{slug}.X``.
+
+    Returns None (the caller warns and leaves the origin out) for a host with a port or an IP
+    address, which have no label to extend. Hostnames are lowercased. A label that would exceed
+    63 characters raises :class:`WorktreeOverlayError`. A label that already ends in ``-{slug}`` is
+    still suffixed: mapping it to itself would serve the main stack's own host.
+    """
+    host = hostnames_from_origins([base_origin])[0].lower().rstrip(".")
+    if ":" in host or re.fullmatch(r"[0-9.]+", host) or "." not in host:
+        return None
+    first, _, rest = host.partition(".")
+    label = f"{first}-{dns_label_from_slug(slug)}"
+    if len(label) > 63:
+        raise WorktreeOverlayError(
+            f"worktree hostname label {label!r} is {len(label)} characters (DNS allows 63): "
+            f"use a shorter worktree slug or a shorter first label in site_origin {base_origin!r}"
+        )
+    return normalize_site_origin_entry(f"{label}.{rest}")
 
 
-def extra_worktree_origins(info: dict[str, Any], *, slug: str) -> list[str]:
-    """Worktree origins for every base origin after the first (the primary is the overlay's own)."""
-    return [worktree_origin_from_base(o, slug) for o in parse_site_origins_from_info(info)[1:]]
+def extra_worktree_origins(
+    info: dict[str, Any], *, slug: str, primary: str
+) -> list[str]:
+    """Worktree origins for a multi-origin base env, other than ``primary``.
+
+    ``primary`` is derived from the project and env, not from the list, so it stands for the base
+    origin that maps to it; every other base origin gets its own. With one base origin (or none)
+    the result is empty and ``primary`` is the whole answer, as before #133. When no base origin
+    maps to ``primary``, it is an additional origin and all of them are mapped.
+    """
+    try:
+        bases = parse_site_origins_from_info(info)
+    except ValueError as exc:
+        raise WorktreeOverlayError(f"invalid site_origin in info.yaml: {exc}") from exc
+    if len(bases) <= 1:
+        return []
+    taken = {hostnames_from_origins([primary])[0].lower()}
+    out: list[str] = []
+    for base in bases:
+        mapped = worktree_origin_from_base(base, slug)
+        if mapped is None:
+            print(
+                f"worktree overlay: leaving {base!r} out of the worktree's origins "
+                f"(a port or IP address has no label to extend)",
+                file=sys.stderr,
+            )
+            continue
+        host = hostnames_from_origins([mapped])[0]
+        if host in taken:
+            continue
+        taken.add(host)
+        out.append(mapped)
+    return out
 
 
 def build_worktree_overlay(
@@ -179,7 +223,7 @@ def build_worktree_overlay(
     clean = sanitize_worktree_slug(slug)
     env = (base_env or DEFAULT_BASE_ENV).strip().lower() or DEFAULT_BASE_ENV
     primary = derive_worktree_site_origin(config, base_env=env, slug=clean)
-    extras = extra_worktree_origins(base_info, slug=clean) if base_info else []
+    extras = extra_worktree_origins(base_info, slug=clean, primary=primary) if base_info else []
     return WorktreeOverlay(
         version=WORKTREE_MARKER_VERSION,
         slug=clean,
@@ -288,7 +332,7 @@ def apply_worktree_overlay_to_info(
         return None
 
     out = copy.deepcopy(info)
-    extras = extra_worktree_origins(info, slug=overlay.slug)
+    extras = extra_worktree_origins(info, slug=overlay.slug, primary=overlay.site_origin)
     # One origin stays a plain string, exactly as before #133.
     out["site_origin"] = [overlay.site_origin, *extras] if extras else overlay.site_origin
     if "domain" in out:
@@ -322,7 +366,11 @@ def force_worktree_origin_env(
 
     primary = overlay.site_origin
     # ``info`` is the remapped info: its site_origin list is [primary, *extra worktree origins].
-    site_origins = [o for o in parse_site_origins_from_info(info) if o != primary]
+    site_origins = [
+        o
+        for o in parse_site_origins_from_info(info)
+        if hostnames_from_origins([o])[0].lower() != hostnames_from_origins([primary])[0].lower()
+    ]
     origins = [primary, *site_origins]
     roles = local_proxy_role_names(info)
     for role in roles:

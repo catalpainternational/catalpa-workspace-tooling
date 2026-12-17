@@ -123,7 +123,11 @@ def apply_worktree_overlay_for_env(
         return False, info, None, False
     if overlay is None:
         return True, info, None, False
-    remapped = apply_worktree_overlay_to_info(info, overlay, env_name=env_name)
+    try:
+        remapped = apply_worktree_overlay_to_info(info, overlay, env_name=env_name)
+    except WorktreeOverlayError as exc:
+        print(f"worktree overlay: {exc}", file=sys.stderr)
+        return False, info, None, False
     if remapped is None:
         return True, info, overlay, False
     print(

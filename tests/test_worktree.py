@@ -2785,3 +2785,95 @@ def test_context_lists_every_worktree_origin(tmp_path: Path, isolated_tooling: N
     for label in ("minimal", "other", "third"):
         assert f"https://{label}-dev-demo.localdev.temp.build" in origins
     assert not any(o.endswith("-dev.localdev.temp.build") for o in origins)
+
+
+def _slugged(origins: list[str], slug: str = "demo", primary_base: str = "minimal-dev") -> list[str]:
+    from catalpa_tooling.worktree_overlay import WorktreeOverlay, extra_worktree_origins
+
+    primary = f"https://{primary_base}-{slug}.localdev.temp.build"
+    ov = WorktreeOverlay(1, slug, "dev", "p", primary)
+    return [primary, *extra_worktree_origins({"site_origin": origins}, slug=slug, primary=ov.site_origin)]
+
+
+def test_primary_not_first_in_base_list() -> None:
+    # The derived primary stands for ``minimal-dev``, wherever it sits in the list.
+    got = _slugged(["https://other-dev.localdev.temp.build", "https://minimal-dev.localdev.temp.build"])
+    assert got == [
+        "https://minimal-dev-demo.localdev.temp.build",
+        "https://other-dev-demo.localdev.temp.build",
+    ]
+
+
+def test_base_origin_already_ending_in_slug_is_still_suffixed() -> None:
+    # Mapping it to itself would serve the main stack's own host.
+    got = _slugged(["https://minimal-dev.localdev.temp.build", "https://minimal-dev-demo.localdev.temp.build"])
+    assert got[1] == "https://minimal-dev-demo-demo.localdev.temp.build"
+
+
+def test_duplicate_and_empty_and_two_domains() -> None:
+    assert _slugged(["https://a-dev.x.test", "https://A-dev.x.test"], primary_base="minimal-dev") == [
+        "https://minimal-dev-demo.localdev.temp.build",
+        "https://a-dev-demo.x.test",
+    ]
+    assert _slugged([]) == ["https://minimal-dev-demo.localdev.temp.build"]
+    two = _slugged(["https://minimal-dev.localdev.temp.build", "https://b-dev.other.test"])
+    assert two[1] == "https://b-dev-demo.other.test"
+
+
+def test_ports_and_ips_are_left_out_with_a_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    got = _slugged(
+        ["https://minimal-dev.localdev.temp.build", "https://localhost:8000", "https://127.0.0.1"]
+    )
+    assert got == ["https://minimal-dev-demo.localdev.temp.build"]
+    assert capsys.readouterr().err.count("leaving") == 2
+
+
+def test_overlong_label_and_malformed_origin_raise_overlay_error() -> None:
+    from catalpa_tooling.worktree_overlay import WorktreeOverlay, extra_worktree_origins
+
+    ov = WorktreeOverlay(1, "demo", "dev", "p", "https://minimal-dev-demo.localdev.temp.build")
+    long_label = "x" * 60
+    with pytest.raises(WorktreeOverlayError, match="63"):
+        extra_worktree_origins(
+            {"site_origin": ["https://minimal-dev.localdev.temp.build", f"https://{long_label}.test"]},
+            slug="demo",
+            primary=ov.site_origin,
+        )
+    with pytest.raises(WorktreeOverlayError, match="site_origin"):
+        extra_worktree_origins({"site_origin": {"not": "a list"}}, slug="demo", primary=ov.site_origin)
+
+
+def test_info_env_pins_are_replaced_in_multi_origin_worktree(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    write_minimal_tooling_tree(tmp_path)
+    info = _write_multi_site_dev(tmp_path, _MULTI)
+    info["env"]["caddy_site_address"] = "http://minimal-dev.localdev.temp.build, http://other-dev.localdev.temp.build"
+    info["env"]["django_extra_origins"] = "https://other-dev.localdev.temp.build"
+    config = load_project_config(tmp_path)
+    ov = build_worktree_overlay(config, slug="demo", base_info=info)
+    remapped = apply_worktree_overlay_to_info(info, ov, env_name="dev")
+    assert remapped is not None
+    assert "caddy_site_address" not in remapped["env"]
+    env_add: dict[str, str] = {"CADDY_SITE_ADDRESS": info["env"]["caddy_site_address"]}
+    force_worktree_origin_env(env_add, overlay=ov, info=remapped)
+    assert "-demo" in env_add["CADDY_SITE_ADDRESS"]
+    assert env_add["CADDY_SITE_ADDRESS"].count("http://") == 3
+
+
+def test_primary_not_first_end_to_end(tmp_path: Path, isolated_tooling: None) -> None:
+    """The reviewer's case: the project-derived host is listed second."""
+    write_minimal_tooling_tree(tmp_path)
+    info = _write_multi_site_dev(
+        tmp_path,
+        ["https://other-dev.localdev.temp.build", "https://minimal-dev.localdev.temp.build"],
+    )
+    config = load_project_config(tmp_path)
+    ov = build_worktree_overlay(config, slug="demo", base_info=info)
+    remapped = apply_worktree_overlay_to_info(info, ov, env_name="dev")
+    assert remapped is not None
+    assert sorted(remapped["site_origin"]) == [
+        "https://minimal-dev-demo.localdev.temp.build",
+        "https://other-dev-demo.localdev.temp.build",
+    ]
+    assert remapped["site_origin"][0] == ov.site_origin
