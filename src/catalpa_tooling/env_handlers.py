@@ -430,6 +430,83 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     return _handle_env_command(ns, config)
 
 
+# Under `--worktree`, an env other than the overlay's base env is not isolated (#105). These
+# only read the main checkout's stack and stay allowed; everything else that acts on a stack or
+# its data is refused. A `compose` subcommand not listed here is refused too.
+_WORKTREE_READ_ONLY_COMPOSE = frozenset({"config", "ps", "logs", "ls", "images", "version"})
+_WORKTREE_READ_ONLY_IMPLICIT = frozenset({"ps", "logs"})
+_WORKTREE_ACTING_ENV_COMMANDS = frozenset(
+    {
+        "compose",
+        "wipe",
+        "manage",
+        "restore",
+        "db",
+        "bkp_db",
+        "files",
+        "bkp_files",
+        "pull_media",
+        "ensure_volumes",
+        "storage",
+        "docker",
+        "trust-caddy-cert",
+    }
+)
+
+
+def _worktree_stack_action(ns: argparse.Namespace) -> tuple[str, bool] | None:
+    """``(description, read_only)`` for a command that touches the env's compose stack, else None.
+
+    None means the command is not about the stack (info, host, zabbix, render, ...) and is left alone.
+    """
+    env_command = getattr(ns, "env_command", None)
+    env = ns.env_name
+    if env_command is None:
+        args = list(getattr(ns, "implicit_compose_argv", None) or [])
+        if not args:
+            return f"`dk {env}` (up -d)", False
+        return f"`dk {env} {' '.join(args)}`", args[0] in _WORKTREE_READ_ONLY_IMPLICIT
+    if env_command == "compose":
+        args = list(getattr(ns, "compose_argv", None) or [])
+        typed = " ".join(args) or "up -d"
+        return f"`dk {env} compose {typed}`", bool(args) and args[0] in _WORKTREE_READ_ONLY_COMPOSE
+    if env_command in _WORKTREE_ACTING_ENV_COMMANDS:
+        return f"`dk {env} {env_command}`", False
+    return None
+
+
+def _refuse_worktree_other_env(
+    ns: argparse.Namespace, config: ProjectConfig, env_name: str, info: dict
+) -> int | None:
+    """Exit code 2 when ``--worktree`` points a stack command at an env the overlay doesn't isolate."""
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
+
+    try:
+        overlay = load_worktree_overlay(config.repo_root)
+    except WorktreeOverlayError:
+        return None  # reported by the deploy-context load that follows
+    if overlay is None or not worktree_env_mismatch(overlay, env_name, info):
+        return None
+    action = _worktree_stack_action(ns)
+    if action is None:
+        return None
+    what, read_only = action
+    if read_only:
+        print(
+            f"worktree {overlay.slug!r}: {what} reads the main checkout's {env_name!r} stack, "
+            f"not this worktree's (it isolates only {overlay.base_env!r}).",
+            file=sys.stderr,
+        )
+        return None
+    print(f"dk: {worktree_env_mismatch_message(overlay, env_name, what=what)}", file=sys.stderr)
+    return 2
+
+
 def _handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     env_name = resolve_deploy_env_name(config, ns.env_name)
     repo_root = config.repo_root
@@ -443,6 +520,10 @@ def _handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
     with open(info_path, encoding="utf-8") as f:
         info = yaml.safe_load(f) or {}
+
+    refused = _refuse_worktree_other_env(ns, config, env_name, info)
+    if refused is not None:
+        return refused
 
     env_command = getattr(ns, "env_command", None)
     dry_run = bool(getattr(ns, "dry_run", False))

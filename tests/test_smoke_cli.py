@@ -648,7 +648,8 @@ def test_run_smoke_refuses_other_env_inside_a_worktree(
     assert "'dev'" in err
     assert "--env full" in err
     assert "/main/checkout" in err
-    assert "#105" in err
+    assert "--base-env full" in err
+    assert "#105" not in err
 
 
 def test_run_frontend_build_host_fallback_requires_node_modules(

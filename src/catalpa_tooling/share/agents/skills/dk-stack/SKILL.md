@@ -120,7 +120,7 @@ uv run dk worktree remove <slug>         # stops the stack, keeps volumes; print
   worktree either. Check its `run-app` skill.
 - `tests ci`, `tests guest` and `tests functional` run inside a worktree
   against its own stack and origin (they refused there in 1.5.0–1.6.x). Only
-  the base env works: `--env full` in a worktree is refused (#105).
+  the base env works: `--env full` in a worktree is refused, as is any stack command for a non-base local env (`dk worktree create <name> --base-env full` makes a worktree for it).
 
 ## Management commands
 

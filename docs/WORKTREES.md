@@ -83,7 +83,19 @@ already exists, or for worktrees created before this was added. `base_ref` is om
 - Rewrites role / Caddy origins (`admin.*`, `stats.*`, etc.) from the new primary
 - **Does not** remap remote envs (`docker_host: ssh://…`)
 
-**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it (#105).
+### Other local envs in a worktree
+
+A worktree isolates **one** env, its `base_env` (default `dev`). `dk --worktree <slug> <env> ...` for any other
+*local* env would act on the main checkout's stack for that env, so `dk` refuses it (exit 2) instead of sharing:
+a bare `dk <env>`, `start`/`stop`/`restart`/`exec`, `wipe`, `manage`, `restore`/`db`/`bkp_db`/`files`/`bkp_files`,
+`pull_media`, `ensure_volumes`, `storage`, `docker`, `trust-caddy-cert`, and every `compose` subcommand except
+`config`, `ps`, `logs`, `ls`, `images` and `version`. That includes `--dry-run` of them. `ps`, `logs`, `info` and
+those `compose` subcommands still run, with a one-line note that they read the main checkout's stack. Remote envs
+(`docker_host: ssh://...`) are untouched. For an isolated `full`, make a worktree whose base env is `full`:
+`dk worktree create <name> --base-env full` (it needs its own branch; one base env per worktree). `create` refuses
+a `--base-env` with no `info.yaml` or with an `ssh://` `docker_host`.
+
+**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it. See [other envs](#other-local-envs-in-a-worktree).
 
 `dk full`, `staging`, `prod` are unchanged. Media is seeded between the two stacks' **media storages** — the named volume a Docker project serves from, or its host bind — so the copy reaches the stack rather than a host directory the stack never mounts.
 

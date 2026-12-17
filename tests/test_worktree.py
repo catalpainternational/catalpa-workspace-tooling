@@ -2890,3 +2890,139 @@ def test_primary_not_first_end_to_end(tmp_path: Path, isolated_tooling: None) ->
         "https://other-dev-demo.localdev.temp.build",
     ]
     assert remapped["site_origin"][0] == ov.site_origin
+
+
+# --- #105: a worktree refuses stack commands for a local env it does not isolate -----------------
+
+
+def _worktree_with_envs(tmp_path: Path) -> ProjectConfigT:
+    """A worktree whose base env is ``dev``, next to a local ``full`` and a remote ``staging``."""
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    base = yaml.safe_load((tmp_path / "docker" / "envs" / "dev" / "info.yaml").read_text())
+    for name, extra in (
+        ("full", {"env": {"compose_project_name": "app_local", "postgres_password": "x"}}),
+        ("staging", {"docker_host": "ssh://deploy@staging.example.test"}),
+    ):
+        info = {**base, **extra}
+        (tmp_path / "docker" / "envs" / name).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "docker" / "envs" / name / "info.yaml").write_text(yaml.safe_dump(info))
+    config = load_project_config(tmp_path)
+    write_worktree_overlay(
+        tmp_path,
+        build_worktree_overlay(
+            config, slug="demo", parent_repo_root=tmp_path, base_info=base
+        ),
+    )
+    return config
+
+
+def _env_ns(env: str, command: str | None = None, **kw: object):
+    import argparse
+
+    return argparse.Namespace(env_name=env, env_command=command, **kw)
+
+
+@pytest.mark.parametrize(
+    "ns_kwargs",
+    [
+        {},  # bare `dk full` (up -d)
+        {"implicit_compose_argv": ["restart"]},
+        {"implicit_compose_argv": ["exec", "web", "sh"]},
+        {"implicit_compose_argv": ["stop"]},
+        {"command": "compose", "compose_argv": ["up", "-d"]},
+        {"command": "compose", "compose_argv": ["down", "-v"]},
+        {"command": "compose", "compose_argv": []},  # defaults to `up -d`
+        {"command": "compose", "compose_argv": ["-f", "x.yml", "config"]},
+        {"command": "wipe"},
+        {"command": "manage"},
+        {"command": "restore"},
+        {"command": "db"},
+        {"command": "pull_media"},
+        {"command": "docker"},
+    ],
+)
+def test_worktree_refuses_stack_commands_for_a_non_base_local_env(
+    tmp_path: Path,
+    isolated_tooling: None,
+    capsys: pytest.CaptureFixture[str],
+    ns_kwargs: dict,
+) -> None:
+    from catalpa_tooling.env_handlers import handle_env_command
+
+    config = _worktree_with_envs(tmp_path)
+    kw = dict(ns_kwargs)
+    ns = _env_ns("full", kw.pop("command", None), dry_run=True, **kw)
+    assert handle_env_command(ns, config) == 2
+    err = capsys.readouterr().err
+    assert "isolates only its 'dev' stack" in err
+    assert "--base-env full" in err
+    assert "one base env" in err
+
+
+@pytest.mark.parametrize(
+    "ns_kwargs",
+    [
+        {"implicit_compose_argv": ["ps"]},
+        {"implicit_compose_argv": ["logs"]},
+        {"command": "compose", "compose_argv": ["config"]},
+        {"command": "compose", "compose_argv": ["ps", "-a"]},
+        {"command": "compose", "compose_argv": ["logs", "web"]},
+        {"command": "compose", "compose_argv": ["ls"]},
+        {"command": "compose", "compose_argv": ["images"]},
+        {"command": "compose", "compose_argv": ["version"]},
+        {"command": "info"},
+    ],
+)
+def test_worktree_read_only_commands_pass_the_check_with_a_note(
+    tmp_path: Path,
+    isolated_tooling: None,
+    capsys: pytest.CaptureFixture[str],
+    ns_kwargs: dict,
+) -> None:
+    from catalpa_tooling.env_handlers import _refuse_worktree_other_env
+
+    config = _worktree_with_envs(tmp_path)
+    kw = dict(ns_kwargs)
+    ns = _env_ns("full", kw.pop("command", None), **kw)
+    info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
+    assert _refuse_worktree_other_env(ns, config, "full", info) is None
+    err = capsys.readouterr().err
+    if ns.env_command != "info":
+        assert "reads the main checkout's 'full' stack" in err
+
+
+def test_worktree_check_ignores_the_base_env_remote_envs_and_main_checkout(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    from catalpa_tooling.env_handlers import _refuse_worktree_other_env
+
+    config = _worktree_with_envs(tmp_path)
+    acting = _env_ns("dev", "compose", compose_argv=["up", "-d"])
+    for env in ("dev", "staging"):
+        info = yaml.safe_load((tmp_path / "docker" / "envs" / env / "info.yaml").read_text())
+        ns = _env_ns(env, "compose", compose_argv=["up", "-d"])
+        assert _refuse_worktree_other_env(ns, config, env, info) is None
+    assert acting.env_name == "dev"
+    # No marker: the main checkout is never refused.
+    (tmp_path / ".catalpa-worktree.yaml").unlink()
+    info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
+    ns = _env_ns("full", "compose", compose_argv=["up", "-d"])
+    assert _refuse_worktree_other_env(ns, config, "full", info) is None
+
+
+def test_worktree_create_refuses_a_missing_or_remote_base_env(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    remote = {"compose_file": "compose.dev.yaml", "docker_host": "ssh://deploy@h.example.test"}
+    (tmp_path / "docker" / "envs" / "staging").mkdir(parents=True)
+    (tmp_path / "docker" / "envs" / "staging" / "info.yaml").write_text(yaml.safe_dump(remote))
+    git_init_commit(tmp_path)
+    config = load_project_config(tmp_path)
+    assert worktree_create(config, slug="x", base_env="nope", dry_run=True, seed=False) == 1
+    assert "no readable" in capsys.readouterr().err
+    assert worktree_create(config, slug="x", base_env="staging", dry_run=True, seed=False) == 1
+    assert "remote Docker host" in capsys.readouterr().err
+    assert worktree_create(config, slug="x", base_env="dev", dry_run=True, seed=False) == 0
