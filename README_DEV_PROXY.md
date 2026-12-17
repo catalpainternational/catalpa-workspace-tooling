@@ -93,12 +93,17 @@ worktree's alias follows its own origin (`myapp-dev-<slug>.localhost`). `dk <env
 
 How it works, and its limits:
 
-- Like the LAN routes, the alias route sends the **canonical** `Host` upstream, so the stack's Caddy and
-  Vite keep matching their own site addresses. The alias is added to `DOMAIN` as an `https://` origin so
-  Django accepts it as a host and a CSRF origin (the browser sends `Origin: https://…localhost` on a POST).
-- `SITE_ORIGIN` stays canonical. Anything the app builds from it, or from the `Host` it sees (absolute
-  links, redirects), points back at the canonical name, which the pane blocks. Cookies are per hostname,
-  so you sign in again on the alias.
+- Unlike the LAN routes, the alias route does **not** rewrite `Host`: the stack sees
+  `myapp-dev.localhost` as its Host, so a redirect or link Django builds from the request stays on a name
+  the pane allows. To make that work, `dk` appends the alias to the stack's own Caddy site lists
+  (`CADDY_SITE_ADDRESS`, `CADDY_DJANGO_SITE_ADDRESS`, `CADDY_METABASE_SITE_ADDRESS`,
+  `CADDY_DJANGO_SITE_HOSTS`, including values pinned in `info.yaml`) and to `DOMAIN` as an `https://`
+  origin (Django host and CSRF origin; the browser sends `Origin: https://…localhost` on a POST). The alias
+  is never put in `DJANGO_EXTRA_ORIGINS`, because the proxy would register that as a base route.
+- Still canonical: `SITE_ORIGIN`, `BERO_ORIGIN`, `WAGTAILADMIN_BASE_URL` and anything the app builds from
+  them (absolute links in API payloads, e-mails, Wagtail admin links). Those point at the blocked
+  `*.localdev.temp.build` name. Wagtail matches its `Site` on the Host it sees, so with an alias Host it
+  falls back to the default `Site` unless one exists for the alias.
 - Trust the proxy CA in the pane first (`dk proxy ca`).
 - Not verified yet with seeded data: login, Wagtail site matching, absolute links, WebAuthn (#335).
 

@@ -288,6 +288,15 @@ def build_proxy_lan_env(
 
 
 LOCALHOST_ALIAS_SUFFIX = "localhost"
+_DNS_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+# Stack-Caddy site lists that must also answer on the alias. The alias route does NOT rewrite Host,
+# so the stack sees the alias as its Host and each of these needs it next to the canonical name.
+_CADDY_ALIAS_KEYS = (
+    "CADDY_SITE_ADDRESS",
+    "CADDY_DJANGO_SITE_ADDRESS",
+    "CADDY_METABASE_SITE_ADDRESS",
+    "CADDY_DJANGO_SITE_HOSTS",
+)
 
 
 def localhost_alias_enabled(info: dict[str, Any]) -> bool:
@@ -308,7 +317,7 @@ def localhost_alias_for(site_host: str, *, config: "ProjectConfig | None" = None
     the host already is a ``localhost`` name (nothing to alias) or has no usable label.
     """
     host = site_host.strip().rstrip(".").lower()
-    if not host or host == "localhost" or host.endswith(".localhost"):
+    if not host or host == "localhost" or host.endswith(".localhost") or not _DNS_NAME_RE.match(host):
         return ""
     base_suffix = f".{_site_origin_base(config).lower()}"
     if host.endswith(base_suffix) and len(host) > len(base_suffix):
@@ -356,6 +365,40 @@ def build_localhost_alias_env(
     """``DOMAIN`` additions so Django accepts the alias host and its CSRF origin."""
     urls = format_localhost_alias_urls(info, config=config, env_name=env_name)
     return {"DOMAIN": ", ".join(urls)} if urls else {}
+
+
+def apply_localhost_alias_caddy_addresses(
+    env_add: dict[str, str],
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+) -> None:
+    """Append each canonical Caddy site address's alias (same scheme) to the stack's address lists.
+
+    Works on whatever the keys hold at this point, so an address pinned in ``info.yaml`` gets its
+    alias too. Does not touch ``DJANGO_EXTRA_ORIGINS`` (the proxy would register the alias as a
+    base route).
+    """
+    if not localhost_alias_enabled(info):
+        return
+    for key in _CADDY_ALIAS_KEYS:
+        raw = (env_add.get(key) or "").strip()
+        if not raw:
+            continue
+        tokens = [t for t in re.split(r"[,\s]+", raw) if t]
+        out = list(tokens)
+        for token in tokens:
+            scheme, sep, rest = token.partition("://")
+            if not sep:
+                scheme, rest = "", token
+            alias = localhost_alias_for(rest, config=config)
+            if not alias:
+                continue
+            extra = f"{scheme}://{alias}" if scheme else alias
+            if extra not in out:
+                out.append(extra)
+        if out != tokens:
+            env_add[key] = (" " if key == "CADDY_DJANGO_SITE_HOSTS" else ", ").join(out)
 
 
 def print_localhost_alias_urls(

@@ -348,7 +348,12 @@ def _expand_localhost_alias_routes(
     *,
     config: ProjectConfig | None = None,
 ) -> list[LocalProxyRoute]:
-    """Add a ``*.localhost`` sibling (same upstream, canonical Host upstream) per base route (#335)."""
+    """Add a ``*.localhost`` sibling (same upstream) per base route (#335).
+
+    Unlike the LAN routes the Host header is **not** rewritten: the stack sees the alias as its Host
+    (so redirects built from it stay on a name the browser pane allows), and the stack's Caddy site
+    addresses and ``DOMAIN`` carry the alias instead (``apply_localhost_alias_caddy_addresses``).
+    """
     if not localhost_alias_enabled(info):
         return entries
     out = list(entries)
@@ -364,7 +369,6 @@ def _expand_localhost_alias_routes(
                 route_id=rid,
                 host=alias,
                 upstream_dial=entry.upstream_dial,
-                upstream_host_header=entry.host,
             )
         )
     return out

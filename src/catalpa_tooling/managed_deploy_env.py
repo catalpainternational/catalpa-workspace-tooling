@@ -518,8 +518,8 @@ def load_managed_deploy_context(
             print_dev_lan_urls(info)
 
     # #335: opt-in ``*.localhost`` alias for the Claude desktop browser pane. Same shape as the
-    # LAN merge: extra https origins appended to DOMAIN. SITE_ORIGIN and the Caddy addresses stay
-    # canonical; the proxy sends the canonical Host upstream.
+    # LAN merge: extra https origins appended to DOMAIN. The proxy does not rewrite Host for the
+    # alias, so the stack's Caddy addresses get it too (below). SITE_ORIGIN stays canonical.
     from catalpa_tooling.dev_lan_access import (
         build_localhost_alias_env,
         print_localhost_alias_urls,
@@ -536,6 +536,9 @@ def load_managed_deploy_context(
 
     # LAN origins are merged after the initial Caddy-address pass.
     apply_django_caddy_site_hosts(env_add, force=True)
+    from catalpa_tooling.dev_lan_access import apply_localhost_alias_caddy_addresses
+
+    apply_localhost_alias_caddy_addresses(env_add, info, config=config)
 
     try:
         storage_volumes = parse_storage_volumes_from_info(info, config)

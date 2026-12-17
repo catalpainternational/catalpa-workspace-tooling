@@ -8,6 +8,7 @@ import yaml
 from catalpa_tooling import local_proxy
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.dev_lan_access import (
+    apply_localhost_alias_caddy_addresses,
     build_localhost_alias_env,
     collect_localhost_alias_hosts,
     localhost_alias_enabled,
@@ -60,7 +61,7 @@ def test_routes_without_opt_in_are_unchanged(minimal_config: ProjectConfig) -> N
     ]
 
 
-def test_routes_with_opt_in_add_aliases_with_canonical_host_header(
+def test_routes_with_opt_in_add_aliases_without_host_rewrite(
     minimal_config: ProjectConfig,
 ) -> None:
     base = local_proxy_routes(_BASE, minimal_config, "dev", "ambulancia_dev")
@@ -71,13 +72,11 @@ def test_routes_with_opt_in_add_aliases_with_canonical_host_header(
             route_id=f"{base[0].route_id}-localhost",
             host="ambulancia-dev.localhost",
             upstream_dial="ambulancia_dev-proxy:80",
-            upstream_host_header="ambulancia-dev.localdev.temp.build",
         ),
         LocalProxyRoute(
             route_id=f"{base[1].route_id}-localhost",
             host="admin.ambulancia-dev.localhost",
             upstream_dial="ambulancia_dev-proxy:80",
-            upstream_host_header="admin.ambulancia-dev.localdev.temp.build",
         ),
     ]
 
@@ -169,3 +168,66 @@ def test_context_domain_merges_alias_and_keeps_site_origin(minimal_project) -> N
         minimal_project, {**info, "local_proxy": {"localhost_alias": True}}
     )
     assert opted.split(", ") == ["app-dev.localdev.temp.build", "https://app-dev.localhost"]
+
+
+def test_caddy_addresses_get_the_alias_including_pinned_ones() -> None:
+    env = {
+        "CADDY_SITE_ADDRESS": "http://app-dev.localdev.temp.build",
+        "CADDY_DJANGO_SITE_ADDRESS": "http://admin.app-dev.localdev.temp.build",
+        "CADDY_METABASE_SITE_ADDRESS": ":80",
+        "CADDY_DJANGO_SITE_HOSTS": "admin.app-dev.localdev.temp.build",
+        "DJANGO_EXTRA_ORIGINS": "admin.app-dev.localdev.temp.build",
+    }
+    apply_localhost_alias_caddy_addresses(
+        env, {"local_proxy": {"localhost_alias": True}}
+    )
+    assert env == {
+        "CADDY_SITE_ADDRESS": "http://app-dev.localdev.temp.build, http://app-dev.localhost",
+        "CADDY_DJANGO_SITE_ADDRESS": (
+            "http://admin.app-dev.localdev.temp.build, http://admin.app-dev.localhost"
+        ),
+        "CADDY_METABASE_SITE_ADDRESS": ":80",
+        "CADDY_DJANGO_SITE_HOSTS": "admin.app-dev.localdev.temp.build admin.app-dev.localhost",
+        "DJANGO_EXTRA_ORIGINS": "admin.app-dev.localdev.temp.build",
+    }
+
+
+def test_caddy_addresses_untouched_without_opt_in() -> None:
+    env = {"CADDY_SITE_ADDRESS": "http://app-dev.localdev.temp.build"}
+    apply_localhost_alias_caddy_addresses(env, {})
+    assert env == {"CADDY_SITE_ADDRESS": "http://app-dev.localdev.temp.build"}
+
+
+def test_context_caddy_addresses_and_extra_origins(minimal_project) -> None:
+    env_dir = minimal_project.deploy_envs_dir / "local"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "name": "local",
+        "credentials_decrypt_optional": True,
+        "site_origin": "https://app-dev.localdev.temp.build",
+        "local_proxy": {"roles": ["admin"], "localhost_alias": True},
+    }
+    (env_dir / "info.yaml").write_text(yaml.safe_dump(info), encoding="utf-8")
+    ctx = load_managed_deploy_context(minimal_project, "local")
+    assert ctx is not None
+    env = ctx.env_add
+    assert env["CADDY_SITE_ADDRESS"].split(", ") == [
+        "http://app-dev.localdev.temp.build",
+        "http://app-dev.localhost",
+    ]
+    assert env["CADDY_DJANGO_SITE_ADDRESS"].split(", ") == [
+        "http://admin.app-dev.localdev.temp.build",
+        "http://admin.app-dev.localhost",
+    ]
+    assert env["CADDY_DJANGO_SITE_HOSTS"].split() == [
+        "admin.app-dev.localdev.temp.build",
+        "admin.app-dev.localhost",
+    ]
+    assert env["DJANGO_EXTRA_ORIGINS"] == "admin.app-dev.localdev.temp.build"
+    assert env["SITE_ORIGIN"] == "https://app-dev.localdev.temp.build"
+    (env_dir / "info.yaml").write_text(
+        yaml.safe_dump({**info, "local_proxy": {"roles": ["admin"]}}), encoding="utf-8"
+    )
+    plain = load_managed_deploy_context(minimal_project, "local")
+    assert plain is not None
+    assert plain.env_add["CADDY_SITE_ADDRESS"] == "http://app-dev.localdev.temp.build"
