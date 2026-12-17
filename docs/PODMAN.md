@@ -108,7 +108,12 @@ same way dk would but without `-p 80:80 -p 443:443`:
 
 ```bash
 docker rm -f catalpa-local-proxy
-CADDYFILE="$PWD/.venv/lib/python3.12/site-packages/catalpa_tooling/local_proxy/Caddyfile"
+# Run this from the project whose dk you use. It copies that install's bootstrap Caddyfile
+# into the proxy's data folder; don't pick a "Caddyfile.<hash>" there by date, and don't run
+# `dk proxy up` first (it would start a proxy that binds 80 and 443).
+mkdir -p "$HOME/.config/catalpa/local-proxy"
+CADDYFILE="$HOME/.config/catalpa/local-proxy/Caddyfile.manual"
+cp "$(uv run python -c 'from catalpa_tooling.local_proxy_assets import local_proxy_caddyfile_path as p; print(p())')" "$CADDYFILE"
 docker network create catalpa-local-proxy-net 2>/dev/null || true
 docker run -d --name catalpa-local-proxy \
   --security-opt label=disable \
