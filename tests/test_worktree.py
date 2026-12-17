@@ -2675,13 +2675,21 @@ def test_multi_origin_overlay_maps_every_origin(tmp_path: Path, isolated_tooling
             "third-dev-demo.localdev.temp.build",
         )
     )
-    extra = env_add["DJANGO_EXTRA_ORIGINS"]
-    assert "https://other-dev-demo.localdev.temp.build" in extra
-    assert "https://third-dev-demo.localdev.temp.build" in extra
-    assert "other-dev-demo.localdev.temp.build" in env_add["DOMAIN"]
-    # Role origins still hang off the primary only.
-    assert "https://admin.minimal-dev-demo.localdev.temp.build" in extra
-    assert "admin.other-dev" not in extra
+    extra = env_add["DJANGO_EXTRA_ORIGINS"].split(", ")
+    assert extra == [
+        "https://other-dev-demo.localdev.temp.build",
+        "https://third-dev-demo.localdev.temp.build",
+        # Role origins still hang off the primary only.
+        "https://admin.minimal-dev-demo.localdev.temp.build",
+        "https://stats.minimal-dev-demo.localdev.temp.build",
+    ]
+    assert env_add["DOMAIN"].split(", ") == [
+        "minimal-dev-demo.localdev.temp.build",
+        "other-dev-demo.localdev.temp.build",
+        "third-dev-demo.localdev.temp.build",
+        "admin.minimal-dev-demo.localdev.temp.build",
+        "stats.minimal-dev-demo.localdev.temp.build",
+    ]
 
 
 def test_multi_origin_marker_roundtrip_and_old_marker(tmp_path: Path, isolated_tooling: None) -> None:
@@ -2782,9 +2790,11 @@ def test_context_lists_every_worktree_origin(tmp_path: Path, isolated_tooling: N
     config = load_project_config(tmp_path)
     write_worktree_overlay(tmp_path, build_worktree_overlay(config, slug="demo", base_info=info))
     origins = _env_context(config, "dev", status=False)["origins"]
-    for label in ("minimal", "other", "third"):
-        assert f"https://{label}-dev-demo.localdev.temp.build" in origins
-    assert not any(o.endswith("-dev.localdev.temp.build") for o in origins)
+    assert origins[:3] == [
+        "https://minimal-dev-demo.localdev.temp.build",
+        "https://other-dev-demo.localdev.temp.build",
+        "https://third-dev-demo.localdev.temp.build",
+    ]
 
 
 def _slugged(origins: list[str], slug: str = "demo", primary_base: str = "minimal-dev") -> list[str]:
@@ -2857,8 +2867,11 @@ def test_info_env_pins_are_replaced_in_multi_origin_worktree(
     assert "caddy_site_address" not in remapped["env"]
     env_add: dict[str, str] = {"CADDY_SITE_ADDRESS": info["env"]["caddy_site_address"]}
     force_worktree_origin_env(env_add, overlay=ov, info=remapped)
-    assert "-demo" in env_add["CADDY_SITE_ADDRESS"]
-    assert env_add["CADDY_SITE_ADDRESS"].count("http://") == 3
+    assert env_add["CADDY_SITE_ADDRESS"].split(", ") == [
+        "http://minimal-dev-demo.localdev.temp.build",
+        "http://other-dev-demo.localdev.temp.build",
+        "http://third-dev-demo.localdev.temp.build",
+    ]
 
 
 def test_primary_not_first_end_to_end(tmp_path: Path, isolated_tooling: None) -> None:
