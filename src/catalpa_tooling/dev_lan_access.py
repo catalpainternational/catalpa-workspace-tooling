@@ -287,6 +287,93 @@ def build_proxy_lan_env(
     return out
 
 
+LOCALHOST_ALIAS_SUFFIX = "localhost"
+
+
+def localhost_alias_enabled(info: dict[str, Any]) -> bool:
+    """True when this env also answers on ``*.localhost`` names (Claude desktop browser pane, #335).
+
+    Opt-in via ``local_proxy.localhost_alias: true``; needs the machine-wide dev proxy.
+    """
+    if not local_proxy_enabled_for_lan(info):
+        return False
+    return bool(_local_proxy_block(info).get("localhost_alias"))
+
+
+def localhost_alias_for(site_host: str, *, config: "ProjectConfig | None" = None) -> str:
+    """``admin.myapp-dev.localdev.temp.build`` -> ``admin.myapp-dev.localhost``.
+
+    The dev ``site_origin_base`` suffix is swapped for ``.localhost``; a host outside that base
+    keeps only its first label (``app.example.org`` -> ``app.localhost``). Returns ``""`` when
+    the host already is a ``localhost`` name (nothing to alias) or has no usable label.
+    """
+    host = site_host.strip().rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return ""
+    base_suffix = f".{_site_origin_base(config).lower()}"
+    if host.endswith(base_suffix) and len(host) > len(base_suffix):
+        prefix = host[: -len(base_suffix)]
+    else:
+        prefix = host.split(".")[0]
+    return f"{prefix}.{LOCALHOST_ALIAS_SUFFIX}" if prefix else ""
+
+
+def collect_localhost_alias_hosts(
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+    env_name: str = "",
+) -> list[str]:
+    """Alias hostnames for every resolved site host (worktree origins included), deduplicated."""
+    if not localhost_alias_enabled(info):
+        return []
+    out: list[str] = []
+    for host in collect_lan_site_hosts(info, config=config, env_name=env_name):
+        alias = localhost_alias_for(host, config=config)
+        if alias and alias not in out:
+            out.append(alias)
+    return out
+
+
+def format_localhost_alias_urls(
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+    env_name: str = "",
+) -> list[str]:
+    return [
+        f"https://{host}"
+        for host in collect_localhost_alias_hosts(info, config=config, env_name=env_name)
+    ]
+
+
+def build_localhost_alias_env(
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+    env_name: str = "",
+) -> dict[str, str]:
+    """``DOMAIN`` additions so Django accepts the alias host and its CSRF origin."""
+    urls = format_localhost_alias_urls(info, config=config, env_name=env_name)
+    return {"DOMAIN": ", ".join(urls)} if urls else {}
+
+
+def print_localhost_alias_urls(
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+    env_name: str = "",
+    file: TextIO | None = None,
+) -> list[str]:
+    out = sys.stderr if file is None else file
+    urls = format_localhost_alias_urls(info, config=config, env_name=env_name)
+    if urls:
+        print("Browser-pane URLs (*.localhost, trust CA once: `dk proxy ca`):", file=out)
+        for url in urls:
+            print(f"  {url}", file=out)
+    return urls
+
+
 def dev_lan_port_from_info(info: dict[str, Any]) -> int:
     """Legacy host-port LAN URLs (unused when ``local_proxy`` + LAN access is enabled)."""
     env = info.get("env") or {}

@@ -75,6 +75,33 @@ local_proxy:
 
 See [README_LAN_ACCESS.md](README_LAN_ACCESS.md).
 
+### `*.localhost` alias for the Claude desktop browser pane (opt-in)
+
+The Claude desktop app's built-in browser pane blocks subrequests to names that merely resolve to
+loopback (such as `*.localdev.temp.build`) but allows `localhost` and any `*.localhost` name. To open a
+stack there, add an alias:
+
+```yaml
+local_proxy:
+  localhost_alias: true
+```
+
+Each canonical host gets a sibling: `myapp-dev.localdev.temp.build` also answers on
+`myapp-dev.localhost`, and `admin.myapp-dev.localdev.temp.build` on `admin.myapp-dev.localhost`. A
+worktree's alias follows its own origin (`myapp-dev-<slug>.localhost`). `dk <env>` prints the URLs and
+`dk <env> down` removes the routes. No host port is published and the shared proxy is not recreated.
+
+How it works, and its limits:
+
+- Like the LAN routes, the alias route sends the **canonical** `Host` upstream, so the stack's Caddy and
+  Vite keep matching their own site addresses. The alias is added to `DOMAIN` as an `https://` origin so
+  Django accepts it as a host and a CSRF origin (the browser sends `Origin: https://…localhost` on a POST).
+- `SITE_ORIGIN` stays canonical. Anything the app builds from it, or from the `Host` it sees (absolute
+  links, redirects), points back at the canonical name, which the pane blocks. Cookies are per hostname,
+  so you sign in again on the alias.
+- Trust the proxy CA in the pane first (`dk proxy ca`).
+- Not verified yet with seeded data: login, Wagtail site matching, absolute links, WebAuthn (#335).
+
 ## Status
 
 `dk proxy status` shows whether the proxy is running and lists live sites, for example:
@@ -95,7 +122,7 @@ live sites:
         myapp-full.192-168-1-42.sslip.io -> myapp_full-caddy:80
 ```
 
-LAN magic-DNS routes are grouped under the same project/env as the canonical hostname, in a separate `lan:` section.
+LAN magic-DNS routes are grouped under the same project/env as the canonical hostname, in a separate `lan:` section; `*.localhost` aliases are listed under `localhost alias:`.
 
 ## Project requirements
 

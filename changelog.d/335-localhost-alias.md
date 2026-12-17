@@ -1,0 +1,1 @@
+- `local_proxy.localhost_alias: true` in an env's `info.yaml` also serves each dev host (worktrees included) on a `*.localhost` name, so the Claude desktop app's browser pane can open the stack; the alias is added to `DOMAIN`, listed by `dk <env>` and `dk proxy status`, and removed by `dk <env> down` (#335).

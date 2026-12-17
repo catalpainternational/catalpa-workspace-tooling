@@ -517,6 +517,23 @@ def load_managed_deploy_context(
         if lan_env:
             print_dev_lan_urls(info)
 
+    # #335: opt-in ``*.localhost`` alias for the Claude desktop browser pane. Same shape as the
+    # LAN merge: extra https origins appended to DOMAIN. SITE_ORIGIN and the Caddy addresses stay
+    # canonical; the proxy sends the canonical Host upstream.
+    from catalpa_tooling.dev_lan_access import (
+        build_localhost_alias_env,
+        print_localhost_alias_urls,
+    )
+
+    alias_env = build_localhost_alias_env(info, config=config, env_name=env_name)
+    if alias_env:
+        merged_domain: list[str] = []
+        for part in re.split(r"[, ]+", f"{env_add.get('DOMAIN') or ''}, {alias_env['DOMAIN']}"):
+            if part.strip() and part.strip() not in merged_domain:
+                merged_domain.append(part.strip())
+        env_add["DOMAIN"] = ", ".join(merged_domain)
+        print_localhost_alias_urls(info, config=config, env_name=env_name)
+
     # LAN origins are merged after the initial Caddy-address pass.
     apply_django_caddy_site_hosts(env_add, force=True)
 
