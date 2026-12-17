@@ -58,7 +58,7 @@ Slug sanitization: hyphens become underscores in the directory and compose proje
 When `.catalpa-worktree.yaml` is present and you run `dk <base_env>` (default `base_env: dev`):
 
 - Remaps `COMPOSE_PROJECT_NAME` → `{compose_project_default}_dev_{slug}`
-- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`
+- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`. An env with several `site_origin` entries gets one worktree origin per entry: `-{slug}` goes after the first label (`getbero-site-dev.X` → `getbero-site-dev-{slug}.X`). `CADDY_SITE_ADDRESS`, `DOMAIN`, `DJANGO_EXTRA_ORIGINS`, the proxy routes and `dk context` carry all of them; `admin.`/`stats.` role hosts hang off the first only. A project that maps hostnames to its own records (Wagtail `Site`s) must do that mapping itself (#133)
 
 `create` cuts a new branch from **`origin/<base branch>`, fetched first**. `--base-branch`
 defaults to the main checkout's current branch. A local branch's configured upstream is used
@@ -83,7 +83,7 @@ already exists, or for worktrees created before this was added. `base_ref` is om
 - Rewrites role / Caddy origins (`admin.*`, `stats.*`, etc.) from the new primary
 - **Does not** remap remote envs (`docker_host: ssh://…`)
 
-**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it (#105). Like the rest of the overlay, only the first origin is served (#133).
+**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it (#105).
 
 `dk full`, `staging`, `prod` are unchanged. Media is seeded between the two stacks' **media storages** — the named volume a Docker project serves from, or its host bind — so the copy reaches the stack rather than a host directory the stack never mounts.
 

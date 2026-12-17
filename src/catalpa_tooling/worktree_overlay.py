@@ -14,7 +14,9 @@ import yaml
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.restic_files import _sanitize_dk_env_for_compose_project_suffix
 from catalpa_tooling.site_origin import (
+    hostnames_from_origins,
     normalize_site_origin_entry,
+    parse_site_origins_from_info,
     project_slug_from_config,
     role_site_origin_from_primary,
 )
@@ -59,6 +61,15 @@ class WorktreeOverlay:
     branch: str | None = None
     base_ref: str | None = None
     base_commit: str | None = None
+    # Every worktree origin, primary first. Empty in markers written before #133: use
+    # ``all_site_origins`` rather than reading this directly.
+    site_origins: tuple[str, ...] = ()
+
+    @property
+    def all_site_origins(self) -> tuple[str, ...]:
+        """The primary origin plus any extras recorded at create time (old markers: just one)."""
+        rest = tuple(o for o in self.site_origins if o != self.site_origin)
+        return (self.site_origin, *rest)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -68,6 +79,9 @@ class WorktreeOverlay:
             "compose_project_name": self.compose_project_name,
             "site_origin": self.site_origin,
         }
+        if len(self.all_site_origins) > 1:
+            # Single-origin markers keep today's exact shape.
+            out["site_origins"] = list(self.all_site_origins)
         if self.parent_repo_root:
             out["parent_repo_root"] = self.parent_repo_root
         if self.branch:
@@ -135,6 +149,18 @@ def derive_worktree_site_origin(
     return normalize_site_origin_entry(f"{project}-{env}-{label}.{base}")
 
 
+def worktree_origin_from_base(base_origin: str, slug: str) -> str:
+    """Insert ``-{slug}`` after the first label: ``getbero-dev.X`` -> ``getbero-dev-{slug}.X``."""
+    host = hostnames_from_origins([base_origin])[0]
+    first, dot, rest = host.partition(".")
+    return normalize_site_origin_entry(f"{first}-{dns_label_from_slug(slug)}{dot}{rest}")
+
+
+def extra_worktree_origins(info: dict[str, Any], *, slug: str) -> list[str]:
+    """Worktree origins for every base origin after the first (the primary is the overlay's own)."""
+    return [worktree_origin_from_base(o, slug) for o in parse_site_origins_from_info(info)[1:]]
+
+
 def build_worktree_overlay(
     config: ProjectConfig,
     *,
@@ -144,10 +170,16 @@ def build_worktree_overlay(
     branch: str | None = None,
     base_ref: str | None = None,
     base_commit: str | None = None,
+    base_info: dict[str, Any] | None = None,
 ) -> WorktreeOverlay:
-    """Derive a new overlay from project config + slug."""
+    """Derive a new overlay from project config + slug.
+
+    ``base_info`` (the base env's ``info.yaml``) lets a multi-site env record every worktree origin.
+    """
     clean = sanitize_worktree_slug(slug)
     env = (base_env or DEFAULT_BASE_ENV).strip().lower() or DEFAULT_BASE_ENV
+    primary = derive_worktree_site_origin(config, base_env=env, slug=clean)
+    extras = extra_worktree_origins(base_info, slug=clean) if base_info else []
     return WorktreeOverlay(
         version=WORKTREE_MARKER_VERSION,
         slug=clean,
@@ -155,11 +187,12 @@ def build_worktree_overlay(
         compose_project_name=derive_worktree_compose_project(
             config, base_env=env, slug=clean
         ),
-        site_origin=derive_worktree_site_origin(config, base_env=env, slug=clean),
+        site_origin=primary,
         parent_repo_root=str(parent_repo_root.resolve()) if parent_repo_root else None,
         branch=branch.strip() if branch else None,
         base_ref=base_ref.strip() if base_ref else None,
         base_commit=base_commit.strip() if base_commit else None,
+        site_origins=(primary, *extras) if extras else (),
     )
 
 
@@ -190,6 +223,12 @@ def load_worktree_overlay(repo_root: Path) -> WorktreeOverlay | None:
         branch = raw.get("branch")
         base_ref = raw.get("base_ref")
         base_commit = raw.get("base_commit")
+        raw_origins = raw.get("site_origins")
+        origins = (
+            tuple(normalize_site_origin_entry(str(o)) for o in raw_origins if str(o).strip())
+            if isinstance(raw_origins, list)
+            else ()
+        )
         return WorktreeOverlay(
             version=version,
             slug=sanitize_worktree_slug(slug),
@@ -200,6 +239,7 @@ def load_worktree_overlay(repo_root: Path) -> WorktreeOverlay | None:
             branch=str(branch).strip() if branch else None,
             base_ref=str(base_ref).strip() if base_ref else None,
             base_commit=str(base_commit).strip() if base_commit else None,
+            site_origins=origins,
         )
     except (TypeError, ValueError) as exc:
         raise WorktreeOverlayError(f"{path}: {exc}") from exc
@@ -248,7 +288,9 @@ def apply_worktree_overlay_to_info(
         return None
 
     out = copy.deepcopy(info)
-    out["site_origin"] = overlay.site_origin
+    extras = extra_worktree_origins(info, slug=overlay.slug)
+    # One origin stays a plain string, exactly as before #133.
+    out["site_origin"] = [overlay.site_origin, *extras] if extras else overlay.site_origin
     if "domain" in out:
         del out["domain"]
     env_block = out.get("env")
@@ -275,13 +317,13 @@ def force_worktree_origin_env(
     """
     from catalpa_tooling.site_origin import (
         domain_env_from_origins,
-        hostnames_from_origins,
         local_proxy_role_names,
     )
 
     primary = overlay.site_origin
-    primary_host = hostnames_from_origins([primary])[0]
-    origins = [primary]
+    # ``info`` is the remapped info: its site_origin list is [primary, *extra worktree origins].
+    site_origins = [o for o in parse_site_origins_from_info(info) if o != primary]
+    origins = [primary, *site_origins]
     roles = local_proxy_role_names(info)
     for role in roles:
         origins.append(role_site_origin_from_primary(primary, role))
@@ -294,7 +336,9 @@ def force_worktree_origin_env(
     if domain_s:
         env_add["DOMAIN"] = domain_s
 
-    env_add["CADDY_SITE_ADDRESS"] = f"http://{primary_host}"
+    env_add["CADDY_SITE_ADDRESS"] = ", ".join(
+        f"http://{h}" for h in hostnames_from_origins([primary, *site_origins])
+    )
     if "admin" in roles:
         admin_origin = role_site_origin_from_primary(primary, "admin")
         admin_host = hostnames_from_origins([admin_origin])[0]
