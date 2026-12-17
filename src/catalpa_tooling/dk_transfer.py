@@ -409,6 +409,40 @@ def _start_dest_writers(
         )
 
 
+def _refuse_worktree_transfer(config: ProjectConfig, src: str, dst: str) -> int:
+    """2 when a worktree would read or overwrite a local env it does not isolate (#105)."""
+    import yaml
+
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
+
+    try:
+        overlay = load_worktree_overlay(config.repo_root)
+    except WorktreeOverlayError:
+        return 0  # reported by the context load that follows
+    if overlay is None:
+        return 0
+    for role, env in (("source", src), ("destination", dst)):
+        try:
+            info = yaml.safe_load(
+                (config.deploy_envs_dir / env / "info.yaml").read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            info = None
+        if worktree_env_mismatch(overlay, env, info if isinstance(info, dict) else None):
+            what = f"`dk transfer` {role} {env!r}"
+            print(
+                f"dk transfer: {worktree_env_mismatch_message(overlay, env, what=what)}",
+                file=sys.stderr,
+            )
+            return 2
+    return 0
+
+
 def cmd_transfer(ns: argparse.Namespace, config: ProjectConfig) -> int:
     """Run ``dk transfer`` (see docs/DK.md)."""
     src = ns.source_env
@@ -431,6 +465,10 @@ def cmd_transfer(ns: argparse.Namespace, config: ProjectConfig) -> int:
     if dst not in names:
         print(f"dk transfer: unknown destination environment {dst!r}.", file=sys.stderr)
         return 1
+
+    refused = _refuse_worktree_transfer(config, src, dst)
+    if refused:
+        return refused
 
     if ns.db and ns.media:
         do_db = do_media = True

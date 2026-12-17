@@ -1005,7 +1005,13 @@ def _refuse_worktree_env_mismatch(
         return 0
     if overlay is None:
         return 0
-    if not worktree_env_mismatch(overlay, env_name, _env_info_or_none(config, env_name)):
+    try:
+        env_name = config.resolve_deploy_env_name(env_name) if config.has_deploy_paths else env_name
+    except Exception:  # an unknown env is reported by the deploy-context load that follows
+        pass
+    # Remote envs are refused here too: `tests` would build worktree code into a CI stack aimed
+    # at the remote host.
+    if not worktree_env_mismatch(overlay, env_name, None, include_remote=True):
         return 0
     what = f"--env {env_name}"
     print(
@@ -1013,18 +1019,6 @@ def _refuse_worktree_env_mismatch(
         file=sys.stderr,
     )
     return 2
-
-
-def _env_info_or_none(config: ProjectConfig, env_name: str) -> dict | None:
-    import yaml
-
-    try:
-        raw = yaml.safe_load(
-            (config.deploy_envs_dir / env_name.strip() / "info.yaml").read_text(encoding="utf-8")
-        )
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return None
-    return raw if isinstance(raw, dict) else None
 
 
 def run_smoke(

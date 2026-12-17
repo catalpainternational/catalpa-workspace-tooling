@@ -46,6 +46,7 @@ from catalpa_tooling.remote_deploy import (
     resolve_deploy_env_name,
 )
 from catalpa_tooling.stale_stack import (
+    READ_ONLY_COMPOSE_VERBS,
     compose_args_after_stale_check,
     ensure_stack_matches_checkout,
     pre_up_build_is_redundant,
@@ -432,8 +433,9 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
 # Under `--worktree`, an env other than the overlay's base env is not isolated (#105). These
 # only read the main checkout's stack and stay allowed; everything else that acts on a stack or
-# its data is refused. A `compose` subcommand not listed here is refused too.
-_WORKTREE_READ_ONLY_COMPOSE = frozenset({"config", "ps", "logs", "ls", "images", "version"})
+# its data is refused. A `compose` subcommand not listed here is refused too. The set is the
+# stale-stack hook's own skip set, so a verb allowed here can never trigger a rebuild or `up -d`.
+_WORKTREE_READ_ONLY_COMPOSE = READ_ONLY_COMPOSE_VERBS
 _WORKTREE_READ_ONLY_IMPLICIT = frozenset({"ps", "logs"})
 _WORKTREE_ACTING_ENV_COMMANDS = frozenset(
     {
@@ -498,8 +500,8 @@ def _refuse_worktree_other_env(
     what, read_only = action
     if read_only:
         print(
-            f"worktree {overlay.slug!r}: {what} reads the main checkout's {env_name!r} stack, "
-            f"not this worktree's (it isolates only {overlay.base_env!r}).",
+            f"worktree {overlay.slug!r}: {what} runs against the main checkout's {env_name!r} "
+            f"stack; this worktree isolates only {overlay.base_env!r}.",
             file=sys.stderr,
         )
         return None

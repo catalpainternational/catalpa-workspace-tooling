@@ -652,6 +652,24 @@ def test_run_smoke_refuses_other_env_inside_a_worktree(
     assert "#105" not in err
 
 
+def test_run_smoke_refuses_a_remote_other_env_inside_a_worktree(
+    tmp_path, isolated_tooling, capsys
+) -> None:
+    """`tests` builds worktree code into a CI stack, so even an ssh:// env is refused (#105)."""
+    import yaml
+
+    config = _worktree_project(tmp_path)
+    env_dir = config.deploy_envs_dir / "full"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "info.yaml").write_text(
+        yaml.safe_dump({"compose_file": "compose.yml", "docker_host": "ssh://deploy@h.example.test"})
+    )
+    with patch("catalpa_tooling.smoke_cli._resolve_deploy_context") as resolve:
+        assert run_smoke(config, env_name="full", guest=True, no_up=True, log_prefix="guest") == 2
+        resolve.assert_not_called()
+    assert "isolates only its 'dev' stack" in capsys.readouterr().err
+
+
 def test_run_frontend_build_host_fallback_requires_node_modules(
     minimal_project, capsys
 ) -> None:

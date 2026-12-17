@@ -11,7 +11,7 @@ alwaysApply: true
 
 Read-only or local-only development:
 
-- `uv run dk dev …` and `uv run dk full …` (including `up`, `down`, `config`, `manage`, `ps` on the local Docker daemon)
+- `uv run dk dev …` and `uv run dk full …` (including `up`, `down`, `config`, `manage`, `ps` on the local Docker daemon; inside a worktree only its base env, the others refuse stack commands)
 - `uv run native …` on the host (`start`, `runserver`, `frontend`, `manage`, `reset-db`) when Postgres is local or `dk dev compose up -d db`
 - Inspecting **non-secret** files: `tooling.yaml`, `docker/envs/*/info.yaml`, `credentials.example.yaml`, compose files
 

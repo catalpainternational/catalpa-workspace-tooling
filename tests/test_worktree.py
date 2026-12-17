@@ -2917,79 +2917,105 @@ def _worktree_with_envs(tmp_path: Path) -> ProjectConfigT:
     return config
 
 
-def _env_ns(env: str, command: str | None = None, **kw: object):
-    import argparse
+def _parse(config: ProjectConfigT, *argv: str):
+    """Namespace from the real ``dk`` parser, so a renamed dest breaks these tests."""
+    from catalpa_tooling.dk_cli import _parse_dk
+    from catalpa_tooling.dk_parser import build_dk_parser
 
-    return argparse.Namespace(env_name=env, env_command=command, **kw)
+    return _parse_dk(config, list(argv), build_dk_parser(config))
 
 
-@pytest.mark.parametrize(
-    "ns_kwargs",
-    [
-        {},  # bare `dk full` (up -d)
-        {"implicit_compose_argv": ["restart"]},
-        {"implicit_compose_argv": ["exec", "web", "sh"]},
-        {"implicit_compose_argv": ["stop"]},
-        {"command": "compose", "compose_argv": ["up", "-d"]},
-        {"command": "compose", "compose_argv": ["down", "-v"]},
-        {"command": "compose", "compose_argv": []},  # defaults to `up -d`
-        {"command": "compose", "compose_argv": ["-f", "x.yml", "config"]},
-        {"command": "wipe"},
-        {"command": "manage"},
-        {"command": "restore"},
-        {"command": "db"},
-        {"command": "pull_media"},
-        {"command": "docker"},
-    ],
-)
+_ACTING = [
+    ["full"],
+    ["full", "restart"],
+    ["full", "exec", "web", "sh"],
+    ["full", "stop"],
+    ["full", "compose", "up", "-d"],
+    ["full", "compose", "down", "-v"],
+    ["full", "compose", "ls"],
+    ["full", "compose", "images"],
+    ["full", "compose", "version"],
+    ["full", "compose", "-f", "x.yml", "config"],
+    ["full", "wipe"],
+    ["full", "manage", "check"],
+    ["full", "restore"],
+    ["full", "db", "restore"],
+    ["full", "bkp_db", "backup"],
+    ["full", "files", "restore"],
+    ["full", "bkp_files", "backup"],
+    ["full", "pull_media"],
+    ["full", "ensure_volumes"],
+    ["full", "storage", "ensure"],
+    ["full", "trust-caddy-cert"],
+    ["full", "docker", "ps"],
+]
+
+
+@pytest.mark.parametrize("argv", _ACTING, ids=[" ".join(a) for a in _ACTING])
+@pytest.mark.parametrize("dry_run", [False, True])
 def test_worktree_refuses_stack_commands_for_a_non_base_local_env(
     tmp_path: Path,
     isolated_tooling: None,
     capsys: pytest.CaptureFixture[str],
-    ns_kwargs: dict,
+    argv: list[str],
+    dry_run: bool,
 ) -> None:
     from catalpa_tooling.env_handlers import handle_env_command
 
     config = _worktree_with_envs(tmp_path)
-    kw = dict(ns_kwargs)
-    ns = _env_ns("full", kw.pop("command", None), dry_run=True, **kw)
+    try:
+        ns = _parse(config, *argv)
+    except SystemExit as exc:  # a renamed or removed subcommand must be fixed in _ACTING
+        raise AssertionError(f"the dk parser rejects {argv}") from exc
+    ns.dry_run = dry_run
     assert handle_env_command(ns, config) == 2
     err = capsys.readouterr().err
     assert "isolates only its 'dev' stack" in err
-    assert "--base-env full" in err
+    assert "dk worktree create <name> --base-env full" in err
     assert "one base env" in err
 
 
-@pytest.mark.parametrize(
-    "ns_kwargs",
-    [
-        {"implicit_compose_argv": ["ps"]},
-        {"implicit_compose_argv": ["logs"]},
-        {"command": "compose", "compose_argv": ["config"]},
-        {"command": "compose", "compose_argv": ["ps", "-a"]},
-        {"command": "compose", "compose_argv": ["logs", "web"]},
-        {"command": "compose", "compose_argv": ["ls"]},
-        {"command": "compose", "compose_argv": ["images"]},
-        {"command": "compose", "compose_argv": ["version"]},
-        {"command": "info"},
-    ],
-)
-def test_worktree_read_only_commands_pass_the_check_with_a_note(
+_READ_ONLY = [
+    ["full", "ps"],
+    ["full", "logs"],
+    ["full", "compose", "config"],
+    ["full", "compose", "ps", "-a"],
+    ["full", "compose", "logs", "web"],
+]
+
+
+@pytest.mark.parametrize("argv", _READ_ONLY, ids=[" ".join(a) for a in _READ_ONLY])
+def test_worktree_read_only_commands_never_reach_the_stale_stack_hook(
     tmp_path: Path,
     isolated_tooling: None,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    ns_kwargs: dict,
+    argv: list[str],
+) -> None:
+    """Allowed here means the stale-stack hook (rebuild + `up -d`) must not run either."""
+    from catalpa_tooling import env_handlers
+
+    def boom(*a: object, **k: object) -> None:
+        raise AssertionError("stale-stack hook reached for a read-only command")
+
+    monkeypatch.setattr(env_handlers, "ensure_stack_matches_checkout", boom)
+    monkeypatch.setattr(env_handlers, "_run_compose_path", lambda *a, **k: 0)
+    monkeypatch.setattr(env_handlers, "sync_local_proxy_for_compose_action", lambda *a, **k: None)
+    config = _worktree_with_envs(tmp_path)
+    monkeypatch.setattr(type(config), "credentials_optional_for_env", lambda self, env: True)
+    assert env_handlers.handle_env_command(_parse(config, *argv), config) == 0
+    assert "runs against the main checkout's 'full' stack" in capsys.readouterr().err
+
+
+def test_worktree_info_for_another_env_runs_without_a_note(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from catalpa_tooling.env_handlers import _refuse_worktree_other_env
 
     config = _worktree_with_envs(tmp_path)
-    kw = dict(ns_kwargs)
-    ns = _env_ns("full", kw.pop("command", None), **kw)
     info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
-    assert _refuse_worktree_other_env(ns, config, "full", info) is None
-    err = capsys.readouterr().err
-    if ns.env_command != "info":
-        assert "reads the main checkout's 'full' stack" in err
+    assert _refuse_worktree_other_env(_parse(config, "full", "info"), config, "full", info) is None
+    assert capsys.readouterr().err == ""
 
 
 def test_worktree_check_ignores_the_base_env_remote_envs_and_main_checkout(
@@ -2998,17 +3024,27 @@ def test_worktree_check_ignores_the_base_env_remote_envs_and_main_checkout(
     from catalpa_tooling.env_handlers import _refuse_worktree_other_env
 
     config = _worktree_with_envs(tmp_path)
-    acting = _env_ns("dev", "compose", compose_argv=["up", "-d"])
     for env in ("dev", "staging"):
         info = yaml.safe_load((tmp_path / "docker" / "envs" / env / "info.yaml").read_text())
-        ns = _env_ns(env, "compose", compose_argv=["up", "-d"])
+        ns = _parse(config, env, "compose", "up", "-d")
         assert _refuse_worktree_other_env(ns, config, env, info) is None
-    assert acting.env_name == "dev"
     # No marker: the main checkout is never refused.
     (tmp_path / ".catalpa-worktree.yaml").unlink()
     info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
-    ns = _env_ns("full", "compose", compose_argv=["up", "-d"])
+    ns = _parse(config, "full", "compose", "up", "-d")
     assert _refuse_worktree_other_env(ns, config, "full", info) is None
+
+
+def test_worktree_transfer_refuses_a_local_env_it_does_not_isolate(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.dk_transfer import cmd_transfer
+
+    config = _worktree_with_envs(tmp_path)
+    for src, dst in (("dev", "full"), ("full", "dev")):
+        ns = _parse(config, "transfer", src, dst, "--dry-run")
+        assert cmd_transfer(ns, config) == 2
+        assert "isolates only its 'dev' stack" in capsys.readouterr().err
 
 
 def test_worktree_create_refuses_a_missing_or_remote_base_env(
@@ -3026,3 +3062,18 @@ def test_worktree_create_refuses_a_missing_or_remote_base_env(
     assert worktree_create(config, slug="x", base_env="staging", dry_run=True, seed=False) == 1
     assert "remote Docker host" in capsys.readouterr().err
     assert worktree_create(config, slug="x", base_env="dev", dry_run=True, seed=False) == 0
+
+
+def test_worktree_create_refusal_leaves_no_worktree_or_branch(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    git_init_commit(tmp_path)
+    config = load_project_config(tmp_path)
+    assert worktree_create(config, slug="x", base_env="nope", dry_run=False, seed=False) == 1
+    assert not (tmp_path / ".worktrees" / "x").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout
+    assert "worktree/x" not in branches and "x" not in branches.split()
