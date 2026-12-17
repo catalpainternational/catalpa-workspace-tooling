@@ -44,6 +44,8 @@ from catalpa_tooling.dev_lan_access import (
     lan_access_enabled,
     lan_dns_suffix_from_info,
     lan_hostname_for,
+    localhost_alias_enabled,
+    localhost_alias_pairs,
 )
 
 LOCAL_PROXY_CONTAINER = "catalpa-local-proxy"
@@ -65,6 +67,7 @@ LOCAL_PROXY_CA_COMMON_NAME = "Catalpa Local Dev Root"
 LOCAL_PROXY_CA_MACHINE_ENV = "CATALPA_LOCAL_DEV_MACHINE"
 _ROUTE_ID_PREFIX = "local-proxy"
 _ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_LOCALHOST_ROUTE_SUFFIX = "-lh-alias"
 _LAN_ROUTE_SUFFIX_RE = re.compile(r"-lan-(?P<ip>\d+(?:-\d+)*)$")
 LOCAL_PROXY_UPSTREAM_PORT = 80
 
@@ -338,6 +341,40 @@ def _expand_lan_proxy_routes(
     return out
 
 
+def _expand_localhost_alias_routes(
+    entries: list[LocalProxyRoute],
+    base: list[LocalProxyRoute],
+    info: dict[str, Any],
+    *,
+    config: ProjectConfig | None = None,
+) -> list[LocalProxyRoute]:
+    """Add a ``*.localhost`` sibling (same upstream) per base route (#335).
+
+    Unlike the LAN routes the Host header is **not** rewritten: the stack sees the alias as its Host
+    (so redirects built from it stay on a name the browser pane allows), and the stack's Caddy site
+    addresses and ``DOMAIN`` carry the alias instead (``apply_localhost_alias_caddy_addresses``).
+    """
+    if not localhost_alias_enabled(info):
+        return entries
+    out = list(entries)
+    seen = {e.host for e in entries}
+    by_host = {e.host: e for e in base}
+    for host, alias in localhost_alias_pairs(list(by_host), config=config):
+        entry = by_host[host]
+        rid = f"{entry.route_id}{_LOCALHOST_ROUTE_SUFFIX}"
+        if alias in seen or not _ROUTE_ID_RE.fullmatch(rid):
+            continue
+        seen.add(alias)
+        out.append(
+            LocalProxyRoute(
+                route_id=rid,
+                host=alias,
+                upstream_dial=entry.upstream_dial,
+            )
+        )
+    return out
+
+
 def _routing_env_dict(
     info: dict[str, Any],
     env_add: dict[str, str] | None,
@@ -387,7 +424,8 @@ def local_proxy_routes(
                 upstream_dial=upstream_dial,
             )
         )
-    return _expand_lan_proxy_routes(entries, info, config=config)
+    routes = _expand_lan_proxy_routes(entries, info, config=config)
+    return _expand_localhost_alias_routes(routes, entries, info, config=config)
 
 
 def _sanitize_route_label(label: str, *, field: str) -> str:
@@ -1257,6 +1295,9 @@ def _parse_route_id_metadata(route_id_value: str, host: str) -> tuple[str, str, 
     if lan_match:
         is_lan = True
         base = base[: lan_match.start()]
+    elif base.endswith(_LOCALHOST_ROUTE_SUFFIX):
+        is_lan = True  # a sibling route; ``proxy status`` files it by host
+        base = base[: -len(_LOCALHOST_ROUTE_SUFFIX)]
     host_suffix = _sanitize_route_label(host, field="host") if host else ""
     if host_suffix and base.endswith(f"-{host_suffix}"):
         base = base[: -(len(host_suffix) + 1)]
@@ -1276,6 +1317,8 @@ def _parent_route_id(route_id_value: str) -> str | None:
     """Canonical route ``@id`` for a LAN sibling (strip ``-lan-<ip-slug>`` suffix)."""
     lan_match = _LAN_ROUTE_SUFFIX_RE.search(route_id_value)
     if not lan_match:
+        if route_id_value.endswith(_LOCALHOST_ROUTE_SUFFIX):
+            return route_id_value[: -len(_LOCALHOST_ROUTE_SUFFIX)]
         return None
     return route_id_value[: lan_match.start()]
 
@@ -1336,12 +1379,28 @@ def proxy_status_lines() -> list[str]:
                         key=lambda row: row[0].lower(),
                     )
                     lan_sites = sorted(
-                        ((host, upstream) for is_lan, host, upstream in sites if is_lan),
+                        (
+                            (host, upstream)
+                            for is_lan, host, upstream in sites
+                            if is_lan and not host.endswith(".localhost")
+                        ),
+                        key=lambda row: row[0].lower(),
+                    )
+                    alias_sites = sorted(
+                        (
+                            (host, upstream)
+                            for is_lan, host, upstream in sites
+                            if is_lan and host.endswith(".localhost")
+                        ),
                         key=lambda row: row[0].lower(),
                     )
                     if local_sites:
                         lines.append("      local:")
                         for host, upstream in local_sites:
+                            lines.append(f"        {host} -> {upstream}")
+                    if alias_sites:
+                        lines.append("      localhost alias:")
+                        for host, upstream in alias_sites:
                             lines.append(f"        {host} -> {upstream}")
                     if lan_sites:
                         lines.append("      lan:")

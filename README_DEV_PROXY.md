@@ -75,6 +75,48 @@ local_proxy:
 
 See [README_LAN_ACCESS.md](README_LAN_ACCESS.md).
 
+### `*.localhost` alias for the Claude desktop browser pane (opt-in)
+
+The Claude desktop app's built-in browser pane blocks subrequests to names that merely resolve to
+loopback (such as `*.localdev.temp.build`) but allows `localhost` and any `*.localhost` name. To open a
+stack there, add an alias:
+
+```yaml
+local_proxy:
+  localhost_alias: true
+```
+
+Each canonical host gets a sibling: `myapp-dev.localdev.temp.build` also answers on
+`myapp-dev.localhost`, and `admin.myapp-dev.localdev.temp.build` on `admin.myapp-dev.localhost`. A
+worktree's alias follows its own origin (`myapp-dev-<slug>.localhost`). `dk <env>` prints the URLs and
+`dk <env> down` removes the routes. No host port is published and the shared proxy is not recreated.
+
+How it works, and its limits:
+
+- Only hosts under the dev `site_origin_base` (default `localdev.temp.build`) get an alias, because the
+  prefix carries the project and env and so cannot collide with another stack's. A host on another
+  domain, an IP or a single label gets none. If two hosts of one stack map to the same alias, the first
+  wins. The hosts are the resolved origins (worktree origins included) plus `DJANGO_ORIGIN` /
+  `DJANGO_EXTRA_ORIGINS`; routes, env, Caddy lists and the printout all use that one list.
+- Unlike the LAN routes, the alias route does **not** rewrite `Host`: the stack sees
+  `myapp-dev.localhost` as its Host, so a redirect or link Django builds from the request stays on a name
+  the pane allows (whether a consumer builds from `Host` or `X-Forwarded-Host` is consumer-dependent;
+  bero sets `USE_X_FORWARDED_HOST = True`). To make that work, `dk` appends the alias to the stack's own
+  Caddy site lists (`CADDY_SITE_ADDRESS`, `CADDY_DJANGO_SITE_ADDRESS`, `CADDY_METABASE_SITE_ADDRESS`,
+  `CADDY_DJANGO_SITE_HOSTS`, including values pinned in `info.yaml`) and to the settings that gate Host
+  and Origin: `DOMAIN` (`https://` origins), and for bero `BERO_EXTRA_ALLOWED_HOSTS` (bare hosts, bero's
+  `ALLOWED_HOSTS`) and `BERO_EXTRA_ORIGINS` (`https://` origins, bero's CSRF and CORS origins; the browser
+  sends `Origin: https://…localhost` on a POST). The alias is never put in `DJANGO_EXTRA_ORIGINS`,
+  because the proxy would register that as a base route.
+- Still canonical: `SITE_ORIGIN`, `BERO_ORIGIN`, `WAGTAILADMIN_BASE_URL` and anything built from them:
+  absolute links in API payloads and e-mails, Wagtail admin links, and (in bero) `LOGIN_REDIRECT_URL` /
+  `LOGOUT_REDIRECT_URL`, so after a login on the alias bero redirects to the canonical name, which the
+  pane blocks. Wagtail matches its `Site` on the Host it sees, so with an alias Host it falls back to the
+  default `Site` unless one exists for the alias. Cookies are per hostname (host-only in bero's dev setup),
+  so you sign in again on the alias.
+- Trust the proxy CA in the pane first (`dk proxy ca`).
+- Not verified yet with seeded data: login, Wagtail site matching, absolute links, WebAuthn (#335).
+
 ## Status
 
 `dk proxy status` shows whether the proxy is running and lists live sites, for example:
@@ -95,7 +137,7 @@ live sites:
         myapp-full.192-168-1-42.sslip.io -> myapp_full-caddy:80
 ```
 
-LAN magic-DNS routes are grouped under the same project/env as the canonical hostname, in a separate `lan:` section.
+LAN magic-DNS routes are grouped under the same project/env as the canonical hostname, in a separate `lan:` section; `*.localhost` aliases are listed under `localhost alias:`.
 
 ## Project requirements
 
