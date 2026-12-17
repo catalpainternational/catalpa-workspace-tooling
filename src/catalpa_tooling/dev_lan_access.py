@@ -297,6 +297,10 @@ _CADDY_ALIAS_KEYS = (
     "CADDY_METABASE_SITE_ADDRESS",
     "CADDY_DJANGO_SITE_HOSTS",
 )
+# Consumer settings that gate Host and CSRF/CORS origin (bero: ALLOWED_HOSTS, CSRF_TRUSTED_ORIGINS);
+# ``DOMAIN`` is read by other consumers. Never ``DJANGO_EXTRA_ORIGINS``: the proxy turns that into
+# a base route.
+_ALIAS_ENV_LIST_KEYS = ("DOMAIN", "BERO_EXTRA_ALLOWED_HOSTS", "BERO_EXTRA_ORIGINS")
 
 
 def localhost_alias_enabled(info: dict[str, Any]) -> bool:
@@ -312,19 +316,61 @@ def localhost_alias_enabled(info: dict[str, Any]) -> bool:
 def localhost_alias_for(site_host: str, *, config: "ProjectConfig | None" = None) -> str:
     """``admin.myapp-dev.localdev.temp.build`` -> ``admin.myapp-dev.localhost``.
 
-    The dev ``site_origin_base`` suffix is swapped for ``.localhost``; a host outside that base
-    keeps only its first label (``app.example.org`` -> ``app.localhost``). Returns ``""`` when
-    the host already is a ``localhost`` name (nothing to alias) or has no usable label.
+    Only hosts under the dev ``site_origin_base`` (with a non-empty prefix) get an alias: the prefix
+    carries the project and env, so two stacks cannot share one. Anything else (another domain, an
+    IP, a single label, the bare base, an existing ``localhost`` name) returns ``""``.
     """
     host = site_host.strip().rstrip(".").lower()
-    if not host or host == "localhost" or host.endswith(".localhost") or not _DNS_NAME_RE.match(host):
+    if not host or not _DNS_NAME_RE.match(host) or host == "localhost" or host.endswith(".localhost"):
         return ""
-    base_suffix = f".{_site_origin_base(config).lower()}"
-    if host.endswith(base_suffix) and len(host) > len(base_suffix):
-        prefix = host[: -len(base_suffix)]
-    else:
-        prefix = host.split(".")[0]
+    base_suffix = f".{_site_origin_base(config).strip('.').lower()}"
+    if not host.endswith(base_suffix):
+        return ""
+    prefix = host[: -len(base_suffix)]
     return f"{prefix}.{LOCALHOST_ALIAS_SUFFIX}" if prefix else ""
+
+
+def localhost_alias_pairs(
+    hosts: list[str],
+    *,
+    config: "ProjectConfig | None" = None,
+) -> list[tuple[str, str]]:
+    """``(canonical host, alias)`` per host, in order; a second host with the same alias is dropped."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set(hosts)
+    for host in hosts:
+        alias = localhost_alias_for(host, config=config)
+        if alias and alias not in seen:
+            seen.add(alias)
+            pairs.append((host, alias))
+    return pairs
+
+
+def localhost_alias_source_hosts(
+    info: dict[str, Any],
+    *,
+    config: "ProjectConfig | None" = None,
+    env_name: str = "",
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """The hosts the proxy registers base routes for: resolved origins, then ``DJANGO_*ORIGINS``.
+
+    Routes, ``DOMAIN``, the printout and the Caddy lists all start from this one list.
+    """
+    from catalpa_tooling.site_origin import django_site_hosts_from_env
+
+    if env is None:
+        block = info.get("env")
+        env = (
+            {str(k): str(v) for k, v in block.items() if v is not None}
+            if isinstance(block, dict)
+            else {}
+        )
+    hosts = collect_lan_site_hosts(info, config=config, env_name=env_name)
+    for host in django_site_hosts_from_env(env):
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def collect_localhost_alias_hosts(
@@ -332,16 +378,13 @@ def collect_localhost_alias_hosts(
     *,
     config: "ProjectConfig | None" = None,
     env_name: str = "",
+    env: dict[str, str] | None = None,
 ) -> list[str]:
-    """Alias hostnames for every resolved site host (worktree origins included), deduplicated."""
+    """Alias hostnames for every base host (worktree origins included), deduplicated."""
     if not localhost_alias_enabled(info):
         return []
-    out: list[str] = []
-    for host in collect_lan_site_hosts(info, config=config, env_name=env_name):
-        alias = localhost_alias_for(host, config=config)
-        if alias and alias not in out:
-            out.append(alias)
-    return out
+    hosts = localhost_alias_source_hosts(info, config=config, env_name=env_name, env=env)
+    return [alias for _host, alias in localhost_alias_pairs(hosts, config=config)]
 
 
 def format_localhost_alias_urls(
@@ -349,10 +392,11 @@ def format_localhost_alias_urls(
     *,
     config: "ProjectConfig | None" = None,
     env_name: str = "",
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     return [
         f"https://{host}"
-        for host in collect_localhost_alias_hosts(info, config=config, env_name=env_name)
+        for host in collect_localhost_alias_hosts(info, config=config, env_name=env_name, env=env)
     ]
 
 
@@ -361,10 +405,31 @@ def build_localhost_alias_env(
     *,
     config: "ProjectConfig | None" = None,
     env_name: str = "",
+    env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """``DOMAIN`` additions so Django accepts the alias host and its CSRF origin."""
-    urls = format_localhost_alias_urls(info, config=config, env_name=env_name)
-    return {"DOMAIN": ", ".join(urls)} if urls else {}
+    """Additions so the stack accepts the alias as a Host and as a CSRF/CORS origin."""
+    hosts = collect_localhost_alias_hosts(info, config=config, env_name=env_name, env=env)
+    if not hosts:
+        return {}
+    urls = [f"https://{h}" for h in hosts]
+    return {
+        "DOMAIN": ", ".join(urls),
+        "BERO_EXTRA_ALLOWED_HOSTS": ", ".join(hosts),
+        "BERO_EXTRA_ORIGINS": ", ".join(urls),
+    }
+
+
+def merge_localhost_alias_env(env_add: dict[str, str], alias_env: dict[str, str]) -> None:
+    """Append the alias values to ``env_add``'s lists (deduplicated, existing order first)."""
+    for key in _ALIAS_ENV_LIST_KEYS:
+        if key not in alias_env:
+            continue
+        merged: list[str] = []
+        for part in re.split(r"[, ]+", f"{env_add.get(key) or ''}, {alias_env[key]}"):
+            part = part.strip()
+            if part and part not in merged:
+                merged.append(part)
+        env_add[key] = ", ".join(merged)
 
 
 def apply_localhost_alias_caddy_addresses(
@@ -372,15 +437,22 @@ def apply_localhost_alias_caddy_addresses(
     info: dict[str, Any],
     *,
     config: "ProjectConfig | None" = None,
+    env_name: str = "",
 ) -> None:
-    """Append each canonical Caddy site address's alias (same scheme) to the stack's address lists.
+    """Append each aliased host's ``*.localhost`` name (same scheme) to the stack's Caddy site lists.
 
-    Works on whatever the keys hold at this point, so an address pinned in ``info.yaml`` gets its
-    alias too. Does not touch ``DJANGO_EXTRA_ORIGINS`` (the proxy would register the alias as a
-    base route).
+    Only hosts in the alias list (the ones that get a proxy route) are extended. Works on whatever
+    the keys hold at this point, so an address pinned in ``info.yaml`` gets its alias too. Does not
+    touch ``DJANGO_EXTRA_ORIGINS``.
     """
     if not localhost_alias_enabled(info):
         return
+    pairs = dict(
+        localhost_alias_pairs(
+            localhost_alias_source_hosts(info, config=config, env_name=env_name, env=env_add),
+            config=config,
+        )
+    )
     for key in _CADDY_ALIAS_KEYS:
         raw = (env_add.get(key) or "").strip()
         if not raw:
@@ -391,7 +463,7 @@ def apply_localhost_alias_caddy_addresses(
             scheme, sep, rest = token.partition("://")
             if not sep:
                 scheme, rest = "", token
-            alias = localhost_alias_for(rest, config=config)
+            alias = pairs.get(rest.strip().lower())
             if not alias:
                 continue
             extra = f"{scheme}://{alias}" if scheme else alias
@@ -406,10 +478,11 @@ def print_localhost_alias_urls(
     *,
     config: "ProjectConfig | None" = None,
     env_name: str = "",
+    env: dict[str, str] | None = None,
     file: TextIO | None = None,
 ) -> list[str]:
     out = sys.stderr if file is None else file
-    urls = format_localhost_alias_urls(info, config=config, env_name=env_name)
+    urls = format_localhost_alias_urls(info, config=config, env_name=env_name, env=env)
     if urls:
         print("Browser-pane URLs (*.localhost, trust CA once: `dk proxy ca`):", file=out)
         for url in urls:

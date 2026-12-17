@@ -522,23 +522,20 @@ def load_managed_deploy_context(
     # alias, so the stack's Caddy addresses get it too (below). SITE_ORIGIN stays canonical.
     from catalpa_tooling.dev_lan_access import (
         build_localhost_alias_env,
+        merge_localhost_alias_env,
         print_localhost_alias_urls,
     )
 
-    alias_env = build_localhost_alias_env(info, config=config, env_name=env_name)
+    alias_env = build_localhost_alias_env(info, config=config, env_name=env_name, env=env_add)
     if alias_env:
-        merged_domain: list[str] = []
-        for part in re.split(r"[, ]+", f"{env_add.get('DOMAIN') or ''}, {alias_env['DOMAIN']}"):
-            if part.strip() and part.strip() not in merged_domain:
-                merged_domain.append(part.strip())
-        env_add["DOMAIN"] = ", ".join(merged_domain)
-        print_localhost_alias_urls(info, config=config, env_name=env_name)
+        merge_localhost_alias_env(env_add, alias_env)
+        print_localhost_alias_urls(info, config=config, env_name=env_name, env=env_add)
 
     # LAN origins are merged after the initial Caddy-address pass.
     apply_django_caddy_site_hosts(env_add, force=True)
     from catalpa_tooling.dev_lan_access import apply_localhost_alias_caddy_addresses
 
-    apply_localhost_alias_caddy_addresses(env_add, info, config=config)
+    apply_localhost_alias_caddy_addresses(env_add, info, config=config, env_name=env_name)
 
     try:
         storage_volumes = parse_storage_volumes_from_info(info, config)

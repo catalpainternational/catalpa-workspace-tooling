@@ -45,7 +45,7 @@ from catalpa_tooling.dev_lan_access import (
     lan_dns_suffix_from_info,
     lan_hostname_for,
     localhost_alias_enabled,
-    localhost_alias_for,
+    localhost_alias_pairs,
 )
 
 LOCAL_PROXY_CONTAINER = "catalpa-local-proxy"
@@ -67,7 +67,7 @@ LOCAL_PROXY_CA_COMMON_NAME = "Catalpa Local Dev Root"
 LOCAL_PROXY_CA_MACHINE_ENV = "CATALPA_LOCAL_DEV_MACHINE"
 _ROUTE_ID_PREFIX = "local-proxy"
 _ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_LOCALHOST_ROUTE_SUFFIX = "-localhost"
+_LOCALHOST_ROUTE_SUFFIX = "-lh-alias"
 _LAN_ROUTE_SUFFIX_RE = re.compile(r"-lan-(?P<ip>\d+(?:-\d+)*)$")
 LOCAL_PROXY_UPSTREAM_PORT = 80
 
@@ -358,10 +358,11 @@ def _expand_localhost_alias_routes(
         return entries
     out = list(entries)
     seen = {e.host for e in entries}
-    for entry in base:
-        alias = localhost_alias_for(entry.host, config=config)
+    by_host = {e.host: e for e in base}
+    for host, alias in localhost_alias_pairs(list(by_host), config=config):
+        entry = by_host[host]
         rid = f"{entry.route_id}{_LOCALHOST_ROUTE_SUFFIX}"
-        if not alias or alias in seen or not _ROUTE_ID_RE.fullmatch(rid):
+        if alias in seen or not _ROUTE_ID_RE.fullmatch(rid):
             continue
         seen.add(alias)
         out.append(
