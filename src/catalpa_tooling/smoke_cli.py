@@ -987,24 +987,35 @@ def _refuse_worktree_env_mismatch(
 ) -> int:
     """Return 2 (with a message) when a worktree's overlay cannot apply to ``env_name``.
 
-    The overlay remaps only its ``base_env`` (normally ``dev``). Any other env run from a
+    The overlay remaps only its ``base_env`` (normally ``dev``). Any other local env run from a
     worktree would build the worktree's code into the **main** checkout's stack for that env,
-    so refuse rather than touch it (``full`` in a worktree is #105).
+    so refuse rather than touch it. ``dk <env> ...`` refuses the same way (``env_handlers``).
     """
-    from catalpa_tooling.worktree_overlay import WorktreeOverlayError, load_worktree_overlay
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
 
     try:
         overlay = load_worktree_overlay(config.repo_root)
     except WorktreeOverlayError:
         # Reported (and failed on) by the deploy-context load that follows.
         return 0
-    if overlay is None or env_name.strip() == overlay.base_env:
+    if overlay is None:
         return 0
+    try:
+        env_name = config.resolve_deploy_env_name(env_name) if config.has_deploy_paths else env_name
+    except Exception:  # an unknown env is reported by the deploy-context load that follows
+        pass
+    # Remote envs are refused here too: `tests` would build worktree code into a CI stack aimed
+    # at the remote host.
+    if not worktree_env_mismatch(overlay, env_name, None, include_remote=True):
+        return 0
+    what = f"--env {env_name}"
     print(
-        f"tests {log_prefix}: worktree {overlay.slug!r} isolates only its {overlay.base_env!r} "
-        f"stack; --env {env_name} would run this worktree's code against the main checkout's "
-        f"{env_name!r} stack. Use --env {overlay.base_env} here, or run --env {env_name} from "
-        f"the main checkout ({overlay.parent_repo_root or '..'}). See issue #105.",
+        f"tests {log_prefix}: {worktree_env_mismatch_message(overlay, env_name, what=what)}",
         file=sys.stderr,
     )
     return 2

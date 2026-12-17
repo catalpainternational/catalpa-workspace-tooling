@@ -52,7 +52,10 @@ SKIP_ENV_VAR = "DK_SKIP_STALE_STACK"
 _SKIP_ENV_COMMANDS = frozenset(
     {"docker", "zabbix", "storage", "ensure_volumes", "trust-caddy-cert"}
 )
-_SKIP_COMPOSE_VERBS = frozenset({"down", "stop", "kill", "rm", "pause", "ps", "logs", "config"})
+# Compose verbs that only read the stack. `--worktree` lets exactly these through for an env it does
+# not isolate (#105), so they must never reach the stale-stack hook: it can rebuild and `up -d`.
+READ_ONLY_COMPOSE_VERBS = frozenset({"ps", "logs", "config"})
+_SKIP_COMPOSE_VERBS = frozenset({"down", "stop", "kill", "rm", "pause"}) | READ_ONLY_COMPOSE_VERBS
 
 
 @dataclass(frozen=True)

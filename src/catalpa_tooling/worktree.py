@@ -1085,6 +1085,23 @@ def worktree_create(
             )
             return 1
 
+    base_info = _base_env_info(config, base_env)
+    if base_info is None:
+        print(
+            f"dk worktree create: base env {base_env!r} has no readable "
+            f"{config.deploy_envs_dir / (base_env or 'dev') / 'info.yaml'}; "
+            f"pass --base-env with one of the project's local envs.",
+            file=sys.stderr,
+        )
+        return 1
+    if str(base_info.get("docker_host") or "").strip().lower().startswith("ssh://"):
+        print(
+            f"dk worktree create: base env {base_env!r} deploys to a remote Docker host "
+            f"({base_info.get('docker_host')}); worktrees isolate local envs only.",
+            file=sys.stderr,
+        )
+        return 1
+
     # Collision on compose project / site_origin
     try:
         candidate = build_worktree_overlay(
@@ -1093,7 +1110,7 @@ def worktree_create(
             base_env=base_env,
             parent_repo_root=main_root,
             branch=branch,
-            base_info=_base_env_info(config, base_env),
+            base_info=base_info,
         )
     except WorktreeOverlayError as exc:
         print(f"dk worktree create: {exc}", file=sys.stderr)

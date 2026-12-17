@@ -27,7 +27,7 @@ uv run dk worktree context ${SLUG} --json
 uv run dk --worktree ${SLUG} context --json   # every origin, compose project, and base branch
 ```
 
-Inside this worktree, `dk ${BASE_ENV}` uses the remapped compose project and localdev hostnames.
+Inside this worktree, `dk ${BASE_ENV}` uses the remapped compose project and localdev hostnames. Other local envs (for example `dk full`) are not isolated here: commands that act on their stack exit 2 instead of touching the main checkout's stack.
 
 ## Rules
 

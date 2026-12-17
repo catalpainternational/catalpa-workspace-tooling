@@ -403,3 +403,40 @@ def force_worktree_origin_env(
     if extra_hosts:
         env_add["BERO_EXTRA_ALLOWED_HOSTS"] = ", ".join(extra_hosts)
         env_add["DJANGO_EXTRA_ORIGINS"] = ", ".join(origins[1:])
+
+
+def worktree_env_mismatch(
+    overlay: WorktreeOverlay | None,
+    env_name: str,
+    info: dict[str, Any] | None,
+    *,
+    include_remote: bool = False,
+) -> bool:
+    """True when ``env_name`` is a local env this worktree's overlay does not isolate.
+
+    The overlay remaps only its ``base_env``; any other local env run from the worktree would
+    act on the main checkout's stack for that env. Remote envs (``docker_host`` ``ssh://``) are
+    never refused: they are not isolated by worktrees at all (``include_remote`` refuses them
+    too, for ``tests``, which would build worktree code into a lean CI stack aimed at the host).
+    An unreadable ``info`` counts as local.
+    """
+    if overlay is None or env_name.strip() == overlay.base_env:
+        return False
+    if include_remote:
+        return True
+    docker_host = str((info or {}).get("docker_host") or "").strip()
+    return not docker_host.lower().startswith("ssh://")
+
+
+def worktree_env_mismatch_message(
+    overlay: WorktreeOverlay, env_name: str, *, what: str
+) -> str:
+    """Why ``what`` is refused for ``env_name`` here, and the ways out. One text for every caller."""
+    env = env_name.strip()
+    return (
+        f"worktree {overlay.slug!r} isolates only its {overlay.base_env!r} stack; {what} would act "
+        f"on the main checkout's {env!r} stack. Use {overlay.base_env!r} here, run {env!r} from "
+        f"the main checkout ({overlay.parent_repo_root or '..'}), or make a worktree whose base "
+        f"env is {env!r}, with its own compose project, using "
+        f"`dk worktree create <name> --base-env {env}` (a worktree has one base env)."
+    )

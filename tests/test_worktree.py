@@ -2890,3 +2890,190 @@ def test_primary_not_first_end_to_end(tmp_path: Path, isolated_tooling: None) ->
         "https://other-dev-demo.localdev.temp.build",
     ]
     assert remapped["site_origin"][0] == ov.site_origin
+
+
+# --- #105: a worktree refuses stack commands for a local env it does not isolate -----------------
+
+
+def _worktree_with_envs(tmp_path: Path) -> ProjectConfigT:
+    """A worktree whose base env is ``dev``, next to a local ``full`` and a remote ``staging``."""
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    base = yaml.safe_load((tmp_path / "docker" / "envs" / "dev" / "info.yaml").read_text())
+    for name, extra in (
+        ("full", {"env": {"compose_project_name": "app_local", "postgres_password": "x"}}),
+        ("staging", {"docker_host": "ssh://deploy@staging.example.test"}),
+    ):
+        info = {**base, **extra}
+        (tmp_path / "docker" / "envs" / name).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "docker" / "envs" / name / "info.yaml").write_text(yaml.safe_dump(info))
+    config = load_project_config(tmp_path)
+    write_worktree_overlay(
+        tmp_path,
+        build_worktree_overlay(
+            config, slug="demo", parent_repo_root=tmp_path, base_info=base
+        ),
+    )
+    return config
+
+
+def _parse(config: ProjectConfigT, *argv: str):
+    """Namespace from the real ``dk`` parser, so a renamed dest breaks these tests."""
+    from catalpa_tooling.dk_cli import _parse_dk
+    from catalpa_tooling.dk_parser import build_dk_parser
+
+    return _parse_dk(config, list(argv), build_dk_parser(config))
+
+
+_ACTING = [
+    ["full"],
+    ["full", "restart"],
+    ["full", "exec", "web", "sh"],
+    ["full", "stop"],
+    ["full", "compose", "up", "-d"],
+    ["full", "compose", "down", "-v"],
+    ["full", "compose", "ls"],
+    ["full", "compose", "images"],
+    ["full", "compose", "version"],
+    ["full", "compose", "-f", "x.yml", "config"],
+    ["full", "wipe"],
+    ["full", "manage", "check"],
+    ["full", "restore"],
+    ["full", "db", "restore"],
+    ["full", "bkp_db", "backup"],
+    ["full", "files", "restore"],
+    ["full", "bkp_files", "backup"],
+    ["full", "pull_media"],
+    ["full", "ensure_volumes"],
+    ["full", "storage", "ensure"],
+    ["full", "trust-caddy-cert"],
+    ["full", "docker", "ps"],
+]
+
+
+@pytest.mark.parametrize("argv", _ACTING, ids=[" ".join(a) for a in _ACTING])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_worktree_refuses_stack_commands_for_a_non_base_local_env(
+    tmp_path: Path,
+    isolated_tooling: None,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    dry_run: bool,
+) -> None:
+    from catalpa_tooling.env_handlers import handle_env_command
+
+    config = _worktree_with_envs(tmp_path)
+    try:
+        ns = _parse(config, *argv)
+    except SystemExit as exc:  # a renamed or removed subcommand must be fixed in _ACTING
+        raise AssertionError(f"the dk parser rejects {argv}") from exc
+    ns.dry_run = dry_run
+    assert handle_env_command(ns, config) == 2
+    err = capsys.readouterr().err
+    assert "isolates only its 'dev' stack" in err
+    assert "dk worktree create <name> --base-env full" in err
+    assert "one base env" in err
+
+
+_READ_ONLY = [
+    ["full", "ps"],
+    ["full", "logs"],
+    ["full", "compose", "config"],
+    ["full", "compose", "ps", "-a"],
+    ["full", "compose", "logs", "web"],
+]
+
+
+@pytest.mark.parametrize("argv", _READ_ONLY, ids=[" ".join(a) for a in _READ_ONLY])
+def test_worktree_read_only_commands_never_reach_the_stale_stack_hook(
+    tmp_path: Path,
+    isolated_tooling: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """Allowed here means the stale-stack hook (rebuild + `up -d`) must not run either."""
+    from catalpa_tooling import env_handlers
+
+    def boom(*a: object, **k: object) -> None:
+        raise AssertionError("stale-stack hook reached for a read-only command")
+
+    monkeypatch.setattr(env_handlers, "ensure_stack_matches_checkout", boom)
+    monkeypatch.setattr(env_handlers, "_run_compose_path", lambda *a, **k: 0)
+    monkeypatch.setattr(env_handlers, "sync_local_proxy_for_compose_action", lambda *a, **k: None)
+    config = _worktree_with_envs(tmp_path)
+    monkeypatch.setattr(type(config), "credentials_optional_for_env", lambda self, env: True)
+    assert env_handlers.handle_env_command(_parse(config, *argv), config) == 0
+    assert "runs against the main checkout's 'full' stack" in capsys.readouterr().err
+
+
+def test_worktree_info_for_another_env_runs_without_a_note(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.env_handlers import _refuse_worktree_other_env
+
+    config = _worktree_with_envs(tmp_path)
+    info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
+    assert _refuse_worktree_other_env(_parse(config, "full", "info"), config, "full", info) is None
+    assert capsys.readouterr().err == ""
+
+
+def test_worktree_check_ignores_the_base_env_remote_envs_and_main_checkout(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    from catalpa_tooling.env_handlers import _refuse_worktree_other_env
+
+    config = _worktree_with_envs(tmp_path)
+    for env in ("dev", "staging"):
+        info = yaml.safe_load((tmp_path / "docker" / "envs" / env / "info.yaml").read_text())
+        ns = _parse(config, env, "compose", "up", "-d")
+        assert _refuse_worktree_other_env(ns, config, env, info) is None
+    # No marker: the main checkout is never refused.
+    (tmp_path / ".catalpa-worktree.yaml").unlink()
+    info = yaml.safe_load((tmp_path / "docker" / "envs" / "full" / "info.yaml").read_text())
+    ns = _parse(config, "full", "compose", "up", "-d")
+    assert _refuse_worktree_other_env(ns, config, "full", info) is None
+
+
+def test_worktree_transfer_refuses_a_local_env_it_does_not_isolate(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from catalpa_tooling.dk_transfer import cmd_transfer
+
+    config = _worktree_with_envs(tmp_path)
+    for src, dst in (("dev", "full"), ("full", "dev")):
+        ns = _parse(config, "transfer", src, dst, "--dry-run")
+        assert cmd_transfer(ns, config) == 2
+        assert "isolates only its 'dev' stack" in capsys.readouterr().err
+
+
+def test_worktree_create_refuses_a_missing_or_remote_base_env(
+    tmp_path: Path, isolated_tooling: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    remote = {"compose_file": "compose.dev.yaml", "docker_host": "ssh://deploy@h.example.test"}
+    (tmp_path / "docker" / "envs" / "staging").mkdir(parents=True)
+    (tmp_path / "docker" / "envs" / "staging" / "info.yaml").write_text(yaml.safe_dump(remote))
+    git_init_commit(tmp_path)
+    config = load_project_config(tmp_path)
+    assert worktree_create(config, slug="x", base_env="nope", dry_run=True, seed=False) == 1
+    assert "no readable" in capsys.readouterr().err
+    assert worktree_create(config, slug="x", base_env="staging", dry_run=True, seed=False) == 1
+    assert "remote Docker host" in capsys.readouterr().err
+    assert worktree_create(config, slug="x", base_env="dev", dry_run=True, seed=False) == 0
+
+
+def test_worktree_create_refusal_leaves_no_worktree_or_branch(
+    tmp_path: Path, isolated_tooling: None
+) -> None:
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    git_init_commit(tmp_path)
+    config = load_project_config(tmp_path)
+    assert worktree_create(config, slug="x", base_env="nope", dry_run=False, seed=False) == 1
+    assert not (tmp_path / ".worktrees" / "x").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout
+    assert "worktree/x" not in branches and "x" not in branches.split()
