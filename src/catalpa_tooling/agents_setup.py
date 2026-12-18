@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 from dataclasses import dataclass
 from importlib.resources import files
 from importlib.resources.abc import Traversable
@@ -125,6 +126,7 @@ class ManagedFile:
     path: Path
     content: str
     bundled: str  # the bundled text without the marker, for adopting identical copies
+    also_adopts: str | None = None  # a second unmarked text adopted too (older installs)
 
 
 @dataclass(frozen=True)
@@ -196,9 +198,14 @@ def _managed_file(root: Path, rel: Path, source: Traversable) -> ManagedFile:
     return _managed_text(root, rel, source.read_text(encoding="utf-8"))
 
 
-def _managed_text(root: Path, rel: Path, bundled: str) -> ManagedFile:
+def _managed_text(
+    root: Path, rel: Path, bundled: str, *, also_adopts: str | None = None
+) -> ManagedFile:
     return ManagedFile(
-        path=root / rel, content=with_marker(bundled, name=rel.name), bundled=bundled
+        path=root / rel,
+        content=with_marker(bundled, name=rel.name),
+        bundled=bundled,
+        also_adopts=also_adopts,
     )
 
 
@@ -217,10 +224,12 @@ def dump_patterns(config: ProjectConfig) -> list[str]:
     if config.paths.fetch_metabase_db_dump:
         dumps.append(config.paths.fetch_metabase_db_dump)
     patterns: list[str] = []
-    for dump in dumps:
+    for raw in dumps:
+        # ``./a/b`` would become ``Read(/./a/b)``, which never matches.
+        dump = posixpath.normpath(raw)
         patterns.append(dump)
-        parent = Path(dump).parent.as_posix()
-        if parent not in (".", ""):
+        parent = posixpath.dirname(dump)
+        if parent:
             patterns.append(f"{parent}/**")
     patterns += DUMP_SUFFIX_PATTERNS
     return list(dict.fromkeys(patterns))
@@ -295,7 +304,8 @@ def _deny_rules(root: Path, config: ProjectConfig, *, force: bool = False) -> li
 
     A project that owns its ``.cursorignore`` (marker deleted, e.g. for a custom
     ``paths.deploy.envs_dir``) gets rules from its own patterns; otherwise from the bundle,
-    plus the dump lines from ``tooling.yaml``, which setup writes there (``force`` overwrites an owned one with it too).
+    plus the dump lines from ``tooling.yaml``, which setup writes there (``force`` overwrites
+    an owned one with it too).
     """
     path = root / CURSORIGNORE
     if not force and path.is_file() and not _is_managed(path):
@@ -458,7 +468,10 @@ def _settings_change(
 
 
 def _desired(root: Path, config: ProjectConfig) -> tuple[list[ManagedFile], list[ManagedLink]]:
-    wanted = [_managed_text(root, Path(CURSORIGNORE), cursorignore_text(config))]
+    raw = _bundle().joinpath("cursorignore").read_text(encoding="utf-8")
+    wanted = [
+        _managed_text(root, Path(CURSORIGNORE), cursorignore_text(config), also_adopts=raw)
+    ]
     for r in selected_rules(config):
         wanted += _rule_files(root, r)
     links: list[ManagedLink] = []
@@ -559,6 +572,7 @@ def plan_setup(*, repo_root: Path | None = None, force: bool = False) -> AgentsS
             or not f.path.exists()
             or _is_managed(f.path)
             or _text_matches(f.path, f.bundled)  # an unmarked copy of the same file: adopt it
+            or (f.also_adopts is not None and _text_matches(f.path, f.also_adopts))
         ):
             writes.append(f)
         else:

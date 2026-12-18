@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -16,12 +17,13 @@ from catalpa_tooling.agents_setup import (
     DUMP_SUFFIX_PATTERNS,
     claude_deny_rules,
     cursor_rule_to_claude,
+    dump_patterns,
     inspect_status,
     plan_remove,
     plan_setup,
     with_marker,
 )
-from catalpa_tooling.config import ProjectConfigError
+from catalpa_tooling.config import ProjectConfigError, load_project_config
 
 
 def _write_repo(repo: Path, *, agents: str = "", paths: str = "") -> None:
@@ -618,16 +620,16 @@ def test_status_reports_missing_dump_lines_as_outdated(
     assert inspect_status().ready
 
     # An install from before the dump lines: managed file and settings without them.
+    dump_lines = set(dump_patterns(load_project_config(tmp_path)))
     ignore = tmp_path / ".cursorignore"
-    kept = [
-        ln
-        for ln in ignore.read_text(encoding="utf-8").splitlines()
-        if ln.startswith("#") or not (ln.endswith(".custom") or "dumps" in ln or ln.startswith("*."))
-    ]
+    kept = [ln for ln in ignore.read_text(encoding="utf-8").splitlines() if ln not in dump_lines]
     ignore.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    dump_rules = {claude_deny_rules(p)[0] for p in dump_lines}
     settings_path = tmp_path / ".claude/settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["permissions"]["deny"] = [r for r in settings["permissions"]["deny"] if "dump" not in r and "*." not in r]
+    settings["permissions"]["deny"] = [
+        r for r in settings["permissions"]["deny"] if r not in dump_rules
+    ]
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
 
     assert not inspect_status().ready
@@ -642,11 +644,86 @@ def test_dump_lines_removed_with_remove(tmp_path: Path, monkeypatch: pytest.Monk
     _write_repo(tmp_path)
     monkeypatch.chdir(tmp_path)
     apply_setup(plan_setup())
+    assert "docker/postgres/dumps/db.custom" in _patterns(tmp_path)
+    assert "Read(/docker/postgres/dumps/db.custom)" in _deny(tmp_path)
 
     apply_remove(plan_remove())
 
     assert not (tmp_path / ".cursorignore").exists()
     assert not (tmp_path / ".claude/settings.json").exists()
+
+
+def test_dump_patterns_exact(tmp_path: Path) -> None:
+    _write_repo(tmp_path)
+    assert dump_patterns(load_project_config(tmp_path)) == [
+        "docker/postgres/dumps/db.custom",
+        "docker/postgres/dumps/**",
+        "*.custom",
+        "*.dump",
+        "*.sql.gz",
+        "*.pgdump",
+    ]
+    text = (tmp_path / "tooling.yaml").read_text(encoding="utf-8")
+    (tmp_path / "tooling.yaml").write_text(
+        text.replace(
+            "  fetch_db_dump: docker/postgres/dumps/db.custom\n",
+            "  fetch_db_dump: docker/postgres/dumps/db.custom\n"
+            "  fetch_metabase_db_dump: docker/mb/mb.custom\n",
+        ),
+        encoding="utf-8",
+    )
+    assert dump_patterns(load_project_config(tmp_path)) == [
+        "docker/postgres/dumps/db.custom",
+        "docker/postgres/dumps/**",
+        "docker/mb/mb.custom",
+        "docker/mb/**",
+        "*.custom",
+        "*.dump",
+        "*.sql.gz",
+        "*.pgdump",
+    ]
+
+
+def test_configured_dump_path_is_normalised(tmp_path: Path) -> None:
+    _write_repo(tmp_path)
+    text = (tmp_path / "tooling.yaml").read_text(encoding="utf-8")
+    (tmp_path / "tooling.yaml").write_text(
+        text.replace("docker/postgres/dumps/db.custom", "./docker/pg//db.custom"),
+        encoding="utf-8",
+    )
+    patterns = dump_patterns(load_project_config(tmp_path))
+    assert patterns[:2] == ["docker/pg/db.custom", "docker/pg/**"]
+    assert claude_deny_rules(patterns[0]) == ["Read(/docker/pg/db.custom)"]
+
+
+def test_unmarked_copy_of_plain_bundled_cursorignore_is_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    raw = (
+        files("catalpa_tooling").joinpath("share/agents/cursorignore").read_text(encoding="utf-8")
+    )
+    (tmp_path / ".cursorignore").write_text(raw, encoding="utf-8")
+
+    apply_setup(plan_setup())
+
+    assert MANAGED_MARKER in (tmp_path / ".cursorignore").read_text(encoding="utf-8")
+    assert set(dump_patterns(load_project_config(tmp_path))) <= set(_patterns(tmp_path))
+
+
+def test_unmarked_different_cursorignore_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".cursorignore").write_text(".env\n", encoding="utf-8")
+
+    plan = plan_setup()
+
+    assert tmp_path / ".cursorignore" in plan.skipped
+    apply_setup(plan)
+    assert (tmp_path / ".cursorignore").read_text(encoding="utf-8") == ".env\n"
 
 
 def test_owned_cursorignore_keeps_its_own_patterns(

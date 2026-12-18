@@ -128,12 +128,20 @@ built from `tooling.yaml`:
 - the folder of each, e.g. `docker/postgres/dumps/**` (skipped when the dump sits at the repo root)
 - the usual dump suffixes: `*.custom`, `*.dump`, `*.sql.gz`, `*.pgdump`
 
+The folder rule hides the dump's whole parent folder: a dump in `docker/postgres/` hides everything
+under `docker/postgres/`. Keep dumps in a folder of their own.
+
+A configured path such as `./a/b` or `a//b` is normalised first. Glob characters in a path
+(`[`, `*`, `?`) are not escaped and would be read as patterns; avoid them in dump paths.
+
 `*.sql` is not listed: it would also hide migrations, fixtures and schema files from agents. A plain
 SQL dump kept elsewhere is not covered unless you add it to your own `.cursorignore`.
 
 The lines follow `tooling.yaml`: change a dump path, re-run `uv run setup-agents`, and
-`setup-agents --status` reports an install without them as outdated. A project that has taken over
-`.cursorignore` (marker line deleted) keeps its own file and must add these lines itself.
+`setup-agents --status` reports an install without them as outdated. Because the suffix lines
+are always added, every install that was up to date shows as outdated in `--status` until
+`uv run setup-agents` is re-run. A project that has taken over `.cursorignore` (marker line
+deleted) gets nothing: it keeps its own file and must add these lines itself.
 
 Limits:
 
