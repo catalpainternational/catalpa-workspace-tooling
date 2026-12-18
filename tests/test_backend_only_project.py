@@ -45,6 +45,47 @@ def local_defaults():
         yield
 
 
+@pytest.fixture(autouse=True)
+def no_host_effects(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Nothing in this module may touch the host (#327).
+
+    `dk dev` on a developer machine talks to the shared local proxy's admin API
+    (127.0.0.1:2019) and to Docker. A run that reached them once registered a stray route on a
+    real proxy, and on CI it failed because no proxy was there. So: the proxy sync is replaced,
+    every socket connect fails the test, and `subprocess.run` is a recorder that answers success
+    and fails the test on anything that would start a long-lived container or leave the machine
+    (`docker run -d|exec|start|restart|create`, `doctl`, `ssh`; a one-shot `docker run --rm` is
+    only recorded). Returns the recorded argv lists.
+    """
+    import socket
+    import subprocess
+
+    from catalpa_tooling import env_handlers
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, *_a, **_k):
+        argv = [str(c) for c in cmd] if not isinstance(cmd, str) else [cmd]
+        ran.append(argv)
+        verb = argv[1] if argv[0] == "docker" and len(argv) > 1 else ""
+        detached_run = verb == "run" and bool({"-d", "--detach"} & set(argv))
+        if argv[0] in {"doctl", "ssh"} or detached_run or verb in {"exec", "start", "restart", "create"}:
+            pytest.fail(f"host command attempted in a test: {argv}")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def no_connect(*args, **_k):
+        pytest.fail(f"network connect attempted in a test: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **_k: pytest.fail(f"Popen: {a!r}"))
+    monkeypatch.setattr(socket.socket, "connect", no_connect)
+    monkeypatch.setattr(socket, "create_connection", no_connect)
+    monkeypatch.setattr(
+        env_handlers, "sync_local_proxy_for_compose_action", lambda *_a, **_k: 0
+    )
+    return ran
+
+
 @pytest.fixture
 def backend_only(tmp_path: Path) -> ProjectConfig:
     (tmp_path / "pyproject.toml").write_text('name = "bo"\n', encoding="utf-8")
@@ -473,20 +514,6 @@ def test_bare_dk_env_needs_no_ops(
     capsys: pytest.CaptureFixture[str],
     argv: tuple[str, ...],
 ) -> None:
-    import subprocess
-
-    # Hermetic: no docker is ever started. Every subprocess is recorded and answered with success.
-    commands: list[object] = []
-
-    def fake_run(cmd, *_a, **_k):
-        commands.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    def no_popen(*_a, **_k):
-        pytest.fail("a subprocess was started with Popen")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(subprocess, "Popen", no_popen)
     rc = _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)
     err = capsys.readouterr().err
     assert rc == 0, err
@@ -506,19 +533,8 @@ def test_env_declaring_storage_volumes_still_needs_ops(
 ) -> None:
     """`storage.volumes` (DigitalOcean attach/mount) is a host op: with no `ops:` the env refuses,
     for the bare form, `ensure_volumes` and `storage ensure` alike, and runs nothing."""
-    import subprocess
-
     (backend_only_dev.repo_root / "docker" / "envs" / "dev" / "info.yaml").write_text(
         STORAGE_INFO, encoding="utf-8"
     )
-    ran: list[list[str]] = []
-
-    def fake_run(cmd, *_a, **_k):
-        ran.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("Popen"))
     with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
         _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)
-    assert {c[0] for c in ran} & {"docker", "doctl", "ssh"} == set()
