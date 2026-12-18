@@ -93,8 +93,9 @@ def test_new_csrf_key_holds_only_schemed_origins(ctx) -> None:
         parsed = urlparse(origin)
         assert parsed.scheme in ("http", "https"), origin
         assert parsed.netloc and not parsed.path, origin
-    assert "https://stats.app-dev.localdev.temp.build" in origins
-    assert "https://stats.app-dev.localhost" in origins
+    assert {"https://stats.app-dev.localdev.temp.build", "https://stats.app-dev.localhost"} <= set(
+        origins
+    )
     # BERO_EXTRA_ORIGINS' alias origins are all in the new key.
     assert set(_split(ctx.env_add["BERO_EXTRA_ORIGINS"])) <= set(origins)
 
