@@ -423,9 +423,9 @@ def _run_compose_path(
 # Env commands that run the local stack and no host op: a project without `ops:` gets its
 # defaults for them (#327). `None` is a bare `dk <env>` and its implicit compose verbs. An
 # allow-list, so a new host op never silently inherits the defaults; backup, restore, transfer,
-# systemd and zabbix commands keep raising on a missing `ops:`. Left out on purpose: `storage`
-# (attaches and mounts DigitalOcean volumes), `pull_media`, `docker` (a passthrough that reads
-# no ops) and `wipe`.
+# systemd and zabbix commands keep raising on a missing `ops:`. Left out: `storage` (attaches and
+# mounts DigitalOcean volumes, a host op), `pull_media`, `wipe`, and `docker`, which no traced
+# local-stack path needs (it also reaches the logging reader on env-context load).
 _LOCAL_STACK_ENV_COMMANDS = frozenset(
     {None, "compose", "manage", "ensure_volumes", "trust-caddy-cert"}
 )

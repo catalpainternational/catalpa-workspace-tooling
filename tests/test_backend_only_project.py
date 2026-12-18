@@ -359,30 +359,6 @@ def test_the_fallback_is_scoped_to_the_compose_command(backend_only: ProjectConf
         ops_or_default(backend_only)
 
 
-def test_only_the_compose_env_command_enters_the_fallback(
-    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import argparse
-
-    from catalpa_tooling import env_handlers
-    from catalpa_tooling.config import ops_or_default
-
-    seen: dict[str, object] = {}
-
-    def spy(ns, config):
-        try:
-            ops_or_default(config)
-            seen[ns.env_command] = True
-        except ProjectConfigError:
-            seen[ns.env_command] = False
-        return 0
-
-    monkeypatch.setattr(env_handlers, "_handle_env_command", spy)
-    for command in ("compose", "db", "host", "wipe"):
-        env_handlers.handle_env_command(argparse.Namespace(env_command=command), backend_only)
-    assert seen == {"compose": True, "db": False, "host": False, "wipe": False}
-
-
 def test_dispatch_defaults_cover_local_stack_commands_and_no_host_op(
     backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -416,14 +392,6 @@ def test_dispatch_defaults_cover_local_stack_commands_and_no_host_op(
     assert {c for c, ok in seen.items() if not ok} == {
         "storage", "docker", "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
     }
-
-
-def test_storage_bindable_keys_use_defaults_only_in_local_stack(
-    local_defaults, backend_only: ProjectConfig
-) -> None:
-    from catalpa_tooling.storage_config import bindable_volume_keys
-
-    assert {"django_media", "postgres_data"} <= bindable_volume_keys(backend_only)
 
 
 # --- CLI level: `dk dev compose config` on a backend-only project (the issue's three errors) ---
@@ -525,16 +493,32 @@ def test_bare_dk_env_needs_no_ops(
     assert "no `ops:` section" not in err
 
 
-def test_storage_ensure_still_needs_ops(
-    backend_only_dev: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+STORAGE_INFO = (
+    "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n"
+    "storage:\n  volumes:\n    django_media:\n      path: /mnt/media\n"
+    "      digitalocean: {size_gb: 10}\n"
+)
+
+
+@pytest.mark.parametrize("argv", [("dev",), ("dev", "ensure_volumes"), ("dev", "storage", "ensure")])
+def test_env_declaring_storage_volumes_still_needs_ops(
+    backend_only_dev: ProjectConfig, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
 ) -> None:
-    """`storage ensure` attaches DigitalOcean volumes, a host op: the `bindable_volume_keys`
-    change must not make it proceed on defaults."""
+    """`storage.volumes` (DigitalOcean attach/mount) is a host op: with no `ops:` the env refuses,
+    for the bare form, `ensure_volumes` and `storage ensure` alike, and runs nothing."""
     import subprocess
 
-    monkeypatch.setattr(
-        subprocess, "run", lambda cmd, *_a, **_k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    (backend_only_dev.repo_root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        STORAGE_INFO, encoding="utf-8"
     )
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, *_a, **_k):
+        ran.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("Popen"))
     with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
-        _run_dk(monkeypatch, backend_only_dev.repo_root, "dev", "storage", "ensure")
+        _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)
+    assert {c[0] for c in ran} & {"docker", "doctl", "ssh"} == set()

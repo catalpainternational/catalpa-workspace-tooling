@@ -143,7 +143,7 @@ def local_ops_defaults() -> Iterator[None]:
     """Within this block, :func:`ops_or_default` falls back to the ``ops: {}`` defaults (#327).
 
     Entered by the env commands that run the local stack and no host op (``dk <env>``,
-    ``dk <env> compose ...``, ``manage``, ``storage``, ...), which read volume names and
+    ``dk <env> compose ...``, ``manage``, ``ensure_volumes``, ...), which read volume names and
     logging defaults. Everywhere else a missing ``ops:`` keeps
     raising, so backup, restore, transfer, systemd and zabbix commands behave as before.
     """
