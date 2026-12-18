@@ -195,7 +195,7 @@ def verify_public_dns_from_info(
     *,
     recovery_env_name: str | None = None,
 ) -> int:
-    """Verify ``site_origin`` / ``redirect_origins`` resolve to ``expected_ip`` via public DNS."""
+    """Verify ``site_origin`` / ``redirect_origins`` / ``dns_origins`` resolve to ``expected_ip`` via public DNS."""
     hostnames = dns_hostnames_from_info(info)
     if not hostnames:
         return 0

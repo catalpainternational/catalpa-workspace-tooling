@@ -40,7 +40,7 @@ native
 | `native.fetch_media.dk_env` | Legacy default env when `native.fetch` omitted (package default: `prod`) |
 | `native.fetch_media.dest` | Local media directory relative to repo root (default: `media`) |
 | `native.fetch_media.legacy` | Optional fixed host path for `--legacy-path` (`remote`, optional `ssh_host`, optional `default: true`) |
-| `native.reset_db.postgis` | If true, run `CREATE EXTENSION postgis` before migrate on host reset (default: `false`); for compose `db restore` / `dk transfer`, pre-creates PostGIS, grants catalog tables to the app user, and defaults compose `pg_restore` to `--role postgres` (unless `restore_as_super` or `pg_restore_args` sets another role) |
+| `native.reset_db.postgis` | If true, run `CREATE EXTENSION postgis` before migrate on host reset (default: `false`); for compose `db restore` / `dk transfer`, pre-creates PostGIS, grants catalog tables to the app user, and defaults compose `pg_restore` to `--role postgres` (unless `restore_as_super` or `pg_restore_args` sets another role), then hands every restored object except the extension's own to the app user (#163). Also applies to `dk worktree seed` |
 | `native.reset_db.restore_as_super` | If true (default: `false`), compose restore temporarily promotes ``APP_USER`` to superuser and reloads with ``--role APP_USER`` instead of the ``postgis`` default ``--role postgres`` — for dbsamizdat-friendly ownership while extension DDL/comments still succeed |
 | `native.reset_db.pg_restore_args` | Extra `pg_restore` flags for dump restore (`native reset-db`, `native pg-restore`, **`dk <env> db restore`**, **`dk transfer`**) — e.g. `--clean`, `--if-exists`, `--role=postgres` |
 | `native.reset_db.post_manage_commands` | `manage.py` argv lists after reset (local host, not compose exec) |
@@ -98,18 +98,23 @@ native:
 | `-o`, `--output` | `paths.fetch_db_dump` | Custom-format dump path |
 | `--env` | `native.fetch_media.dk_env` | Passed to `fetch_db.sh` as `FETCH_DK_ENV` |
 
-Requires `uv`, `bash`, and network/SSH access to the remote stack (same as `dk <env> bkp_db pgdump`).
+Requires `uv`, `bash`, and network/SSH access to the remote stack (same as `dk <env> db pgdump`).
 
 ## `fetch media`
 
-**Docker volume mode (default):** SSH to `docker_host` from `docker/envs/<env>/info.yaml`, `docker volume inspect` on `{compose_project}_{ops.restic.data_volume}` (default `{project}_django_media`), then `rsync` the volume mount path.
+**Default:** the env says where its media is, whichever runtime runs it (rsync adds and updates files, deletes none):
+
+- **compose:** the media mount from the compose file: a host directory (local envs), or the named volume `{compose_project}_{ops.restic.data_volume}` (default `{project}_django_media`), found with `docker volume inspect` over SSH to `docker_host`, then rsync from its mount path. Where rsync can't reach it (a local engine whose volumes the host can't read, as Docker Desktop's), or fails (an SSH user that can't read Docker's volumes), the media is copied with `tar` through the engine instead.
+- **rendered host (`runtime: quadlet`):** rsync from the media directory on the data volume, as the account.
+
+`--host` or `--compose-project` skip that: rsync from the named volume on that host / with that project, as before.
 
 | Option | Default | Notes |
 |--------|---------|--------|
 | `--env` | `native.fetch_media.dk_env` | Which `info.yaml` supplies `docker_host` / `compose_project_name` |
-| `--host` | from `info.yaml` | Override SSH target (`user@host` or bare hostname → `root@`) |
+| `--host` | from `info.yaml` | Override SSH target (`user@host` or bare hostname → `root@`); a compose volume |
 | `--dest` | `<repo>/native.fetch_media.dest` | Local destination |
-| `--partial` | off | Only `documents/` and `original_images/` |
+| `--partial` | off | Only `documents/` and `original_images/` (needs an rsync route) |
 | `--compose-project` | from `info.yaml` or `stack.compose_project_default` | Volume name prefix |
 | `--legacy-path` / `--no-legacy-path` | `native.fetch_media.legacy.default` (else off) | Use `native.fetch_media.legacy` instead of Docker volume |
 | `--remote` | `legacy.remote` | Remote directory when `--legacy-path` (override) |
@@ -181,7 +186,7 @@ native:
 
 ## `start`
 
-Runs Django and the frontend dev server together via [Honcho](https://github.com/nickstenning/honcho) (dependency of `catalpa-workspace-tooling`). Postgres must already be reachable (host Postgres or `uv run dk dev up -d db`).
+Runs Django and the frontend dev server together via [Honcho](https://github.com/nickstenning/honcho) (dependency of `catalpa-workspace-tooling`). Postgres must already be reachable (host Postgres or `uv run dk dev compose up -d db`).
 
 **Procfile resolution:**
 
@@ -225,4 +230,4 @@ Arguments after the subcommand are passed to the script. Unknown flags on `pg-re
 | CLI | Overlap |
 |-----|---------|
 | `scripts` | Non-`native-` shell helpers under `paths.scripts` (string or list; e.g. `fetch-db` → `fetch_db.sh`) |
-| `dk` | Remote deploy, `db pgdump`, `files push`, `pull_media` (tar volume export; `native fetch media` is rsync pull; `dk transfer` media defaults to rsync) |
+| `dk` | Remote deploy, `db pgdump`, `files push`, `pull_media` (deprecated: runs `fetch media`; `dk transfer` media defaults to rsync) |

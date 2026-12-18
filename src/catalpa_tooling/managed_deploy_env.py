@@ -15,7 +15,12 @@ from catalpa_tooling.backup_logging_env import apply_backup_logging_env
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.dk_stack import vite_build_metadata_env
 from catalpa_tooling.env_yaml import _credentials_to_env, _yaml_mapping_to_env
-from catalpa_tooling.images import _default_image_tag, _image_registry_from_config, _load_images_config
+from catalpa_tooling.images import (
+    _default_image_tag,
+    _image_registry_from_config,
+    _load_images_config,
+    deploy_platform_from_config,
+)
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.site_origin import (
     domain_env_from_origins,
@@ -118,7 +123,11 @@ def apply_worktree_overlay_for_env(
         return False, info, None, False
     if overlay is None:
         return True, info, None, False
-    remapped = apply_worktree_overlay_to_info(info, overlay, env_name=env_name)
+    try:
+        remapped = apply_worktree_overlay_to_info(info, overlay, env_name=env_name)
+    except WorktreeOverlayError as exc:
+        print(f"worktree overlay: {exc}", file=sys.stderr)
+        return False, info, None, False
     if remapped is None:
         return True, info, overlay, False
     print(
@@ -202,6 +211,50 @@ def print_managed_deploy_header(
     )
 
 
+def remote_env_site_origin_error(info: dict, config: ProjectConfig, env_name: str) -> str | None:
+    """Message when a remote env (non-local ``docker_host``) has no explicit ``site_origin``.
+
+    Local envs derive ``{slug}-{env}.{dev.site_origin_base}`` when ``site_origin`` is empty. A
+    remote env must not: that hostname is nobody's, and the app would send sign-in and invitation
+    links to it. ``_template/info.yaml`` ships ``site_origin: ""``, so a copied env hits this.
+    See issue #186.
+    """
+    from catalpa_tooling.local_proxy import docker_endpoint_is_local
+
+    docker_host = str(info.get("docker_host") or "").strip()
+    if docker_endpoint_is_local(docker_host):
+        return None
+    if parse_site_origins_from_info(info):
+        return None
+    info_path = config.deploy_envs_dir / env_name / "info.yaml"
+    try:
+        shown = info_path.relative_to(config.repo_root)
+    except ValueError:
+        shown = info_path
+    return (
+        f"{shown}: site_origin is empty; a remote env (docker_host={docker_host!r}) needs an "
+        "explicit site_origin (e.g. `site_origin: app.example.org`). dk derives a "
+        f"*.{config.dev.site_origin_base} hostname only for local envs."
+    )
+
+
+def stack_platform_for_env(
+    images_config: dict, *, docker_host: str, use_prepulled_registry: bool
+) -> str:
+    """``STACK_PLATFORM`` for ``dk <env>`` when ``info.yaml`` ``env:`` does not set it.
+
+    Local envs that build from source get ``""``, so a compose
+    ``platform: ${STACK_PLATFORM-linux/amd64}`` builds and runs natively. Remote envs, and
+    local envs that pull pinned registry images (published for the deploy platform only),
+    get ``images.yaml`` ``deploy_platform``.
+    """
+    from catalpa_tooling.local_proxy import docker_endpoint_is_local
+
+    if docker_endpoint_is_local(docker_host) and not use_prepulled_registry:
+        return ""
+    return deploy_platform_from_config(images_config)
+
+
 def load_managed_deploy_context(
     config: ProjectConfig,
     env_name: str,
@@ -210,6 +263,9 @@ def load_managed_deploy_context(
     compose_file: str | None = None,
     tag_override: str | None = None,
     apply_worktree: bool = True,
+    credentials: dict | None = None,
+    register_host_key: bool = True,
+    pgbackrest_env: bool = True,
 ) -> ManagedDeployContext | None:
     """Load ``info.yaml`` + ``credentials.yaml`` and build ``env_add`` for docker compose.
 
@@ -218,6 +274,12 @@ def load_managed_deploy_context(
     When ``apply_worktree`` is true and ``.catalpa-worktree.yaml`` is present for
     ``base_env``, remaps compose project + localdev origins for isolation.
     Prints summary to stderr. Returns None on missing files / SOPS failure.
+
+    ``credentials``, when given, is used in place of decrypting ``credentials.yaml`` (``dk <env>
+    render`` passes a marker per key, so nothing is decrypted). ``register_host_key=False``
+    skips adding ``docker_host`` to ``~/.ssh/known_hosts``, for callers that never connect.
+    ``pgbackrest_env=False`` skips the opted-in project's ``PGBACKREST_*`` variables and secret
+    sources (#149), for callers that build the context from markers and never run compose.
     """
     repo_root = config.repo_root
     deploy_dir = config.deploy_envs_dir / env_name
@@ -245,6 +307,11 @@ def load_managed_deploy_context(
         if compose_file is None:
             return None
 
+    origin_error = remote_env_site_origin_error(info, config, env_name)
+    if origin_error:
+        print(origin_error, file=sys.stderr)
+        return None
+
     site_origins_list = resolve_site_origins_for_env(info, config, env_name)
     site_origin = site_origins_list[0] if site_origins_list else ""
     site_origins = tuple(site_origins_list)
@@ -253,9 +320,13 @@ def load_managed_deploy_context(
 
     from catalpa_tooling.ssh_known_hosts import ensure_ssh_known_host_for_docker_host
 
-    kh_rc = ensure_ssh_known_host_for_docker_host(
-        str(docker_host or ""),
-        recovery_env_name=env_name,
+    kh_rc = (
+        ensure_ssh_known_host_for_docker_host(
+            str(docker_host or ""),
+            recovery_env_name=env_name,
+        )
+        if register_host_key
+        else 0
     )
     if kh_rc != 0:
         print(
@@ -264,6 +335,11 @@ def load_managed_deploy_context(
             file=sys.stderr,
         )
         return None
+    if register_host_key:
+        # Callers that never connect (render) pass register_host_key=False and skip this too.
+        from catalpa_tooling.ssh_reuse import share_docker_ssh_connections
+
+        share_docker_ssh_connections(str(docker_host or ""))
 
     images_config = _load_images_config(config)
     image_registry = _resolve_image_registry(info, images_config, config)
@@ -275,7 +351,9 @@ def load_managed_deploy_context(
     )
 
     creds: dict = {}
-    if not creds_path.is_file():
+    if credentials is not None:
+        creds = dict(credentials)
+    elif not creds_path.is_file():
         if config.credentials_optional_for_env(env_name):
             print(
                 f"Note: {creds_path} not found; using env from info.yaml only "
@@ -381,6 +459,15 @@ def load_managed_deploy_context(
     elif reg_from_images_yaml:
         env_add["STACK_IMAGE_REGISTRY"] = reg_from_images_yaml
 
+    env_add.setdefault(
+        "STACK_PLATFORM",
+        stack_platform_for_env(
+            images_config,
+            docker_host=str(docker_host or ""),
+            use_prepulled_registry=use_prepulled_registry,
+        ),
+    )
+
     if image_registry and effective_tag:
         env_add["Django_IMAGE"] = f"{image_registry}/{config.image_component('web')}:{effective_tag}"
         env_add["Caddy_IMAGE"] = f"{image_registry}/{config.image_component('proxy')}:{effective_tag}"
@@ -429,8 +516,25 @@ def load_managed_deploy_context(
         if lan_env:
             print_dev_lan_urls(info)
 
+    # #335: opt-in ``*.localhost`` alias for the Claude desktop browser pane. Same shape as the
+    # LAN merge: extra https origins appended to DOMAIN. The proxy does not rewrite Host for the
+    # alias, so the stack's Caddy addresses get it too (below). SITE_ORIGIN stays canonical.
+    from catalpa_tooling.dev_lan_access import (
+        build_localhost_alias_env,
+        merge_localhost_alias_env,
+        print_localhost_alias_urls,
+    )
+
+    alias_env = build_localhost_alias_env(info, config=config, env_name=env_name, env=env_add)
+    if alias_env:
+        merge_localhost_alias_env(env_add, alias_env)
+        print_localhost_alias_urls(info, config=config, env_name=env_name, env=env_add)
+
     # LAN origins are merged after the initial Caddy-address pass.
     apply_django_caddy_site_hosts(env_add, force=True)
+    from catalpa_tooling.dev_lan_access import apply_localhost_alias_caddy_addresses
+
+    apply_localhost_alias_caddy_addresses(env_add, info, config=config, env_name=env_name)
 
     try:
         storage_volumes = parse_storage_volumes_from_info(info, config)
@@ -441,6 +545,21 @@ def load_managed_deploy_context(
             print(str(exc), file=sys.stderr)
             return None
         raise
+
+    # The one place every compose path's env is built (#149): variables and secret sources for an
+    # opted-in project, nothing for one that isn't. Not for a context built from credential
+    # markers (`dk <env> render`, `fetch media` pass pgbackrest_env=False): those never run compose with these variables, and
+    # a marker-derived value would land in the render's settings, where the render maps the
+    # pgBackRest credentials itself.
+    if pgbackrest_env:
+        from catalpa_tooling.pgbackrest_env import apply_pgbackrest_env_from_compose
+
+        apply_pgbackrest_env_from_compose(config, compose_file, env_add)
+        # Same reasoning: secrets the base marks `x-dk-optional: true` get an empty source here
+        # when the env has no credential for them, so `up` doesn't refuse (#149 slice 9).
+        from catalpa_tooling.optional_secrets import apply_optional_secret_sources
+
+        apply_optional_secret_sources(config, compose_file, env_add)
 
     return ManagedDeployContext(
         env_name=env_name,

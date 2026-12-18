@@ -1,0 +1,5 @@
+# The slice-6 overlay: drops the two conf volumes. Only works when listed AFTER the base.
+services:
+  db:
+    volumes: !override
+      - postgres_data:/var/lib/postgresql

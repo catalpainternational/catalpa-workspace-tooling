@@ -22,7 +22,7 @@ from catalpa_tooling.cut_release_version import (
     parse_dev_branch,
     parse_v_tag,
 )
-from catalpa_tooling.run_cmd import format_shell_command
+from catalpa_tooling.redact import format_command_for_display
 
 CutMode = Literal["final", "beta", "next-branch"]
 
@@ -69,7 +69,7 @@ def _git(
     capture: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(repo), *args]
-    print(f"$ {format_shell_command(cmd)}", flush=True)
+    print(f"$ {format_command_for_display(cmd)}", flush=True)
     return subprocess.run(
         cmd,
         check=check,
@@ -317,7 +317,7 @@ def _gh_set_default_branch(repo: Path, branch: str) -> None:
         raise CutReleaseError(f"cannot parse GitHub repo from origin URL: {url}")
     slug = f"{m.group('owner')}/{m.group('name')}"
     cmd = ["gh", "repo", "edit", slug, "--default-branch", branch]
-    print(f"$ {format_shell_command(cmd)}", flush=True)
+    print(f"$ {format_command_for_display(cmd)}", flush=True)
     subprocess.run(cmd, check=True)
 
 

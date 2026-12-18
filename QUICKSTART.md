@@ -95,7 +95,9 @@ Local-only envs (`dev`, `full`, or names starting with `local_`) can omit creden
 
 ## 3. Write `tooling.yaml`
 
-Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) or a production consumer (ambulancia, JID, catalpa-site). Required top-level keys: `project`, `paths`, `stack`, `ops`.
+Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) or a production consumer (ambulancia, JID, catalpa-site). Required top-level keys: `project` and `paths`. `stack:`, `ops:` and `paths.deploy` are needed only by the commands that use them; `stack.healthcheck` is needed only by `dk tests guest` and `dk tests functional`, and `paths.frontend` only by the frontend commands (`native frontend`, `tests frontend`, the frontend build in `tests ci`, `tests guest` / `functional`, and the JavaScript scan of `tests compliance` when `compliance.javascript` has no `cwd`). A backend-only project can leave all of these, and `ops:`, out and still run `dk dev compose config` and the local `up` setup; a command that needs a missing one fails naming it. A project that leaves one out can still run `dk cut-release`, `tests compliance`, `scripts` and the shell setup commands.
+
+**Absent vs empty.** A section that is missing, or written as a bare `ops:` with nothing under it, means *not adopted*: commands that need it fail and name the section (the local compose commands, `dk dev compose config` and `up`, instead use the defaults for `ops`). `ops: {}`, or any mapping, means *adopted*: every key below that has a default takes it.
 
 ### `project` and `paths`
 
@@ -104,7 +106,7 @@ Start from [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_
 | `project.name`                                 | Slug for droplet names (`{name}-{env}`) and default localdev hostnames. | Prefer hyphens; underscores become hyphens on DigitalOcean. |
 | `project.root_marker`                          | File that must exist at repo root (usually `pyproject.toml`).           |                                                             |
 | `paths.backend`                                | Django project dir for `native manage` / `runserver`.                   |                                                             |
-| `paths.frontend`                               | Frontend dir for `native frontend` and smoke tests.                     | String or ordered list; the first entry is primary.         |
+| `paths.frontend`                               | Frontend dir for `native frontend` and smoke tests. Optional: omit the key for a backend-only project (a bare `frontend:` with no value is still an error). |                                                             |
 | `paths.scripts`                                | One directory or an **ordered list** (earlier wins on name clash).      |                                                             |
 | `paths.env_local`                              | Host env file for `native` (not `dk`).                                  |                                                             |
 | `paths.email_backend_dir`                      | Default `EMAIL_BACKEND_FOLDER` for host Django.                         |                                                             |
@@ -122,26 +124,36 @@ Override the manifest path with `TOOLING_CONFIG=/path/to/tooling.yaml` if needed
 | Key                                   | Purpose                                                                                   | Notes                                                                                        |
 | ------------------------------------- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `stack.compose_project_default`       | Fallback Compose project name.                                                            | Local: `{default}_{env}` if unset; remote: `{default}` unless `env.compose_project_name`.    |
-| `stack.services.web` / `proxy` / `db` | **Compose service names**, not container names.                                           | Used by `dk <env> manage`, backups, health, local proxy. Typical: `django` / `caddy` / `db`. |
-| `stack.images.registry_key`           | Key in `docker/images.yaml` (usually `image_registry`).                                   |                                                                                              |
+| `stack.services.web` / `proxy` / `db` | **Compose service names**, not container names.                                           | Optional; default `django` / `caddy` / `db`. Used by `dk <env> manage`, backups, health, local proxy. |
+| `stack.images.registry_key`           | Key in `docker/images.yaml` holding the registry.                                         | Optional; default `image_registry`.                                                          |
 | `stack.images.components`             | Image **repository names** under the registry (`web` / `proxy` / `db`).                   | e.g. `myapp`, `myapp-caddy`, `myapp-postgres`. Used by `dk push` and injected `*_IMAGE`.     |
-| `stack.healthcheck`                   | Service + URL for smoke / wait-for-healthy.                                               |                                                                                              |
+| `stack.healthcheck`                   | Service + URL for smoke / wait-for-healthy.                                               | `url` is required; `service` defaults to `stack.services.web`.                               |
 | `stack.origin_env_keys`               | Optional; defaults include `SITE_ORIGIN`, `DJANGO_ORIGIN`, `BERO_ORIGIN`.                 |                                                                                              |
 | `stack.build_placeholders`            | Dummy secrets so `dk build` / `dk push` can interpolate Compose without real credentials. |                                                                                              |
 | `stack.manage_user`                   | Optional; user (`django` or `uid:gid`) for `exec … ./manage.py`.                          | Set it when the image has no `USER` and drops privileges in its entrypoint. See below.        |
 
 ### `ops` (backups, systemd, transfer)
 
-Even if you are not enabling backups on day one, the parser **requires** `ops.pgbackrest`, `ops.zabbix`, and `ops.systemd_units`. Copy the minimal fixture and rename prefixes to your slug. Important fields:
+Every key under `ops:` is optional. A project that uses `ops:` only for local database work (for example `dk dev db restore` with `ops.post_db_restore` hooks) can write just those keys, or `ops: {}`. Deploy-host keys follow conventions every current consumer already uses and are derived from `project.name`; keys that differ per project are left unset, and the command that needs one names it.
 
-| Key                                                         | Purpose                                                   | Notes                                                          |
-| ----------------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------- |
-| `ops.install_prefix` / `config_dir` / `systemd_unit_prefix` | Paths and unit names on the deploy host.                  |                                                                |
-| `ops.transfer_workdir`                                      | Scratch dir for `dk transfer`.                            |                                                                |
-| `ops.default_db_container`                                  | Fallback container name for systemd / backup helpers.     | e.g. `myapp-db-1`. Must match real Compose naming on the host. |
-| `ops.pgbackrest.data_volume`                                | Compose **volume key** for PGDATA.                        | Default `postgres_data`; ambulancia uses `pgdata`.             |
-| `ops.restic.data_volume`                                    | Compose volume key for media (default `django_media`).    |                                                                |
-| `ops.pgbackrest.default_registry`                           | GHCR (or other) prefix for the Postgres image in backups. |                                                                |
+| Key                                   | Required?                       | Default                                      | Used by                                                                                         |
+| ------------------------------------- | ------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `ops.install_prefix`                  | no                              | `/opt/{name}`                                | `db`/`files install-systemd`, dc-backup offsite and S3 CLI installers                           |
+| `ops.config_dir`                      | no                              | `/etc/{name}`                                | install-systemd, Zabbix, dc-backup TLS (default `DC_BACKUP_CA_FILE` is `{config_dir}/tls/dc-backup-ca.crt`) |
+| `ops.systemd_unit_prefix`             | no                              | `{name}-`                                    | unit-name validation (at load when set; by install-systemd when derived), dc-backup offsite units |
+| `ops.transfer_workdir`                | no                              | `.{name}-transfer`                           | `dk transfer`, `dk worktree seed`                                                               |
+| `ops.systemd_units.*`                 | only for install-systemd        | empty lists (nothing invented)               | `db`/`files install-systemd`; with no units listed it stops and names `ops.systemd_units.<kind>` |
+| `ops.default_db_container`            | no                              | unset                                        | `install-systemd --dry-run` fallback when the db container can't be discovered                  |
+| `ops.zabbix.unit_name` / `userparams_file` | only for `dk <env> zabbix` | section unset                                | Zabbix agent commands, which stop and name `ops.zabbix` when it is missing                      |
+| `ops.pgbackrest.postgres_conf`        | no                              | `30-{name}-pgbackrest-archive.conf`          | `dk <env>`, `db init`/`configure`/`restore`: Postgres archive drop-in in `/etc/postgresql/conf.d` |
+| `ops.pgbackrest.pgbackrest_conf`      | no                              | `50-{name}-managed.conf`                     | same: managed drop-in in `/etc/pgbackrest/conf.d`                                               |
+| `ops.pgbackrest.default_registry`     | no                              | the `docker/images.yaml` registry            | naming the db image when `Postgres_IMAGE` and `STACK_IMAGE_REGISTRY` are unset                  |
+| `ops.pgbackrest.data_volume`          | no                              | `postgres_data`                              | Compose **volume key** for PGDATA (ambulancia uses `pgdata`)                                    |
+| `ops.restic.data_volume`              | no                              | `django_media`                               | Compose volume key restic backs up                                                              |
+
+`{name}` is `project.name` exactly as written. A key can only be derived when `project.name` is a plain slug (letters, digits, `_`, `.`, `-`); otherwise loading stops and names the key to set explicitly.
+
+The db image must load both conf directories with `include_dir` (every current consumer does). If your Postgres entrypoint also writes the archive or managed drop-in itself, set `postgres_conf` / `pgbackrest_conf` to the filenames the entrypoint uses, or dk and the entrypoint will each keep replacing the other's file. `dk` removes any other `*.conf` it finds in those volumes when it writes its own.
 
 Volume keys you later bind with `storage.volumes` in `info.yaml` must be one of: restic data volume, pgBackRest data volume, or `caddy_data`.
 
@@ -208,6 +220,7 @@ Rules that bite newcomers:
 
 - **`site_origin`** (hostname, URL, or list) is the source of truth. Tooling derives `SITE_ORIGIN`, `DOMAIN`, and (unless you override them) `CADDY_*_SITE_ADDRESS`. Prefer this over a deprecated top-level `domain`.
 - **`redirect_origins`** are TLS-terminating redirects only — not app hosts. Do not list the same host in both fields.
+- **`dns_origins`** lists extra names dk keeps DNS A records for (served through the stack's own env origins); DNS only, nothing is added to `DOMAIN` or Caddy. See README.
 - **`image_tag` + `image_registry`**: when both are set, `dk` pulls pre-built images and sets `Django_IMAGE` / `Caddy_IMAGE` / `Postgres_IMAGE`. For local `dev`/`full`, leave registry empty so you build from Dockerfiles.
 - **`env.compose_project_name`**: set it on **remote** envs so containers/volumes stay `{project}-db-1` / `{project}_pgdata` regardless of the checkout directory name. If Compose also uses `name: ${PROJECT_NAME}`, set **`PROJECT_NAME`** to the same value.
 - **`digitalocean.disabled: true`**: datacenter / TIC hosts with a hand-maintained `docker_host` (no droplet or DO DNS API).
@@ -260,6 +273,7 @@ A shared `include:` of a base stack plus a thin override file (as ambulancia doe
 On deploy, tooling sets some or all of:
 
 - `STACK_IMAGE_REGISTRY`, `STACK_IMAGE_TAG`
+- `STACK_PLATFORM` (see *Platform* below)
 - `Django_IMAGE`, `Caddy_IMAGE`, `Postgres_IMAGE` when registry **and** tag are known
 - `VITE_RELEASE`, `VITE_BUILD_TIME`, `VITE_GIT_SHA` (for SPA build args)
 - `SITE_ORIGIN`, `DOMAIN`, `CADDY_SITE_ADDRESS` (and optional admin/stats variants)
@@ -277,7 +291,28 @@ db:
 
 `dk build` / `dk push` use `paths.deploy.default_compose` and `stack.build_placeholders` so required `${SECRET}` interpolations have dummy values. Add any extra required build-time keys to `stack.build_placeholders`.
 
-Push builds **linux/amd64** for DigitalOcean droplets. Set `platform: linux/amd64` on those services if developers use Apple Silicon.
+### Platform: native locally, the deploy platform when pushed
+
+Servers run the platform in `docker/images.yaml` `deploy_platform` (default `linux/amd64`). Pin each built service like this, rather than to a literal platform:
+
+```yaml
+django:
+  platform: ${STACK_PLATFORM-linux/amd64}
+```
+
+`dk` sets `STACK_PLATFORM`:
+
+| Where | `STACK_PLATFORM` |
+| --- | --- |
+| `dk push`, and `dk <env>` for remote envs (`docker_host` set) | `deploy_platform` |
+| `dk <env>` for a local env that pulls a pinned `image_tag` | `deploy_platform` (registry images exist only for that platform) |
+| `dk <env>` for a local env that builds from source, and `dk build` | `""`, so images build and run natively (no amd64 emulation on Apple Silicon) |
+
+The `-` without a colon is deliberate. When the variable is unset, as in a plain `docker compose` run without dk, the pin stays amd64. When it is empty, compose drops the key.
+
+- To rehearse the deployed image locally, set `STACK_PLATFORM: linux/amd64` under `env:` in that env's `info.yaml`. A value there always wins.
+- `dk push` checks that every built image matches `deploy_platform` before pushing, whether or not the service pins one.
+- Local and pushed images share a local tag. After a `dk push` from an Apple Silicon machine, the next local `up` rebuilds natively once.
 
 ### Volumes: stable keys, explicit project prefix
 
@@ -314,7 +349,7 @@ storage:
       path: /mnt/myapp-media
 ```
 
-`dk <env> up` / `storage ensure` pre-creates those named volumes. You do **not** need `external: true` in Compose for binds to work.
+`dk <env>` / `storage ensure` pre-creates those named volumes. You do **not** need `external: true` in Compose for binds to work.
 
 ### Caddy and origins
 
@@ -347,19 +382,19 @@ Host `native` uses `paths.env_local` and a different default (`localhost:5432`).
 
 ```bash
 # Validate merge (no remote, no secret dump needed for structure)
-uv run dk dev config --services
+uv run dk dev compose config --services
 
 uv run dk proxy up          # once per machine; then trust CA
 uv run dk proxy trust
 
-uv run dk dev up -d
+uv run dk dev
 uv run dk dev ps
 # Site: https://<project>-dev.localdev.temp.build
 ```
 
-If Compose is invalid, fix service names / interpolations locally. Do not debug by running `dk staging config` (that decrypts remote secrets into the process env).
+If Compose is invalid, fix service names / interpolations locally. Do not debug by running `dk staging compose config` (that decrypts remote secrets into the process env).
 
-Host workflow (optional, Postgres on the machine or `dk dev up -d db`):
+Host workflow (optional, Postgres on the machine or `dk dev compose up -d db`):
 
 ```bash
 uv run native manage migrate
@@ -367,6 +402,8 @@ uv run native start          # Honcho: runserver + frontend
 ```
 
 ## 7. First remote environment (DigitalOcean droplet and deploy)
+
+`host create` also puts a DigitalOcean cloud firewall, `dk-<droplet>`, on every new droplet: SSH, HTTP, HTTPS (and HTTP/3) and ping in; out, only git over SSH, DNS, HTTP(S), NTP, mail and Zabbix. `digitalocean.firewall: false` in `info.yaml` makes none, and `digitalocean.firewall: {out_tcp: [5432]}` adds outbound ports. A droplet that already existed when `host create` ran keeps whatever firewall it has.
 
 Prefer `dk <env> host create` over a raw `dk digoc droplets create` so the env is named, linked, and DNS-synced in one flow. Examples use `staging`; `prod` is the same once `docker/envs/prod/info.yaml` exists.
 
@@ -391,13 +428,13 @@ digitalocean:
 
 ### Auth
 
-4. Install host `doctl`. Run `uv run dk digoc auth init` once per machine (remove a stale token with `dk digoc auth remove --context default`, or pass `-t TOKEN`).
+4. Install host `doctl`. Run `doctl auth init` once per machine (if a stored token is invalid, `doctl auth remove --context default` and then `doctl auth init` again, or pass `-t TOKEN`).
 5. The PAT must be able to **create a droplet and write DNS**. **Full Access** (`api:write`) is the simple choice. Granular scopes and 403 recipes: [README.md](README.md#digitalocean-pat-scopes).
 6. SSH keys must already exist on the DigitalOcean account. If the token cannot list keys, pass `--ssh-key ID` (repeatable) or set `digitalocean.ssh_keys`.
 
 ### Provision
 
-7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins`):
+7. Dry-run, then create (waits until the droplet is active, patches `docker_host`, registers `~/.ssh/known_hosts`, syncs DO A records for `site_origin` / `redirect_origins` / `dns_origins`; `--no-dns` leaves DNS alone (an IP `docker_host` still follows the droplet)):
 
 ```bash
 uv run dk staging --dry-run host create
@@ -425,11 +462,11 @@ gh auth refresh -s read:packages,delete:packages,write:packages
 
 `write:packages` is enough for the first push. Full GHCR scopes and cleanup 403s: [README.md](README.md#github-pat-scopes-ghcr).
 
-11. `uv run dk push` — build **linux/amd64**, push to GHCR, attach SBOMs (unless `--no-sbom`).
+11. `uv run dk push` — build for `deploy_platform` (default **linux/amd64**), push to GHCR, attach SBOMs (unless `--no-sbom`).
 12. Pin `image_tag` in `info.yaml` (or pass `--tag`) **and** keep `image_registry` set so the remote host pulls `Django_IMAGE` / `Caddy_IMAGE` / `Postgres_IMAGE`. Then:
 
 ```bash
-uv run dk staging up -d
+uv run dk staging
 uv run dk staging ps
 # first boot, if the app needs it:
 uv run dk staging manage migrate
@@ -465,7 +502,7 @@ When something fails, use [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (precedence o
 
 | Goal                            | Command                                                        |
 | ------------------------------- | -------------------------------------------------------------- |
-| Start local stack               | `dk dev up -d`                                                 |
+| Start local stack               | `dk dev`                                                 |
 | Logs / exec                     | `dk dev compose logs -f`, `dk dev compose exec <svc> sh`       |
 | Django in Compose               | `dk dev manage migrate`                                        |
 | Django on host                  | `native manage …` / `native runserver`                         |

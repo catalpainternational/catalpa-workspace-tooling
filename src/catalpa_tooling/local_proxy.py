@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import json
 import os
 import platform
+import random
 import re
+import shutil
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -34,11 +38,14 @@ if TYPE_CHECKING:
     from catalpa_tooling.config import ProjectConfig
 
 from catalpa_tooling.dev_lan_access import (
+    LOCAL_PROXY_CA_HTTP_PATH,
     detect_dev_lan_ipv4,
     ip_to_dns_label,
     lan_access_enabled,
     lan_dns_suffix_from_info,
     lan_hostname_for,
+    localhost_alias_enabled,
+    localhost_alias_pairs,
 )
 
 LOCAL_PROXY_CONTAINER = "catalpa-local-proxy"
@@ -60,6 +67,7 @@ LOCAL_PROXY_CA_COMMON_NAME = "Catalpa Local Dev Root"
 LOCAL_PROXY_CA_MACHINE_ENV = "CATALPA_LOCAL_DEV_MACHINE"
 _ROUTE_ID_PREFIX = "local-proxy"
 _ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_LOCALHOST_ROUTE_SUFFIX = "-lh-alias"
 _LAN_ROUTE_SUFFIX_RE = re.compile(r"-lan-(?P<ip>\d+(?:-\d+)*)$")
 LOCAL_PROXY_UPSTREAM_PORT = 80
 
@@ -333,6 +341,40 @@ def _expand_lan_proxy_routes(
     return out
 
 
+def _expand_localhost_alias_routes(
+    entries: list[LocalProxyRoute],
+    base: list[LocalProxyRoute],
+    info: dict[str, Any],
+    *,
+    config: ProjectConfig | None = None,
+) -> list[LocalProxyRoute]:
+    """Add a ``*.localhost`` sibling (same upstream) per base route (#335).
+
+    Unlike the LAN routes the Host header is **not** rewritten: the stack sees the alias as its Host
+    (so redirects built from it stay on a name the browser pane allows), and the stack's Caddy site
+    addresses and ``DOMAIN`` carry the alias instead (``apply_localhost_alias_caddy_addresses``).
+    """
+    if not localhost_alias_enabled(info):
+        return entries
+    out = list(entries)
+    seen = {e.host for e in entries}
+    by_host = {e.host: e for e in base}
+    for host, alias in localhost_alias_pairs(list(by_host), config=config):
+        entry = by_host[host]
+        rid = f"{entry.route_id}{_LOCALHOST_ROUTE_SUFFIX}"
+        if alias in seen or not _ROUTE_ID_RE.fullmatch(rid):
+            continue
+        seen.add(alias)
+        out.append(
+            LocalProxyRoute(
+                route_id=rid,
+                host=alias,
+                upstream_dial=entry.upstream_dial,
+            )
+        )
+    return out
+
+
 def _routing_env_dict(
     info: dict[str, Any],
     env_add: dict[str, str] | None,
@@ -382,7 +424,8 @@ def local_proxy_routes(
                 upstream_dial=upstream_dial,
             )
         )
-    return _expand_lan_proxy_routes(entries, info, config=config)
+    routes = _expand_lan_proxy_routes(entries, info, config=config)
+    return _expand_localhost_alias_routes(routes, entries, info, config=config)
 
 
 def _sanitize_route_label(label: str, *, field: str) -> str:
@@ -431,7 +474,7 @@ def _admin_request(
     method: str,
     path: str,
     *,
-    body: dict[str, Any] | None = None,
+    body: dict[str, Any] | list[Any] | None = None,
     timeout: float = 10.0,
 ) -> tuple[int, str]:
     url = f"{LOCAL_PROXY_ADMIN_URL.rstrip('/')}{path}"
@@ -523,6 +566,134 @@ def proxy_caddyfile_mount_is_stale() -> bool:
     if source is None:
         return False
     return not Path(source).is_file()
+
+
+def _file_sha12(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def install_bundled_caddyfile() -> Path:
+    """Copy the bundled Caddyfile into ``local_proxy_data_dir()`` and return that copy.
+
+    The proxy is machine-wide, so what it mounts must not live in one checkout's venv, which
+    gets rebuilt or removed (#183). The copy is named by content (``Caddyfile.<sha12>``) and is
+    only ever *created*, never rewritten: tooling versions with different Caddyfiles each get
+    their own file instead of fighting over one, and a running container's single-file bind
+    mount (which follows the inode) is never changed under it. Old copies are tiny and left.
+
+    Two ``dk`` processes may install the same hash at once. Each writes its own temp file
+    (named by pid) and renames it onto the same target: both hold identical bytes, rename is
+    atomic, and a reader sees either no file or a complete one, never a partial write.
+
+    If the data dir cannot be written, falls back to the bundled path (the pre-#183 behaviour)
+    and says that this brings the vanished-venv problem back.
+    """
+    bundled = local_proxy_caddyfile_path()
+    data_dir = local_proxy_data_dir()
+    tmp = data_dir / f".Caddyfile.{os.getpid()}.tmp"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        target = data_dir / f"Caddyfile.{_file_sha12(bundled)}"
+        if not target.is_file():
+            shutil.copyfile(bundled, tmp)
+            tmp.chmod(0o644)
+            os.replace(tmp, target)
+        return target
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        print(
+            f"Could not copy the Caddyfile into {data_dir} ({exc}); mounting the bundled one "
+            f"from {bundled} instead. That file lives in a project venv, so if that venv is "
+            "rebuilt or removed the proxy cannot be restarted (#183). Make the folder writable "
+            "to avoid this.",
+            file=sys.stderr,
+        )
+        return bundled
+
+
+def proxy_mount_recovery_text() -> str:
+    return (
+        "To fix it, run `dk proxy down` then `dk proxy up`. That recreates the proxy for every "
+        "local project and drops their routes, so run `dk <env> up` again in each project "
+        "afterwards. The local CA is kept."
+    )
+
+
+def _caddyfile_coupling(text: str) -> dict[str, str]:
+    """Values in a Caddyfile that the Python side depends on (#70)."""
+    found: dict[str, str] = {}
+    if m := re.search(r'root_cn\s+"([^"(]*?)\s*(?:\(|")', text):
+        found["CA common name (root_cn)"] = m.group(1)
+    if m := re.search(r"^\s*admin\s+(\S+)", text, re.MULTILINE):
+        found["admin bind"] = m.group(1)
+    if m := re.search(r"handle_path\s+(\S+)", text):
+        found["CA download path"] = m.group(1)
+    return found
+
+
+def expected_caddyfile_coupling() -> dict[str, str]:
+    return {
+        "CA common name (root_cn)": LOCAL_PROXY_CA_COMMON_NAME,
+        "admin bind": "0.0.0.0:" + LOCAL_PROXY_ADMIN_URL.rsplit(":", 1)[1],
+        "CA download path": LOCAL_PROXY_CA_HTTP_PATH,
+    }
+
+
+def proxy_caddyfile_mount_problem() -> str | None:
+    """Missing-mount fault on the *existing* proxy, as plain words, or ``None``.
+
+    The proxy still serves (it holds its mount) but cannot be restarted (#183). "Missing" means
+    the source is absent or not a regular file: Docker creates a root-owned *directory* at a
+    missing bind source, which then fails the same way. The path is checked on this host, which
+    is unverified for engines that report a VM-side path (Docker Desktop with WSL). A container
+    with no inspectable mount counts as fine.
+    """
+    source = proxy_caddyfile_mount_source()
+    if source is None or Path(source).is_file():
+        return None
+    return (
+        f"The running {LOCAL_PROXY_CONTAINER!r} bind-mounts a Caddyfile that is missing or is "
+        f"not a file ({source}), probably from a project venv that was rebuilt or removed. It "
+        "keeps serving, but it cannot be restarted until this is fixed. If a directory has "
+        "appeared at that path, remove it by hand. "
+        + proxy_mount_recovery_text()
+    )
+
+
+def proxy_caddyfile_mismatch_note() -> str | None:
+    """One line when the live mount file differs from the bundled one, else ``None``.
+
+    Only for `dk proxy up` / `status`: printing it on every compose ``up`` would nag each
+    project whose tooling differs from the one that made the proxy, the churn #66 avoided.
+    Says whether the difference touches what the Python side relies on (#70).
+    """
+    source = proxy_caddyfile_mount_source()
+    if source is None or not Path(source).is_file():
+        return None
+    try:
+        mounted = Path(source).read_text(encoding="utf-8")
+        bundled = local_proxy_caddyfile_path().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if mounted == bundled:
+        return None
+    expected = expected_caddyfile_coupling()
+    got = _caddyfile_coupling(mounted)
+    broken = [k for k, v in expected.items() if got.get(k) != v]
+    if broken:
+        return (
+            f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a Caddyfile ({source}) whose "
+            f"{', '.join(broken)} differ from what this dk expects, so CA trust or the admin API "
+            "may misbehave. If you see that, `dk proxy down` then `dk proxy up` recreates it "
+            "(this drops the routes of every local project; do not do it for a proxy you built "
+            "by hand from docs/PODMAN.md)."
+        )
+    return (
+        f"Note: the running {LOCAL_PROXY_CONTAINER!r} uses a different bootstrap Caddyfile "
+        f"({source}). The CA name, admin bind and CA download path match what this dk expects, "
+        "so nothing needs doing."
+    )
 
 
 _LOCAL_DOCKER_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -657,8 +828,13 @@ def ensure_proxy_on_network(*, dry_run: bool = False) -> int:
     return connected.returncode
 
 
-def ensure_proxy_running(*, dry_run: bool = False) -> int:
-    """Start ``catalpa-local-proxy`` if it is not already running."""
+def ensure_proxy_running(*, dry_run: bool = False, note_mismatch: bool = False) -> int:
+    """Start ``catalpa-local-proxy`` if it is not already running.
+
+    For an already-running proxy, a vanished Caddyfile mount is printed every time (a real fault)
+    but never fails the call; ``note_mismatch`` also prints a content-difference note, which only
+    the ``dk proxy`` commands ask for.
+    """
     # Guarded here rather than only in `dk proxy`, because `dk <env> up` and `worktree up` reach
     # this too — and this is where the container gets recreated.
     rc = require_local_docker_endpoint(action="start the local dev proxy")
@@ -669,6 +845,12 @@ def ensure_proxy_running(*, dry_run: bool = False) -> int:
         return rc
 
     if proxy_container_id():
+        for line in (
+            proxy_caddyfile_mount_problem(),
+            proxy_caddyfile_mismatch_note() if note_mismatch else None,
+        ):
+            if line:
+                print(f"dk proxy: {line}", file=sys.stderr)
         return ensure_proxy_on_network(dry_run=dry_run)
 
     caddyfile = local_proxy_caddyfile_path()
@@ -697,8 +879,8 @@ def ensure_proxy_running(*, dry_run: bool = False) -> int:
             )
         if recreate_reason:
             print(
-                f"Existing {LOCAL_PROXY_CONTAINER!r} {recreate_reason}; recreating it from "
-                f"{caddyfile}. The local CA is persisted on the host and is kept.",
+                f"Existing {LOCAL_PROXY_CONTAINER!r} {recreate_reason}; recreating it with a "
+                f"Caddyfile copied into {local_proxy_data_dir()}. The local CA is persisted on the host and is kept.",
                 file=sys.stderr,
             )
             removed = run_cmd(
@@ -727,6 +909,7 @@ def ensure_proxy_running(*, dry_run: bool = False) -> int:
 
     data_dir = local_proxy_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
+    mounted_caddyfile = install_bundled_caddyfile()
     cmd = [
         "docker",
         "run",
@@ -748,7 +931,7 @@ def ensure_proxy_running(*, dry_run: bool = False) -> int:
         "-v",
         f"{data_dir}:/data",
         "-v",
-        f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+        f"{mounted_caddyfile}:/etc/caddy/Caddyfile:ro",
         CADDY_IMAGE,
         "caddy",
         "run",
@@ -962,28 +1145,8 @@ def upsert_route(
         )
         return 0
 
-    server_name = _https_server_name()
-    server_path = f"/config/apps/http/servers/{server_name}"
-    status, payload = _admin_request("GET", server_path)
-    if status >= 400:
-        print(
-            f"Failed to read local proxy server {server_name!r} (HTTP {status}): {payload}",
-            file=sys.stderr,
-        )
-        return 1
-    server = json.loads(payload) if payload.strip() else {}
-    if not isinstance(server, dict):
-        server = {}
-    routes = server.get("routes")
-    if not isinstance(routes, list):
-        routes = []
-    routes = [
-        r for r in routes if not (isinstance(r, dict) and r.get("@id") == route_id_value)
-    ]
-    routes.append(body)
-    server["routes"] = routes
-
-    status, detail = _admin_request("PATCH", server_path, body=server)
+    routes_path = f"/config/apps/http/servers/{_https_server_name()}/routes"
+    status, detail = _write_route(route_id_value, body, routes_path)
     if status >= 400:
         print(
             f"Failed to register local proxy route {route_id_value!r} "
@@ -991,7 +1154,85 @@ def upsert_route(
             file=sys.stderr,
         )
         return 1
-    return 0
+    return _verify_route_present(route_id_value, host, routes_path)
+
+
+# Each write below is one Caddy admin call, and Caddy applies admin changes one at a time. A
+# lost race therefore shows up as a failed call, never as a silently overwritten route, and is
+# retried. These are enough for every `dk … up` on one machine to settle.
+_ROUTE_WRITE_ATTEMPTS = 5
+
+
+def _write_route(route_id_value: str, body: dict[str, Any], routes_path: str) -> tuple[int, str]:
+    """Replace route ``route_id_value`` in place, or append it. Touches no other route.
+
+    ``upsert_route`` used to GET the whole server block, edit its route list and PATCH the
+    block back. Two ``dk worktree up`` runs in the same second each wrote a list without the
+    other's route, and one host dropped out of the proxy (issue #110). Here:
+
+    - ``PATCH /id/<route id>`` replaces the route if it exists;
+    - otherwise ``POST …/routes`` appends it, or ``PUT …/routes`` creates the list when the
+      server has none yet (the bootstrap ``:443 {}`` has none).
+
+    If another run wins the race in between (it added the same ``@id`` first, or created the
+    list first), Caddy rejects this run's write, and the loop tries again from the PATCH.
+
+    While it loads a new config, Caddy can also close an admin connection without replying.
+    That is retried the same way. Starting again from the PATCH is safe even if the dropped
+    write did land: the route then exists, and the PATCH replaces it in place.
+    """
+    status, detail = 0, ""
+    for attempt in range(_ROUTE_WRITE_ATTEMPTS):
+        if attempt:
+            _route_retry_pause(attempt)
+        try:
+            status, detail = _admin_request("PATCH", f"/id/{route_id_value}", body=body)
+            if status != 404:  # replaced, or an error that retrying won't fix
+                return status, detail
+            list_status, payload = _admin_request("GET", routes_path)
+            if list_status < 400 and payload.strip() not in ("", "null"):
+                status, detail = _admin_request("POST", routes_path, body=body)
+            else:
+                status, detail = _admin_request("PUT", routes_path, body=[body])
+        except LocalProxyConfigError as e:
+            if attempt == _ROUTE_WRITE_ATTEMPTS - 1:
+                raise
+            status, detail = 503, str(e)
+            continue
+        if status < 400:
+            return status, detail
+    return status, detail
+
+
+def _route_retry_pause(attempt: int) -> None:
+    """Short, jittered back-off so racing runs stop colliding on the same reload."""
+    time.sleep(random.uniform(0.05, 0.2) * attempt)
+
+
+def _verify_route_present(route_id_value: str, host: str, routes_path: str) -> int:
+    """Read the routes back so a lost write fails here, not later as a TLS error (issue #110)."""
+    for attempt in range(_ROUTE_WRITE_ATTEMPTS):
+        try:
+            status, payload = _admin_request("GET", routes_path)
+            break
+        except LocalProxyConfigError:
+            if attempt == _ROUTE_WRITE_ATTEMPTS - 1:
+                raise
+            _route_retry_pause(attempt + 1)
+    routes: Any = []
+    if status < 400 and payload.strip():
+        with contextlib.suppress(json.JSONDecodeError):
+            routes = json.loads(payload)
+    for route in routes if isinstance(routes, list) else []:
+        if isinstance(route, dict) and route.get("@id") == route_id_value:
+            if _route_host_from_config(route) == host:
+                return 0
+    print(
+        f"Local proxy route {route_id_value!r} for {host!r} is missing after it was written "
+        f"(HTTP {status} reading {routes_path}). Re-run `dk … up` to register it again.",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def remove_route(route_id_value: str, *, dry_run: bool = False) -> int:
@@ -1054,6 +1295,9 @@ def _parse_route_id_metadata(route_id_value: str, host: str) -> tuple[str, str, 
     if lan_match:
         is_lan = True
         base = base[: lan_match.start()]
+    elif base.endswith(_LOCALHOST_ROUTE_SUFFIX):
+        is_lan = True  # a sibling route; ``proxy status`` files it by host
+        base = base[: -len(_LOCALHOST_ROUTE_SUFFIX)]
     host_suffix = _sanitize_route_label(host, field="host") if host else ""
     if host_suffix and base.endswith(f"-{host_suffix}"):
         base = base[: -(len(host_suffix) + 1)]
@@ -1073,6 +1317,8 @@ def _parent_route_id(route_id_value: str) -> str | None:
     """Canonical route ``@id`` for a LAN sibling (strip ``-lan-<ip-slug>`` suffix)."""
     lan_match = _LAN_ROUTE_SUFFIX_RE.search(route_id_value)
     if not lan_match:
+        if route_id_value.endswith(_LOCALHOST_ROUTE_SUFFIX):
+            return route_id_value[: -len(_LOCALHOST_ROUTE_SUFFIX)]
         return None
     return route_id_value[: lan_match.start()]
 
@@ -1133,12 +1379,28 @@ def proxy_status_lines() -> list[str]:
                         key=lambda row: row[0].lower(),
                     )
                     lan_sites = sorted(
-                        ((host, upstream) for is_lan, host, upstream in sites if is_lan),
+                        (
+                            (host, upstream)
+                            for is_lan, host, upstream in sites
+                            if is_lan and not host.endswith(".localhost")
+                        ),
+                        key=lambda row: row[0].lower(),
+                    )
+                    alias_sites = sorted(
+                        (
+                            (host, upstream)
+                            for is_lan, host, upstream in sites
+                            if is_lan and host.endswith(".localhost")
+                        ),
                         key=lambda row: row[0].lower(),
                     )
                     if local_sites:
                         lines.append("      local:")
                         for host, upstream in local_sites:
+                            lines.append(f"        {host} -> {upstream}")
+                    if alias_sites:
+                        lines.append("      localhost alias:")
+                        for host, upstream in alias_sites:
                             lines.append(f"        {host} -> {upstream}")
                     if lan_sites:
                         lines.append("      lan:")
@@ -1155,6 +1417,10 @@ def print_proxy_status(*, file: TextIO | None = None) -> None:
     out = sys.stderr if file is None else file
     for line in proxy_status_lines():
         print(line, file=out)
+    if proxy_container_id():
+        for note in (proxy_caddyfile_mount_problem(), proxy_caddyfile_mismatch_note()):
+            if note:
+                print(note, file=out)
 
 
 def local_proxy_public_url(info: dict[str, Any], config: ProjectConfig, env_name: str) -> str:

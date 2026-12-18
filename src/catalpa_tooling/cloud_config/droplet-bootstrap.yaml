@@ -49,6 +49,10 @@ write_files:
         }
       }
 runcmd:
+  # Before Docker is installed: its package keeps a docker group that already exists (the postinst
+  # runs `groupadd` only when `getent group docker` finds none), so the socket's group gets this
+  # ID on every host. Keep in sync with catalpa_tooling.cloud_config.render.DOCKER_GROUP_GID.
+  - groupadd --system --gid {docker_gid} docker
   - install -m 0755 -d /etc/apt/keyrings
   - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   - chmod a+r /etc/apt/keyrings/docker.asc

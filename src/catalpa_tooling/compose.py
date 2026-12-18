@@ -119,6 +119,25 @@ def manage_exec_args(
     return args
 
 
+def manage_run_args(
+    config: ProjectConfig,
+    manage_argv: Sequence[str],
+    *,
+    user: str | None = None,
+) -> list[str]:
+    """``docker compose`` args for a one-shot ``run --rm --no-deps <web> ./manage.py …``.
+
+    A throwaway container from the web service's image, env and volumes: it needs the db
+    running but not the web service, so it works while web is stopped or unhealthy.
+    """
+    run_user = user or config.stack.manage_user
+    args = ["run", "--rm", "--no-deps", "-T"]
+    if run_user:
+        args.extend(["--user", run_user])
+    args.extend([config.stack_service("web"), "./manage.py", *manage_argv])
+    return args
+
+
 def _healthcheck_host_header(
     env_add: dict[str, str] | None,
     *,
@@ -166,6 +185,14 @@ def _is_web_service_healthy(
 ) -> bool:
     """Return True if the configured web service healthcheck URL responds."""
     hc = config.stack.healthcheck
+    if hc is None:
+        from catalpa_tooling.config import ProjectConfigError
+
+        raise ProjectConfigError(
+            "tooling.yaml has no `stack.healthcheck` (a `url:` and optional `service:`), which "
+            "`dk tests guest` and `dk tests functional` need to wait for the web service. "
+            "Add it to run them."
+        )
     host_header = _healthcheck_host_header(
         env_add, origin_env_keys=config.stack.origin_env_keys
     )

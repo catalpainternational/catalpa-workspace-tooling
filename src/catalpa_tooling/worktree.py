@@ -12,35 +12,52 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+import yaml
 
 from catalpa_tooling.compose import _compose
 from catalpa_tooling.config import ProjectConfig, load_project_config
-from catalpa_tooling.local_proxy import ensure_proxy_running
+from catalpa_tooling.local_proxy import (
+    LocalProxyConfigError,
+    ensure_proxy_running,
+    sync_local_proxy_for_compose_action,
+)
 from catalpa_tooling.managed_deploy_env import load_managed_deploy_context
 from catalpa_tooling.media_storage import (
     MediaStorage,
     MediaStorageError,
     MediaStorageKind,
     StackVolumes,
+    _docker_volume_name_for_key,
+    load_compose_config,
     resolve_media_storage,
     resolve_stack_volumes,
 )
 from catalpa_tooling.media_transfer import run_transfer_media
 from catalpa_tooling.pgbackrest_db import (
+    _compose_stop_db,
     compose_pg_restore_extras_for_config,
+    db_service_responds,
     ensure_db_service_running,
     run_drop_create_app_database,
     run_pg_dump_to_file,
     run_pg_restore,
 )
-from catalpa_tooling.pgbackrest_volume_config import remove_all_external_stack_volumes
+from catalpa_tooling.stack_volumes import (
+    external_stack_volume_names,
+    project_labelled_volume_names,
+    remove_images,
+    # Aliased: `_teardown_worktree_stack` has a `remove_volumes: bool` parameter.
+    remove_volumes as remove_volumes_fn,
+)
 from catalpa_tooling.post_db_restore import (
     post_db_restore_applies,
     run_post_db_restore_manage_commands,
 )
 from catalpa_tooling.restic_files import resolve_env_with_compose_project
 from catalpa_tooling.run_cmd import run as run_cmd
+from catalpa_tooling.site_origin import hostnames_from_origins
 from catalpa_tooling.worktree_overlay import (
     DEFAULT_BASE_ENV,
     WORKTREE_MARKER_NAME,
@@ -115,16 +132,7 @@ def ensure_worktree_gitignore(repo_root: Path, *, dry_run: bool = False) -> list
 
 
 def _branch_exists(repo_root: Path, name: str) -> bool:
-    result = _git(
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        f"refs/heads/{name}",
-        cwd=repo_root,
-        check=False,
-        capture=True,
-    )
-    return result.returncode == 0
+    return _ref_exists(repo_root, f"refs/heads/{name}")
 
 
 def _default_branch_name(slug: str) -> str:
@@ -516,6 +524,168 @@ def _resolve_start_ref(main_root: Path, start_ref: str) -> tuple[str | None, str
     return base_ref, base_commit
 
 
+def _checked_out_ref(repo_root: Path) -> str | None:
+    """The branch checked out in ``repo_root`` (its commit when detached), or ``None``."""
+    full = _git_out(repo_root, "rev-parse", "--symbolic-full-name", "HEAD")
+    if full and full.startswith("refs/heads/"):
+        return full.removeprefix("refs/heads/")
+    return _git_out(repo_root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+
+
+def _existing_worktree(config: ProjectConfig, main_root: Path, clean: str) -> Path:
+    """``.worktrees/<clean>`` under the main checkout, else under this checkout.
+
+    Before 2.0, ``create`` run in a checkout under ``.worktrees/`` nested the new one there.
+    """
+    path = worktrees_dir(main_root) / clean
+    if not path.is_dir():
+        nested = worktrees_dir(config.repo_root.resolve()) / clean
+        if nested.is_dir() and load_worktree_overlay(nested) is not None:
+            return nested
+    return path
+
+
+def _ref_exists(repo_root: Path, ref: str) -> bool:
+    return (
+        _git("rev-parse", "--verify", "--quiet", ref, cwd=repo_root, check=False, capture=True)
+        .returncode
+        == 0
+    )
+
+
+def _git_out(repo_root: Path, *args: str) -> str | None:
+    """stdout of a quiet git command, or ``None`` when it fails."""
+    result = _git(*args, cwd=repo_root, check=False, capture=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _commit_count(repo_root: Path, rev_range: str) -> int:
+    out = _git_out(repo_root, "rev-list", "--count", rev_range)
+    return int(out) if out and out.isdigit() else 0
+
+
+class _BaseBranch(NamedTuple):
+    local: str | None  # local branch name, when the base is (or names) a local branch
+    remote: str  # remote to fetch from
+    branch: str  # branch name on that remote
+    tracked: bool  # the local branch has a configured upstream (or the base names a remote ref)
+
+    @property
+    def tracking(self) -> str:
+        return f"{self.remote}/{self.branch}"
+
+
+def _base_branch(main_root: Path, requested: str) -> _BaseBranch | None:
+    """Classify ``requested`` as a branch to fetch; ``None`` for a tag, SHA or detached HEAD.
+
+    A local branch uses its configured upstream (``branch.<name>.remote`` / ``.merge``) and
+    falls back to ``origin/<name>``. A ref unknown locally may be a branch only on a remote.
+    """
+    full = _git_out(main_root, "rev-parse", "--symbolic-full-name", requested)
+    if full is not None and full.startswith("refs/heads/"):
+        local = full.removeprefix("refs/heads/")
+        remote = _git_out(main_root, "config", "--get", f"branch.{local}.remote")
+        merge = _git_out(main_root, "config", "--get", f"branch.{local}.merge") or ""
+        if remote and remote != "." and merge.startswith("refs/heads/"):
+            return _BaseBranch(local, remote, merge.removeprefix("refs/heads/"), True)
+        return _BaseBranch(local, "origin", local, False)
+    if full is not None and full.startswith("refs/remotes/"):
+        remote, _, branch = full.removeprefix("refs/remotes/").partition("/")
+        return _BaseBranch(None, remote, branch, True) if branch and branch != "HEAD" else None
+    if full is None:  # unknown locally
+        head, _, rest = requested.partition("/")
+        remotes = (_git_out(main_root, "remote") or "").split()
+        if rest and head in remotes:
+            return _BaseBranch(None, head, rest, True)
+        return _BaseBranch(None, "origin", requested, True)
+    return None  # a tag, SHA or detached HEAD: use as-is
+
+
+def _resolve_base_start(
+    main_root: Path,
+    requested: str,
+    *,
+    local_base: bool = False,
+    dry_run: bool = False,
+) -> tuple[str, str | None]:
+    """Return ``(start_ref, upstream)`` for a new worktree branch.
+
+    A branch base is fetched and cut from its remote-tracking ref (usually ``origin/<branch>``),
+    so a stale local branch (often the one checked out in the main checkout) doesn't leak into
+    the worktree. A local branch with commits not on the remote is cut from as-is, so unpushed
+    work isn't dropped. ``upstream`` is set when the worktree is cut from a local branch, so the
+    caller can warn if it is behind.
+    """
+    base = _base_branch(main_root, requested)
+    if base is None:
+        return requested, None
+    if _git("remote", "get-url", base.remote, cwd=main_root, check=False, capture=True).returncode:
+        return requested, None
+    tracking = base.tracking
+    tracking_ref = f"refs/remotes/{tracking}"
+    if local_base:
+        if base.local is None:
+            print(
+                f"dk worktree create: --local-base: cutting from {tracking} as last fetched "
+                "(not fetched now; may be behind).",
+                file=sys.stderr,
+            )
+            return tracking, None
+        return base.local, tracking
+    if base.local is not None and not base.tracked and not _ref_exists(main_root, tracking_ref):
+        return base.local, None  # a local-only branch: nothing to fetch
+
+    fetched = (
+        _git(
+            "fetch",
+            base.remote,
+            f"+refs/heads/{base.branch}:{tracking_ref}",
+            cwd=main_root,
+            check=False,
+            dry_run=dry_run,
+        ).returncode
+        == 0
+    )
+    if not _ref_exists(main_root, tracking_ref):
+        if dry_run:  # nothing fetched yet; a real run would create the ref
+            return tracking, None
+        if base.local is not None:
+            print(
+                f"dk worktree create: fetch of {tracking} failed; cutting from local {base.local}",
+                file=sys.stderr,
+            )
+            return base.local, None
+        return requested, None
+    if base.local is not None:
+        ahead = _commit_count(main_root, f"{tracking_ref}..refs/heads/{base.local}")
+        if ahead:
+            print(
+                f"dk worktree create: local {base.local} has {ahead} commit(s) not on {tracking}; "
+                f"cutting from local {base.local}.",
+                file=sys.stderr,
+            )
+            return base.local, tracking
+    if not fetched:
+        print(
+            f"dk worktree create: fetch of {tracking} failed; cutting from the last-fetched "
+            f"{tracking}",
+            file=sys.stderr,
+        )
+    return tracking, None
+
+
+def _warn_if_behind(main_root: Path, start_ref: str, upstream: str | None) -> None:
+    if not upstream or not _ref_exists(main_root, f"refs/remotes/{upstream}"):
+        return
+    behind = _commit_count(main_root, f"{start_ref}..refs/remotes/{upstream}")
+    if behind:
+        print(
+            f"dk worktree create: worktree is {behind} commits behind {upstream} "
+            f"(cut from local {start_ref}).",
+            file=sys.stderr,
+        )
+
+
 def _resolve_worktree(
     config: ProjectConfig,
     slug: str | None = None,
@@ -628,8 +798,8 @@ def _run_worktree_env_compose(
 
     ns = argparse.Namespace(
         env_name=overlay.base_env,
-        env_command=None,
-        implicit_compose_argv=list(compose_args),
+        env_command="compose",
+        compose_argv=list(compose_args),
         dry_run=dry_run,
         yes=True,
         tag=None,
@@ -848,6 +1018,16 @@ def list_worktree_overlays(main_root: Path) -> list[tuple[Path, WorktreeOverlay 
     return out
 
 
+def _base_env_info(config: ProjectConfig, base_env: str) -> dict | None:
+    """The base env's ``info.yaml`` (for its origin list), or None when unreadable."""
+    path = config.deploy_envs_dir / (base_env or "dev") / "info.yaml"
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def worktree_create(
     config: ProjectConfig,
     *,
@@ -860,8 +1040,13 @@ def worktree_create(
     shallow_submodules: bool = True,
     seed: bool = True,
     bring_up: bool = False,
+    local_base: bool = False,
 ) -> int:
     """Create a git worktree under ``.worktrees/<slug>`` with a worktree overlay.
+
+    A new branch is cut from ``origin/<base branch>`` after fetching it (``base_branch``
+    defaults to the main checkout's current branch); ``local_base=True`` cuts from the local
+    branch instead and warns when it is behind origin.
 
     By default seeds DB + media from the main checkout's ``base_env``
     (pass ``seed=False`` / ``--no-seed`` to skip).
@@ -880,7 +1065,13 @@ def worktree_create(
         print(f"dk worktree create: {exc}", file=sys.stderr)
         return 1
 
-    main_root = config.repo_root.resolve()
+    # Worktrees live under the main checkout, where list/info/remove look, even when this
+    # runs in another checkout under .worktrees/ (a plain git worktree, e.g. an agent's).
+    # The default base stays what *this* checkout has checked out.
+    here = config.repo_root.resolve()
+    main_root = resolve_parent_repo_root(config)
+    if base_branch is None and here != main_root:
+        base_branch = _checked_out_ref(here)
     dest = worktrees_dir(main_root) / clean
     if dest.exists():
         print(f"dk worktree create: path already exists: {dest}", file=sys.stderr)
@@ -894,6 +1085,23 @@ def worktree_create(
             )
             return 1
 
+    base_info = _base_env_info(config, base_env)
+    if base_info is None:
+        print(
+            f"dk worktree create: base env {base_env!r} has no readable "
+            f"{config.deploy_envs_dir / (base_env or 'dev') / 'info.yaml'}; "
+            f"pass --base-env with one of the project's local envs.",
+            file=sys.stderr,
+        )
+        return 1
+    if str(base_info.get("docker_host") or "").strip().lower().startswith("ssh://"):
+        print(
+            f"dk worktree create: base env {base_env!r} deploys to a remote Docker host "
+            f"({base_info.get('docker_host')}); worktrees isolate local envs only.",
+            file=sys.stderr,
+        )
+        return 1
+
     # Collision on compose project / site_origin
     try:
         candidate = build_worktree_overlay(
@@ -902,6 +1110,7 @@ def worktree_create(
             base_env=base_env,
             parent_repo_root=main_root,
             branch=branch,
+            base_info=base_info,
         )
     except WorktreeOverlayError as exc:
         print(f"dk worktree create: {exc}", file=sys.stderr)
@@ -917,10 +1126,11 @@ def worktree_create(
                 file=sys.stderr,
             )
             return 1
-        if existing.site_origin == candidate.site_origin:
+        taken = set(hostnames_from_origins(list(existing.all_site_origins)))
+        clash = [o for o in candidate.all_site_origins if hostnames_from_origins([o])[0] in taken]
+        if clash:
             print(
-                f"dk worktree create: site_origin {candidate.site_origin!r} "
-                f"already used at {path}",
+                f"dk worktree create: site_origin {clash[0]!r} already used at {path}",
                 file=sys.stderr,
             )
             return 1
@@ -936,16 +1146,23 @@ def worktree_create(
     # Record what a new branch was cut from; an existing branch ignores start_ref.
     base_ref: str | None = None
     base_commit: str | None = None
+    upstream: str | None = None
     if _branch_exists(main_root, branch_name):
         git_args = ["worktree", "add", str(dest), branch_name]
     else:
-        git_args = ["worktree", "add", "-b", branch_name, str(dest), start_ref]
+        start_ref, upstream = _resolve_base_start(
+            main_root, start_ref, local_base=local_base, dry_run=dry_run
+        )
+        # --no-track: don't make the new branch track its base (e.g. origin/main), or a plain
+        # `git push` could target the base branch.
+        git_args = ["worktree", "add", "--no-track", "-b", branch_name, str(dest), start_ref]
         base_ref, base_commit = _resolve_start_ref(main_root, start_ref)
 
     result = _git(*git_args, cwd=main_root, check=False, dry_run=dry_run)
     if result.returncode != 0:
         print("dk worktree create: git worktree add failed.", file=sys.stderr)
         return result.returncode or 1
+    _warn_if_behind(main_root, start_ref, upstream)
 
     if init_submodules:
         # dry-run: worktree path may not exist; use main's .gitmodules as the signal
@@ -985,6 +1202,7 @@ def worktree_create(
         branch=branch_name,
         base_ref=base_ref,
         base_commit=base_commit,
+        base_info=_base_env_info(config, base_env),
     )
     if dry_run:
         print(f"dry-run: write {dest / WORKTREE_MARKER_NAME}", file=sys.stderr)
@@ -1054,6 +1272,8 @@ def worktree_create(
     rel = dest.relative_to(main_root) if dest.is_relative_to(main_root) else dest
     print(f"Worktree ready: {rel}", file=sys.stderr)
     print(f"  branch: {branch_name}", file=sys.stderr)
+    if base_ref or base_commit:
+        print(f"  base: {base_ref or '-'} @ {(base_commit or '-')[:12]}", file=sys.stderr)
     print(f"  compose: {overlay.compose_project_name}", file=sys.stderr)
     print(f"  site: {overlay.site_origin}", file=sys.stderr)
     print("Next (from the main checkout — no cd / direnv needed):", file=sys.stderr)
@@ -1110,7 +1330,7 @@ def worktree_info(config: ProjectConfig, *, slug: str | None = None) -> int:
         except WorktreeOverlayError as exc:
             print(f"dk worktree info: {exc}", file=sys.stderr)
             return 1
-        path = worktrees_dir(main_root) / clean
+        path = _existing_worktree(config, main_root, clean)
         if not path.is_dir():
             print(f"dk worktree info: unknown worktree {clean!r} ({path})", file=sys.stderr)
             return 1
@@ -1149,6 +1369,148 @@ def worktree_info(config: ProjectConfig, *, slug: str | None = None) -> int:
     return 0
 
 
+class WipeTargets(NamedTuple):
+    """Everything ``remove --wipe`` deletes for one compose project, in removal order."""
+
+    volumes: tuple[str, ...]
+    images: tuple[str, ...]
+
+
+def _load_compose_mapping(compose_abs: str, env: dict[str, str], *, cwd: Path) -> dict[str, Any]:
+    """Merged ``docker compose config``, or the raw YAML when Compose cannot be run."""
+    data = load_compose_config(compose_abs, env, cwd=cwd)
+    if data is None:
+        try:
+            import yaml
+
+            data = yaml.safe_load(Path(compose_abs).read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def worktree_wipe_targets(
+    compose_abs: str,
+    env: dict[str, str],
+    *,
+    config: ProjectConfig,
+    project: str,
+    worktree_root: Path | None = None,
+) -> WipeTargets:
+    """The volumes and images a ``--wipe`` of compose project ``project`` removes.
+
+    The dry run prints this list and the real run removes exactly this list, so the preview
+    cannot under-count (issue #108). It must be computed **before** ``down``, while the
+    project's labelled volumes still exist to be found.
+
+    Volumes, deduplicated in this order:
+
+    - every volume the compose file declares that is not ``external:`` **and** that Docker labels
+      with this project (``com.docker.compose.project``) — what ``down -v`` takes. A declared
+      volume with a fixed ``name:`` may have been created by the main stack, and then carries
+      the main stack's label: it is shared, so it is kept;
+    - any volume Docker labels with this project that the file no longer declares;
+    - the ``external:`` stack volumes, which Compose never deletes (issue #64).
+
+    Images, the ones that belong to this worktree alone:
+
+    - ``<project>-<service>`` for each service with ``build:`` and no ``image:`` (issue #165).
+      Compose names those for this project only.
+    - ``image:`` refs tagged with this worktree's branch, such as
+      ``<registry>/postgres:worktree-<slug>`` (issue #177). The default ``STACK_IMAGE_TAG`` is
+      the branch name, and git checks a branch out in one worktree only. A tag from
+      ``image_tag`` in config, or a git tag at HEAD, may be the main checkout's too, so those
+      images are kept. Needs ``worktree_root`` to read the branch.
+
+    Any other ``image:`` (a base image, or a shared app tag) is never listed. ``down --rmi
+    local`` can't make that distinction: on Compose v5 it also removes tagged ``image:`` refs
+    (seen in the #181 review), so dk spells the list out instead.
+    """
+    data = _load_compose_mapping(compose_abs, env, cwd=config.repo_root)
+    raw_volumes = data.get("volumes")
+    compose_volumes: dict[str, Any] = raw_volumes if isinstance(raw_volumes, dict) else {}
+    labelled = project_labelled_volume_names(env, project)
+    owned = set(labelled)
+    declared = [
+        name
+        for name in (
+            _docker_volume_name_for_key(
+                str(key), project=project, config=config, compose_volumes=compose_volumes
+            )
+            for key, spec in compose_volumes.items()
+            if not (isinstance(spec, dict) and spec.get("external"))
+        )
+        if name in owned
+    ]
+    volumes = tuple(
+        dict.fromkeys(
+            [
+                *declared,
+                *labelled,
+                *external_stack_volume_names(env, config=config),
+            ]
+        )
+    )
+
+    raw_services = data.get("services")
+    services: dict[str, Any] = raw_services if isinstance(raw_services, dict) else {}
+    builds = [
+        f"{project}-{name}"
+        for name, svc in services.items()
+        if isinstance(svc, dict) and svc.get("build") and not svc.get("image")
+    ]
+    tag = (env.get("STACK_IMAGE_TAG") or "").strip()
+    branch_tag = _worktree_branch_tag(worktree_root) if worktree_root is not None else ""
+    owns_tag = bool(tag) and branch_tag not in ("", "HEAD") and tag == branch_tag
+    tagged = [
+        str(svc["image"]).strip()
+        for svc in services.values()
+        if owns_tag
+        and isinstance(svc, dict)
+        and isinstance(svc.get("image"), str)
+        and str(svc["image"]).strip().endswith(f":{tag}")
+    ]
+    images = tuple(dict.fromkeys([*builds, *tagged]))
+    return WipeTargets(volumes=volumes, images=images)
+
+
+def _worktree_branch_tag(worktree_root: Path) -> str:
+    """The checkout's branch as the default image tag would spell it (``/`` → ``-``)."""
+    r = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree_root, check=False, capture=True)
+    return (r.stdout or "").strip().replace("/", "-") if r.returncode == 0 else ""
+
+
+def _remove_worktree_proxy_routes(
+    info: dict[str, Any],
+    config: ProjectConfig,
+    env_name: str,
+    env_add: dict[str, str],
+    *,
+    label: str,
+    dry_run: bool = False,
+) -> None:
+    """Drop the stopped stack's routes (local and ``-lan-<ip>``) from the shared proxy (#184).
+
+    Goes through the same ``down`` branch as ``dk <env> down``, so the routes are exactly the
+    ones ``up`` registered for this compose project. Best effort: a proxy that isn't running is
+    skipped by ``remove_route``, and a failure only warns, because the stack is already down
+    and a leftover route is less harm than a stranded checkout.
+    """
+    try:
+        rc = sync_local_proxy_for_compose_action(
+            info, config, env_name, ["down"], env_add, dry_run=dry_run
+        )
+    except LocalProxyConfigError as exc:
+        print(f"{label}: could not remove local proxy routes: {exc}", file=sys.stderr)
+        return
+    if rc != 0:
+        print(
+            f"{label}: some local proxy routes were left behind (see above); "
+            "`dk proxy status` lists them.",
+            file=sys.stderr,
+        )
+
+
 def _teardown_worktree_stack(
     worktree_root: Path,
     overlay: WorktreeOverlay,
@@ -1162,10 +1524,11 @@ def _teardown_worktree_stack(
     whether the data goes. Retiring the checkout without stopping the stack is not one of the
     modes: the containers outlive the only thing that could name them.
 
-    With ``remove_volumes``, this also sweeps the ``external:`` volumes. Compose never deletes
-    one — it does not own what it did not create — so ``down -v`` alone leaves the worktree's
-    PGDATA, media and conf volumes behind for a project name that no longer has a checkout.
-    See issue #64.
+    With ``remove_volumes`` (``--wipe``), this removes everything :func:`worktree_wipe_targets`
+    lists: every volume of the project, ``external:`` ones included (issue #64), and the images
+    the stack built (issue #165). The dry run prints that same list (issue #108).
+
+    Either way, once the stack is down its routes come out of the shared local proxy (#184).
     """
     label = "dk worktree remove --wipe" if remove_volumes else "dk worktree remove"
     try:
@@ -1189,16 +1552,35 @@ def _teardown_worktree_stack(
     )
     env_r["COMPOSE_PROJECT_NAME"] = overlay.compose_project_name
     compose_abs = str((wt_config.repo_root / ctx.compose_file).resolve())
+    # No `--rmi`: on Compose v5 even `--rmi local` removes images with an `image:` ref, which may
+    # be shared with the main checkout. `worktree_wipe_targets` picks what is this worktree's.
     down_args = ["down", "-v", "--remove-orphans"] if remove_volumes else ["down", "--remove-orphans"]
+    # Listed before `down`: afterwards the project's labelled volumes are gone and can't be found.
+    targets = (
+        worktree_wipe_targets(
+            compose_abs,
+            env_r,
+            config=wt_config,
+            project=overlay.compose_project_name,
+            worktree_root=worktree_root,
+        )
+        if remove_volumes
+        else None
+    )
     if dry_run:
         print(
             f"dry-run: docker compose -f {compose_abs} {' '.join(down_args)} "
             f"(COMPOSE_PROJECT_NAME={overlay.compose_project_name})",
             file=sys.stderr,
         )
-        if not remove_volumes:
+        _remove_worktree_proxy_routes(
+            ctx.info, wt_config, overlay.base_env, env_r, label=label, dry_run=True
+        )
+        if targets is None:
             return 0
-        return remove_all_external_stack_volumes(env_r, config=wt_config, dry_run=True)
+        remove_volumes_fn(targets.volumes, env_r, dry_run=True)
+        remove_images(targets.images, env_r, dry_run=True)
+        return 0
     result = _compose(
         compose_abs,
         *down_args,
@@ -1207,9 +1589,23 @@ def _teardown_worktree_stack(
     )
     if result.returncode != 0:
         return result.returncode
-    if not remove_volumes:
+    # Only once the stack is down, as `dk <env> down` does: a failed `down` keeps the checkout
+    # and the routes, and the re-run removes both.
+    _remove_worktree_proxy_routes(ctx.info, wt_config, overlay.base_env, env_r, label=label)
+    if targets is None:
         return 0
-    return remove_all_external_stack_volumes(env_r, config=wt_config)
+    # `down -v` has already taken the volumes Compose owns; these report "already absent".
+    # Running the full list anyway is what keeps the real run identical to the preview.
+    rc = remove_volumes_fn(targets.volumes, env_r)
+    if remove_images(targets.images, env_r) != 0:
+        # Images hold no data and can be rebuilt; a leftover one is not worth stranding the
+        # checkout over, unlike a volume.
+        print(
+            f"{label}: some images were left behind (see above); "
+            "remove them with `docker image rm` once nothing uses them.",
+            file=sys.stderr,
+        )
+    return rc
 
 
 def worktree_remove(
@@ -1228,7 +1624,7 @@ def worktree_remove(
         print(f"dk worktree remove: {exc}", file=sys.stderr)
         return 1
 
-    path = worktrees_dir(main_root) / clean
+    path = _existing_worktree(config, main_root, clean)
     if not path.is_dir():
         print(f"dk worktree remove: unknown worktree {clean!r} ({path})", file=sys.stderr)
         return 1
@@ -1304,9 +1700,11 @@ def worktree_remove(
         project = overlay.compose_project_name
         what = "Its stack is still running, with its volumes" if keep_stack else "Its volumes are kept"
         print(
-            f"{what} (use --wipe to remove them). To reclaim later:\n"
+            f"{what}, as are the images it built (use --wipe to remove both). "
+            "To reclaim later:\n"
             f"  docker volume rm $(docker volume ls -q "
-            f"--filter label=com.docker.compose.project={project})",
+            f"--filter label=com.docker.compose.project={project})\n"
+            f"  docker image rm $(docker image ls -q --filter reference='{project}-*')",
             file=sys.stderr,
         )
     return 0
@@ -1319,18 +1717,26 @@ def _ensure_destination_media_volume(
     dest_config: ProjectConfig,
     dst_ctx: Any,
     base_env: str,
+    compose_key: str | None = None,
+    compose_spec: dict[str, Any] | None = None,
 ) -> None:
     """Pre-create the destination volume with Compose labels.
 
     ``docker run -v name:/data`` would create it unlabelled, and the next ``compose up``
-    then warns that the volume was not created by Compose. This is the same ensure the
-    deploy path runs, so it also covers ``external:`` volumes and host-storage binds.
+    then warns that the volume was not created by Compose. For the media volume this is the
+    same ensure the deploy path runs, so it also covers ``external:`` volumes and host-storage
+    binds. A seed volume (``compose_key`` given) is none of the stack's fixed volumes, so that
+    ensure never creates it: it is created here on its own, as its compose entry declares it,
+    or a worktree that has never been up'd has nowhere to copy into (#177).
     """
     if dst_media.kind is not MediaStorageKind.VOLUME:
         return
     from catalpa_tooling.dk_transfer import _docker_volume_exists
 
     if _docker_volume_exists(dst_media.location, dst_r):
+        return
+    if compose_key is not None:
+        _create_seed_volume(dst_media.location, dst_r, compose_key, compose_spec or {})
         return
     from catalpa_tooling.env_handlers import _ensure_stack_volumes
 
@@ -1351,6 +1757,54 @@ def _ensure_destination_media_volume(
         )
 
 
+def _seed_volume_create_args(spec: dict[str, Any]) -> list[str]:
+    """``docker volume create`` args for what a compose volume entry declares beyond its name."""
+    args: list[str] = []
+    driver = str(spec.get("driver") or "").strip()
+    if driver:
+        args += ["--driver", driver]
+    opts = spec.get("driver_opts")
+    if isinstance(opts, dict):
+        for k, v in opts.items():
+            args += ["--opt", f"{k}={v}"]
+    labels = spec.get("labels")
+    if isinstance(labels, dict):
+        label_items = [f"{k}={v}" for k, v in labels.items()]
+    elif isinstance(labels, list):
+        label_items = [str(item) for item in labels]
+    else:
+        label_items = []
+    for item in label_items:
+        args += ["--label", item]
+    return args
+
+
+def _create_seed_volume(
+    name: str,
+    dst_r: dict[str, str],
+    compose_key: str,
+    spec: dict[str, Any],
+) -> None:
+    """Create one seed volume with the labels Compose looks for, so the next ``up`` adopts it."""
+    from catalpa_tooling.stack_volumes import _docker_env_for_remote, _ensure_volume
+
+    try:
+        _ensure_volume(
+            name,
+            _docker_env_for_remote(dst_r),
+            label="worktree seed",
+            compose_project=dst_r.get("COMPOSE_PROJECT_NAME", ""),
+            compose_volume_key=compose_key,
+            extra_create_args=_seed_volume_create_args(spec),
+        )
+    except subprocess.CalledProcessError:
+        # The copy below then fails on the missing volume and says so; this line names why.
+        print(
+            f"worktree seed: could not create {name!r} for compose volume {compose_key}.",
+            file=sys.stderr,
+        )
+
+
 def _seed_media(
     src_r: dict[str, str],
     dst_r: dict[str, str],
@@ -1362,6 +1816,8 @@ def _seed_media(
     dst_ctx: Any,
     base_env: str,
     media_dir: Path,
+    compose_key: str | None = None,
+    compose_spec: dict[str, Any] | None = None,
 ) -> tuple[int, str]:
     """Copy the source stack's media storage onto the worktree's. Returns ``(rc, outcome)``."""
     del dest_overlay  # identity is already in the header line
@@ -1381,6 +1837,8 @@ def _seed_media(
         dest_config=dest_config,
         dst_ctx=dst_ctx,
         base_env=base_env,
+        compose_key=compose_key,
+        compose_spec=compose_spec,
     )
 
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -1445,6 +1903,21 @@ def _plan_seed_volumes(
     return planned, unlisted
 
 
+def _stop_seeded_source_db(src_compose: str, src_r: dict[str, str], *, base_env: str) -> None:
+    """Stop the source ``db`` that the seed started for its dump (#195)."""
+    if _compose_stop_db(src_compose, src_r) == 0:
+        print(
+            f"worktree seed: started source {base_env} db for the dump; stopped it again.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"worktree seed: started source {base_env} db for the dump but could not stop it "
+            f"again; stop it with `dk {base_env} stop db`.",
+            file=sys.stderr,
+        )
+
+
 def _seed_database(
     src_compose: str,
     src_r: dict[str, str],
@@ -1456,36 +1929,46 @@ def _seed_database(
     base_env: str,
     dump_path: Path,
 ) -> tuple[int, str]:
-    """``pg_dump`` the source stack and restore it into the worktree's. ``(rc, outcome)``."""
-    rc = ensure_db_service_running(
-        src_compose,
-        src_r,
-        config=src_config,
-        dk_env_name=base_env,
-    )
-    if rc != 0:
-        print(
-            f"worktree seed: could not ensure source `{base_env}` db service is running.",
-            file=sys.stderr,
-        )
-        return rc, "failed, source db would not start"
-    rc = ensure_db_service_running(
-        dst_compose,
-        dst_r,
-        config=dest_config,
-        dk_env_name=base_env,
-    )
-    if rc != 0:
-        print(
-            f"worktree seed: could not ensure destination `{base_env}` db service is running.",
-            file=sys.stderr,
-        )
-        return rc, "failed, destination db would not start"
+    """``pg_dump`` the source stack and restore it into the worktree's. ``(rc, outcome)``.
 
-    print("worktree seed: pg_dump (source) …", file=sys.stderr)
-    rc = run_pg_dump_to_file(src_compose, src_r, dump_path)
-    if rc != 0:
-        return rc, "failed during pg_dump"
+    The source ``db`` is started for the dump if it was stopped, and stopped again once the
+    dump is done (or has failed), so the main checkout is left as it was (#195). The
+    destination ``db`` stays up: the worktree's stack is meant to run.
+    """
+    src_was_running = db_service_responds(src_compose, src_r)
+    try:
+        rc = ensure_db_service_running(
+            src_compose,
+            src_r,
+            config=src_config,
+            dk_env_name=base_env,
+        )
+        if rc != 0:
+            print(
+                f"worktree seed: could not ensure source `{base_env}` db service is running.",
+                file=sys.stderr,
+            )
+            return rc, "failed, source db would not start"
+        rc = ensure_db_service_running(
+            dst_compose,
+            dst_r,
+            config=dest_config,
+            dk_env_name=base_env,
+        )
+        if rc != 0:
+            print(
+                f"worktree seed: could not ensure destination `{base_env}` db service is running.",
+                file=sys.stderr,
+            )
+            return rc, "failed, destination db would not start"
+
+        print("worktree seed: pg_dump (source) …", file=sys.stderr)
+        rc = run_pg_dump_to_file(src_compose, src_r, dump_path)
+        if rc != 0:
+            return rc, "failed during pg_dump"
+    finally:
+        if not src_was_running:
+            _stop_seeded_source_db(src_compose, src_r, base_env=base_env)
     print("worktree seed: drop + recreate app database (destination) …", file=sys.stderr)
     rc = run_drop_create_app_database(
         dst_compose,
@@ -1578,6 +2061,15 @@ def worktree_seed(
         return 1
 
     base_env = dest_overlay.base_env
+    src_overlay = load_worktree_overlay(src_root) if from_path is not None else None
+    if src_overlay is not None:
+        # The source context is loaded without the worktree remap, so this reads the main
+        # checkout's stack. Say so, rather than let the user believe they copied a sibling.
+        print(
+            f"worktree seed: --from {src_root} is worktree {src_overlay.slug!r}; seed always "
+            f"reads the main checkout's `{base_env}` stack, not that worktree's.",
+            file=sys.stderr,
+        )
     print(
         f"worktree seed: {src_root} ({base_env}) → {dest_config.repo_root} "
         f"(compose={dest_overlay.compose_project_name})",
@@ -1621,6 +2113,7 @@ def worktree_seed(
     src_media: MediaStorage | None = None
     dst_media: MediaStorage | None = None
     extra_volumes: list[tuple[str, MediaStorage | None, MediaStorage | None]] = []
+    dst_vols: StackVolumes | None = None
     if do_media:
         try:
             src_media = resolve_media_storage(
@@ -1636,14 +2129,13 @@ def worktree_seed(
         except MediaStorageError as exc:
             print(f"worktree seed: {exc}", file=sys.stderr)
             return 1
+        dst_vols = resolve_stack_volumes(compose_file=dst_compose, env=dst_r, config=dest_config)
         extra_volumes, unlisted = _plan_seed_volumes(
             _seed_volume_keys(dest_config),
             src_media=src_media,
             dst_media=dst_media,
             src_vols=resolve_stack_volumes(compose_file=src_compose, env=src_r, config=src_config),
-            dst_vols=resolve_stack_volumes(
-                compose_file=dst_compose, env=dst_r, config=dest_config
-            ),
+            dst_vols=dst_vols,
         )
         for key in unlisted:
             print(
@@ -1749,6 +2241,8 @@ def worktree_seed(
                         dst_ctx=dst_ctx,
                         base_env=base_env,
                         media_dir=session / f"volume_{key}",
+                        compose_key=key,
+                        compose_spec=dst_vols.specs.get(key) if dst_vols else None,
                     )
                     if rc != 0:
                         return rc

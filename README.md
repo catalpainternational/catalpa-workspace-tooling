@@ -4,19 +4,27 @@ Deploy and development CLIs for Docker-based application stacks. Behavior is dri
 
 ## Project usage status
 
-| Project      | Version | Status                                      |
-| ------------ | ------- | ------------------------------------------- |
-| Catalpa Bero | v1.0.0  | Production                                  |
-| Catalpa Site | v1.0.0  | Production                                  |
-| tvi          | v0.9.5  | Production                                  |
-| jid          | v0.9.5  | Staging                                     |
-| NCD          | v0.9.5  | Staging                                     |
-| pas_indmo    | v0.9.5  | Production                                  |
-| partisipa    | —       | Not adopted (evaluating; Podman/just stack) |
-| bilum        | v0.9.1  | Have a staging deployed with ~main          |
-| ambulancia   | v0.9.1  | Staging                                     |
-| tempu        |         | Staging                                     |
-| liga inan    |         | Dev                                         |
+Taken from local clones on 2026-11-17: the tooling version is from each project's most recently committed branch that pins it in `uv.lock`, and the environments are the `docker/envs/*/info.yaml` on that branch with a remote `docker_host`.
+
+| Project            | Version                        | Status     | Remote envs managed by `dk`       | Branch read             |
+| ------------------ | ------------------------------ | ---------- | --------------------------------- | ----------------------- |
+| pas_indmo          | v1.6.1                         | Production | prod, staging, demo               | `fix/303-305-306-327-…` |
+| Catalpa Site       | v1.6.1                         | Production | prod, staging                     | `dev-6.2.2`             |
+| swlt_ws2           | v1.6.1                         | Staging    | staging, qad, content             | `dev-0.17`              |
+| birth_registration | v1.6.1                         | POC        | poc (prod/staging not set up yet) | `demo-journey`          |
+| Catalpa Bero       | v1.3.3                         | Production | prod, staging                     | `chore/bump-uv-pip-…`   |
+| tvi                | v1.3.3                         | Production | prod, staging                     | `tvi-logos-login-…`     |
+| jid                | v1.3.3                         | Production | prod, staging                     | `bero-7x-push-fixes-…`  |
+| NCD                | v1.3.3                         | Production | prod, staging                     | `release-v1.9.2`        |
+| tempu (marktwain)  | v0.9.10                        | Production | prod                              | `pnpm`                  |
+| ambulancia         | `oss_compliance` branch (0.9.4.dev6) | Staging | staging                          | `integrate-modern-ui`   |
+| pep                | v0.8                           | Staging    | staging                           | `align_tooling`         |
+| liga inan          | v0.4.0                         | Staging    | staging                           | `align_tooling`         |
+| bilum              | `dev-0.7` branch (0.7.0)       | Local demo | none                              | `bilum_local_demo`      |
+| partisipa          | unpinned                       | Partial    | none (Podman/just stack; Ansible deploy) | `develop`        |
+
+- **Partial** means the project uses only the engine-agnostic commands (`dk cut-release`, `dk next-branch`, `tests compliance`, shell setup). It has no `stack:`, `ops:` or `paths.deploy` section.
+- **Production** means a `prod` env with a remote `docker_host`, not a confirmed live deploy.
 
 ## Install
 
@@ -131,7 +139,7 @@ Notes:
 - Do **not** use `compdef -p` to check registration — in zsh, `-p` means pattern mode, not print.
 - `_python_argcomplete` may already exist from gcloud; check `_comps[dk]` instead.
 - `watch_file` in `.envrc` only helps when paired with `uv sync` on reload; PATH_add alone does not need it.
-- For docker compose operations, use `dk <env> compose up -d` for tab completion; implicit `dk <env> up -d` still works but completes only special verbs.
+- A bare `dk <env>` runs `up -d`. Any other compose verb is `dk <env> compose …` (`dk <env> up -d`, `config`, `down` … are refused with that hint); `ps`, `logs`, `exec`, `start`, `stop` and `restart` stay `dk <env> <verb>`, as on every runtime.
 
 Completion is built at runtime from the repo you are in: deploy environment names (`docker/envs/*/info.yaml` plus `paths.deploy.env_aliases`), `native`/`scripts` extensions, and subcommands are discovered automatically.
 
@@ -165,7 +173,7 @@ paths:
 - **`scripts/<name>.sh`** (not extension scripts) → `uv run scripts <kebab-name>` (e.g. `fetch_db.sh` → `scripts fetch-db`).
 - **`scripts/native-reset-db-post.sh`** — optional hook after `native reset-db`; older hook names deprecated.
 
-Scripts receive `CATALPA_REPO_ROOT`, `CATALPA_FRONTEND_DIR` (the first `paths.frontend` entry), and optional Metabase fetch defaults (`FETCH_DB_SSH_HOST`, `FETCH_DB_OUTPUT`) from tooling when run via `uv run scripts …`.
+Scripts receive `CATALPA_REPO_ROOT`, `CATALPA_FRONTEND_DIR` (the first `paths.frontend` entry; unset when the project has no `paths.frontend`), and optional Metabase fetch defaults (`FETCH_DB_SSH_HOST`, `FETCH_DB_OUTPUT`) from tooling when run via `uv run scripts …`.
 
 For npm-based dev servers, source the bundled helper:
 
@@ -187,7 +195,7 @@ uv run dk digoc --help
 - Python 3.12+
 - Consumer repo must include a valid `tooling.yaml` (see [tests/fixtures/indmo_reference_tooling.yaml](tests/fixtures/indmo_reference_tooling.yaml) or [tests/fixtures/minimal_project/tooling.yaml](tests/fixtures/minimal_project/tooling.yaml) for examples)
 - Host tools for deploy workflows: Docker, `uv`, `sops`, `age` (as needed by your project)
-- For DigitalOcean: install the official [doctl](https://docs.digitalocean.com/reference/doctl/) on `PATH` (or set `DOCTL_BIN`). First droplet + deploy: [QUICKSTART.md](QUICKSTART.md#7-first-remote-environment-digitalocean-droplet-and-deploy). Auth: `dk digoc auth init` once per machine (`dk digoc auth remove --context default` if a stale token is stored, or `dk digoc auth init -t TOKEN`).
+- For DigitalOcean: install the official [doctl](https://docs.digitalocean.com/reference/doctl/) on `PATH` (or set `DOCTL_BIN`). First droplet + deploy: [QUICKSTART.md](QUICKSTART.md#7-first-remote-environment-digitalocean-droplet-and-deploy). Auth: run `doctl auth init` once per machine (if a stored token is invalid, `doctl auth remove --context default` and then `doctl auth init` again; `doctl auth init -t TOKEN` also works). `dk <env> host create` prints the doctl context and project it will use before it creates anything; `doctl auth list` shows the contexts on this machine.
 
 ### DigitalOcean PAT scopes
 
@@ -198,16 +206,19 @@ Create a [personal access token](https://docs.digitalocean.com/reference/api/cre
 | `dk digoc projects list`, project resolution                              | `project:read`                                                                                                                                                                                                            |
 | `dk digoc droplets list`, `dk <env> host` (droplet verify)                | `project:read`, `droplet:read` — project-scoped droplet lookup also calls `projects resources list`                                                                                                                       |
 | `dk digoc droplets create`, `dk <env> host create`                        | above, plus `droplet:create`, **`project:update`** (assign droplet to project after create; doctl `--project-id` uses a second API call), **`ssh_key:read`** (lists keys via `GET /v2/account/keys` — not `account:read`) |
-| `dk <env> host create` with `storage.volumes.*.digitalocean` in info.yaml | above, plus `block_storage:read`, `block_storage:create` (create volume), **`block_storage_action:create`** (attach/detach; not `block_storage:update`)                                                                   |
-| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins`)       | above, plus `domain:read`                                                                                                                                                                                                 |
+| `dk <env> host create` with `storage.volumes.*.digitalocean` in info.yaml (compose) | above, plus `block_storage:read`, `block_storage:create` (create volume), **`block_storage_action:create`** (attach/detach; not `block_storage:update`)                                                                   |
+| `dk <env> host create` for a rendered host (`runtime: quadlet`; its `storage.data_volume`) | above, plus `block_storage:read` (find a kept volume), `block_storage:create` (a new one), `project:update` (assign the new volume to the project too). The volume is attached by `droplet create` itself, not a separate attach action: a 403 there names the scope it wants |
+| `dk <env> host` (DNS verify for `site_origin` / `redirect_origins` / `dns_origins`) | above, plus `domain:read`                                                                                                                                                                                                 |
 | `dk <env> host create` (DNS sync after droplet create)                    | above, plus `domain:write` (or granular domain record create/update)                                                                                                                                                      |
-| `dk <env> bkp_db` / `bkp_files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
+| `dk <env> host create` (the droplet's cloud firewall `dk-<droplet>`)  | above, plus `firewall:read`, `firewall:create`, `firewall:update` (add a droplet to an existing one); none with `digitalocean.firewall: false` |
+| `dk <env> host destroy`                                                   | above, plus `droplet:delete`, `droplet:update` (the shutdown action before the delete), `block_storage:delete`, `block_storage_action:create` (detach), domain record delete (`domain:write`, or the granular delete scope), and `firewall:read` + `firewall:delete` for the droplet's `dk-<droplet>` firewall (without them it's left, with a note) |
+| `dk <env> db` / `files` auto-provision (missing WRITE creds)      | `spaces_key:read`, `spaces_key:create_credentials`; bootstrap may call `spaces keys delete` → `spaces_key:delete`                                                                                                         |
 
 `droplet:read`, `droplet:create`, and domain/spaces scopes require companion read scopes (`regions:read`, `sizes:read`, `actions:read`, `image:read`, etc.); the [custom scopes picker](https://cloud.digitalocean.com/account/api/tokens) adds these when you select those scopes. See [Scopes for API tokens](https://docs.digitalocean.com/reference/api/scopes/) for the full list.
 
 **403 on `doctl compute ssh-key list`:** the token is missing **`ssh_key:read`**. That call uses the account keys API (`/v2/account/keys`); [`account:read`](https://docs.digitalocean.com/reference/api/scopes/account/read) is only for profile/billing-style account metadata, not SSH keys. Fix: add `ssh_key:read` to the token, use **Full Access** (`api:write`), or avoid listing by passing explicit keys: `dk <env> host create --ssh-key ID` (repeatable) or `digitalocean.ssh_keys` in `tooling.yaml` (IDs/fingerprints from the control panel or a token that can list keys once).
 
-**Droplet created but `dk <env> host` cannot find it:** DigitalOcean always creates droplets in the account default project first; project membership is a separate assign step. If the droplet appears under the default project (e.g. Internal) instead of `digitalocean.project_name`, the token may lack **`project:update`**. Re-run `dk <env> host create` after fixing the token (it assigns and reuses the existing droplet), or assign manually: `doctl projects resources assign <project-uuid> --resource=do:droplet:<id>`.
+**Droplet created but `dk <env> host` cannot find it:** DigitalOcean always creates droplets in the account default project first; project membership is a separate assign step. If the droplet appears under the default project (e.g. Internal) instead of `digitalocean.project_name`, the token may lack **`project:update`**. Re-run `dk <env> host create` after fixing the token (it assigns and reuses the existing droplet; if that droplet's image, size or region differs from what you asked for, it warns and keeps it), or assign manually: `doctl projects resources assign <project-uuid> --resource=do:droplet:<id>`.
 
 **403 on `doctl compute volume-action attach`:** the token is missing **`block_storage_action:create`**. Volume create (`block_storage:create`) and attach are separate scopes; a token that can create or list volumes may still fail on attach. See [`block_storage_action:create`](https://docs.digitalocean.com/reference/api/scopes/block_storage_action/create/).
 
@@ -269,7 +280,7 @@ Topic guides (run `dk <env> …` from the application repo root):
 
 | Topic                                  | Guide                                        |
 | -------------------------------------- | -------------------------------------------- |
-| pgBackRest (S3, `bkp_db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
+| pgBackRest (S3, `db`, WAL archive) | [README_PGBACKREST.md](README_PGBACKREST.md) |
 | Restic (media files, `bkp_files`)      | [README_RESTIC.md](README_RESTIC.md)         |
 | Closed-DC Garage backup (`dc-backup`)  | [README_DC_BACKUP.md](README_DC_BACKUP.md)   |
 | Systemd timers on deploy hosts         | [README_SYSTEMD.md](README_SYSTEMD.md)       |
@@ -305,6 +316,35 @@ redirect_origins:
 ```
 
 Nested `env.redirect_origins` is used only when the top-level field is empty.
+
+### `dns_origins` in `info.yaml`
+
+Optional **`dns_origins`** (hostname, URL, YAML list, or a comma/space-separated string) lists extra names dk keeps DigitalOcean A records for, when the stack serves them through its own env origins rather than `site_origin` (an admin or dashboard origin, say). They are created by `host create` / `dk <env> host --sync-dns`, verified by `dk <env> host`, and removed by `host destroy`, together with `site_origin` and `redirect_origins`. The key is **only about DNS**: it adds nothing to `DOMAIN` or to Caddy's site addresses. Nested `env.dns_origins` is used only when the top-level field is empty.
+
+```yaml
+site_origin: https://example.org
+dns_origins: [admin.example.org, stats.example.org]
+```
+
+Names may sit several labels below a DigitalOcean zone (`stats.app-staging.example.org` in `example.org`, record name `stats.app-staging`); the zone with the longest matching suffix is used. Such names were skipped before; now `host destroy` also removes an exact-name A record for them that points at the droplet's IP, even one made by hand with `doctl`. Records pointing elsewhere are left alone, and the plan is printed first.
+
+### `dns_exclude_origins` in `info.yaml`
+
+Optional **`dns_exclude_origins`** (same forms as `dns_origins`) lists names whose DNS lives outside DigitalOcean, for example at a partner's registrar. dk never creates, changes, removes or reports drift for them in DigitalOcean DNS (`host create`, `host --sync-dns`, `host destroy`, the DO check of `dk <env> host`), even if your account holds a zone that matches. The rest of the DigitalOcean integration (droplet, firewall, host key) is unchanged, and `dk <env> host` still checks over public DNS that the name resolves to the droplet. Names are matched exactly and case-insensitively: `partner.example` does not exclude `www.partner.example`; list both if needed. Default: nothing excluded. Nested `env.dns_exclude_origins` is used only when the top-level field is empty.
+
+```yaml
+site_origin: https://app.partner.example
+dns_exclude_origins: [app.partner.example]
+```
+
+### `digitalocean.shared_domains` in `info.yaml`
+
+`dk <env> host` warns when a DNS zone holding the env's names is not assigned to the env's DigitalOcean project. A zone shared by several projects' envs is deliberately in no single project; list it under **`digitalocean.shared_domains`** (YAML list or comma-separated string) to stop that warning for it. Default: none, so every zone is checked.
+
+```yaml
+digitalocean:
+  shared_domains: [temp.build]
+```
 
 ### Local dev HTTPS proxy (`local_proxy` in `info.yaml`)
 
@@ -346,7 +386,7 @@ storage:
         size_gib: 200
 ```
 
-Commands: `dk <env> storage ensure`, `dk <env> ensure_volumes`, `dk <env> up`, and `ops.post_db_restore` hooks after DB restore (ensure volumes before starting the web service).
+Commands: `dk <env> storage ensure`, `dk <env> ensure_volumes`, `dk <env>`, and `ops.post_db_restore` hooks after DB restore (ensure volumes before starting the web service).
 
 When tooling pre-creates named volumes for non-`external` compose definitions, it applies Docker Compose metadata labels (`com.docker.compose.project`, `com.docker.compose.volume`) so Compose does not warn that the volume “was not created by Docker Compose”. Volumes created before this behavior (or by plain `docker volume create`) may still warn until removed and recreated (e.g. via `dk <env> wipe`).
 
@@ -356,13 +396,22 @@ When tooling pre-creates named volumes for non-`external` compose definitions, i
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | [QUICKSTART.md](QUICKSTART.md)                           | Onboard a **consumer** repo: install, `tooling.yaml`, first local run, first droplet and deploy |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md)                 | Config map, env precedence, partial `host create` / DNS                                         |
+| [docs/UPGRADING_2.md](docs/UPGRADING_2.md)               | Moving a project from tooling 1.x to 2.0: what stops or changes, and the checks to run |
+| [docs/TOOLING_2.md](docs/TOOLING_2.md)                   | The design of 2.0: one set of env commands for every runtime, and the decisions behind it |
+| [docs/FCOS.md](docs/FCOS.md)                             | Fedora CoreOS hosts (`runtime: quadlet`): `render`, `apply`, `host create`, monitoring |
+| [docs/CUTOVER_COMPOSE_TO_FCOS.md](docs/CUTOVER_COMPOSE_TO_FCOS.md) | Runbook for moving a compose prod to a rendered host, with the real cutover's findings |
+| [docs/COMPOSE_SECRETS.md](docs/COMPOSE_SECRETS.md)       | Secrets as files, not environment variables (#149): design and what was tested |
+| [docs/PGBACKREST_ENV.md](docs/PGBACKREST_ENV.md)         | pgBackRest settings as `PGBACKREST_*` variables on compose; the image helper contract |
+| [docs/FIREWALL.md](docs/FIREWALL.md)                     | The droplet firewall `host create` adds: each rule, what it is for, how to change it            |
 | [docs/SMOKE_TESTS.md](docs/SMOKE_TESTS.md)               | `tests ci` / `tests guest` / `tests functional` prerequisites, authoring tests, flags           |
 | [docs/AGENTS_AND_SECRETS.md](docs/AGENTS_AND_SECRETS.md) | `.cursorignore` + Cursor rules (secrets + remote `dk` confirmation)                             |
+| [docs/POST_QUANTUM.md](docs/POST_QUANTUM.md)             | Post-quantum crypto: what is exposed, version pins, host checklist |
 | [docs/TYPER_MIGRATION.md](docs/TYPER_MIGRATION.md)       | Typer migration audit and low-risk refactor targets                                             |
-| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `bkp_db`                                           |
+| [README_PGBACKREST.md](README_PGBACKREST.md)             | `pgbr_s3_*` credentials, volume materialize, `db`                                           |
 | [README_RESTIC.md](README_RESTIC.md)                     | `restic_*` credentials, `bkp_files`                                                             |
 | [README_DC_BACKUP.md](README_DC_BACKUP.md)               | `DOCKER_ADD_HOST` / `DC_BACKUP_CA_FILE`, `dc_backup_docker_host`, `dk dc-backup`                |
 | [README_SYSTEMD.md](README_SYSTEMD.md)                   | `ops.systemd_units`, `install-systemd` on deploy hosts                                          |
+| [docs/HANDOVER.md](docs/HANDOVER.md)                     | What works without dk when a project is handed over; `render: true` host files and `install.sh` |
 | [ZABBIX_README.md](ZABBIX_README.md)                     | `dk <env> zabbix`, UserParameters                                                               |
 
 New application repos: start with [QUICKSTART.md](QUICKSTART.md). Fixtures under `tests/fixtures/` remain the machine-checked examples. A full `CONFIG_REFERENCE.md` is still planned. Add [Cursor agent guardrails](docs/AGENTS_AND_SECRETS.md) when onboarding a new repo.

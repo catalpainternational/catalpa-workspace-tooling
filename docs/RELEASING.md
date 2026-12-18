@@ -10,14 +10,17 @@ catalpa-workspace-tooling = { git = "https://github.com/catalpainternational/cat
 
 ## Release checklist
 
-1. **Finalize `CHANGELOG.md`** — move items from `## Unreleased` into a new `## X.Y.Z` section:
+1. **Finalize `CHANGELOG.md`** — assemble the fragments in `changelog.d/` (one file per change, see its
+   [README](../changelog.d/README.md)) into a new `## X.Y.Z` section and delete them:
 
    ```bash
    scripts/finalize-changelog.sh 0.9.1 --write
    ```
 
-   Dry-run first with `scripts/finalize-changelog.sh 0.9.1` (no `--write`).
-2. **Commit, merge to `main`**, and push.
+   Dry-run first with `scripts/finalize-changelog.sh 0.9.1` (no `--write`). The order is `breaking-*`,
+   then by issue number, then unnumbered by name. With no fragments the section reads "No user-facing
+   changes."; a badly named or malformed fragment stops the script. Add any summary paragraph by hand.
+2. **Commit** `CHANGELOG.md` and the deleted fragments (`git add -A CHANGELOG.md changelog.d`), merge to `main`, and push.
 3. **Tag from `main`** (on the machine that pushed):
 
    ```bash
@@ -47,7 +50,19 @@ git tag v0.9-lp
 git push origin v0.9-lp
 ```
 
-Pre-release semver tags (`v0.10.0-rc.1`) work with hatch-vcs and uv.
+**Pre-releases** of a release line (a beta of 2.1 while it's still on `dev-2.1`) are tagged on
+that branch, with the PEP 440 spelling: `v2.1.0a1`, `v2.1.0b1`, `v2.1.0rc1`. hatch-vcs turns
+`v2.1.0-rc.1` into `2.1.0rc1`, and the release workflow refuses a wheel whose version differs from
+the tag, so `scripts/release.sh` refuses that spelling.
+
+```bash
+git switch dev-2.1            # pushed, clean
+scripts/finalize-changelog.sh 2.1.0b1 --write   # fragments → ## 2.1.0b1; commit, push
+scripts/release.sh 2.1.0b1    # on the pre-release's branch; a release is tagged on main
+```
+
+CI publishes it as a GitHub pre-release (not "Latest"). Consumers pin the tag
+(`tag = "v2.1.0b1"`), so later work on the branch doesn't reach them until they move the pin.
 
 ## Local development without a release tag
 

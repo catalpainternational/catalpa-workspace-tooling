@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -115,7 +118,59 @@ def _missing_section(section: str, *, needed_for: str) -> ProjectConfigError:
     return ProjectConfigError(
         f"tooling.yaml has no `{section}:` section (or it is empty), which is required for "
         f"{needed_for}. Add a `{section}:` block — catalpa-workspace-tooling's "
-        f"tests/fixtures/minimal_project/tooling.yaml is a complete reference manifest."
+        f"tests/fixtures/minimal_project/tooling.yaml is a complete reference manifest, and "
+        f"QUICKSTART.md §3 lists which keys have defaults."
+    )
+
+
+def _missing_frontend() -> ProjectConfigError:
+    """Error for a command that needs ``paths.frontend`` in a backend-only project."""
+    return ProjectConfigError(
+        "tooling.yaml has no `paths.frontend`, which is required for the frontend commands "
+        "(dk native frontend, dk tests frontend, dk tests ci's frontend build, dk tests guest / "
+        "functional, and dk tests compliance's JavaScript scan when compliance.javascript has no "
+        "`cwd`). Add `paths.frontend: <dir>` to run them."
+    )
+
+
+_LOCAL_OPS_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "catalpa_local_ops_defaults", default=False
+)
+
+
+@contextlib.contextmanager
+def local_ops_defaults() -> Iterator[None]:
+    """Within this block, :func:`ops_or_default` falls back to the ``ops: {}`` defaults (#327).
+
+    Entered only by ``dk <env> compose ...`` (``dk dev compose config|up``), which reads volume
+    names and logging defaults but runs no host op. Everywhere else a missing ``ops:`` keeps
+    raising, so backup, restore, transfer, systemd and zabbix commands behave as before.
+    """
+    token = _LOCAL_OPS_DEFAULTS.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_OPS_DEFAULTS.reset(token)
+
+
+def ops_or_default(config: ProjectConfig) -> OpsConfig:
+    """``config.ops``; inside :func:`local_ops_defaults` and with no ``ops:``, the defaults."""
+    if not _LOCAL_OPS_DEFAULTS.get() or config.has_ops:
+        return config.ops
+    return _parse_ops({}, project_name=config.meta.name)
+
+
+def _missing_field(field: str, *, needed_for: str) -> ProjectConfigError:
+    """Error for an optional manifest key that a specific command needs.
+
+    Deploy-host keys under ``ops:`` (zabbix unit names, the db container fallback, systemd
+    unit lists) are optional so a project that only uses dk for local database work does not
+    have to invent them; the command that reads one names it here instead.
+    """
+    return ProjectConfigError(
+        f"tooling.yaml does not set `{field}`, which is required for {needed_for}. "
+        f"Add it under `{field.rsplit('.', 1)[0]}:` — see the settings table in "
+        f"catalpa-workspace-tooling's QUICKSTART.md."
     )
 
 
@@ -149,8 +204,18 @@ class PathsConfig:
         A dev server, one Playwright smoke suite, one ``CATALPA_FRONTEND_DIR``:
         most commands address exactly one frontend, and that is the first
         declared. Only the ``tests ci`` build gate fans out over all of them.
+
+        Raises ``ProjectConfigError`` when ``paths.frontend`` is not set (a backend-only
+        project); commands that need a frontend call this and so fail naming the key.
         """
+        if not self.frontend:
+            raise _missing_frontend()
         return self.frontend[0]
+
+    @property
+    def has_frontend(self) -> bool:
+        """True when the manifest declares ``paths.frontend``."""
+        return bool(self.frontend)
 
     @property
     def deploy(self) -> DeployPathsConfig:
@@ -187,7 +252,7 @@ class StackConfig:
     compose_project_default: str
     services: StackServicesConfig
     images: StackImagesConfig
-    healthcheck: StackHealthcheckConfig
+    healthcheck: StackHealthcheckConfig | None
     origin_env_keys: tuple[str, ...]
     build_placeholders: dict[str, str]
     # User for `docker compose exec … ./manage.py`. exec skips the entrypoint, so images that
@@ -209,7 +274,8 @@ def default_pgbackrest_restore_temp_prefix(project_name: str) -> str:
 class PgbackrestOpsConfig:
     postgres_conf: str
     pgbackrest_conf: str
-    default_registry: str
+    # None: use the stack registry (``STACK_IMAGE_REGISTRY`` / ``images.yaml``).
+    default_registry: str | None
     restore_temp_prefix: str
     data_volume: str
     pg1_path: str
@@ -297,11 +363,22 @@ class OpsConfig:
     transfer_workdir: str
     pgbackrest: PgbackrestOpsConfig
     restic: ResticOpsConfig
-    zabbix: ZabbixOpsConfig
+    zabbix: ZabbixOpsConfig | None
     systemd_units: SystemdUnitsOpsConfig
     post_db_restore: PostDbRestoreOpsConfig
     post_metabase_db_restore: PostMetabaseDbRestoreOpsConfig
-    default_db_container: str
+    default_db_container: str | None
+    # True when ``systemd_unit_prefix`` was derived from ``project.name`` rather than set.
+    # Unit names are then checked against it by install-systemd, not at manifest load, so a
+    # project whose units follow another convention can still run unrelated commands.
+    systemd_unit_prefix_derived: bool = False
+
+    def require_zabbix(self) -> ZabbixOpsConfig:
+        if self.zabbix is None:
+            raise _missing_section(
+                "ops.zabbix", needed_for="the Zabbix agent commands (unit_name, userparams_file)"
+            )
+        return self.zabbix
 
 
 VALID_FETCH_VIA = frozenset({"ssh_native", "ssh_docker", "dk", "script"})
@@ -655,6 +732,11 @@ class ProjectConfig:
     @property
     def backend_dir(self) -> Path:
         return self.repo_root / self.paths.backend
+
+    @property
+    def has_frontend(self) -> bool:
+        """True when the manifest declares ``paths.frontend``."""
+        return self.paths.has_frontend
 
     @property
     def frontend_dir(self) -> Path:
@@ -1216,7 +1298,9 @@ def _parse_paths(paths_raw: dict[str, Any]) -> PathsConfig:
         ),
         frontend=_parse_path_list(
             paths_raw.get("frontend"), field="paths.frontend", required=True
-        ),
+        )
+        if "frontend" in paths_raw
+        else (),
         prototype=(
             _validate_rel_path(p, field="paths.prototype")
             if (p := _optional_str(paths_raw, "prototype"))
@@ -1283,14 +1367,28 @@ def _parse_dev(raw: Any, *, digitalocean: DigitalOceanConfig | None) -> DevConfi
     )
 
 
+DEFAULT_STACK_WEB_SERVICE = "django"
+DEFAULT_STACK_PROXY_SERVICE = "caddy"
+DEFAULT_STACK_DB_SERVICE = "db"
+DEFAULT_STACK_REGISTRY_KEY = "image_registry"
+
+
 def _parse_stack(stack_raw: dict[str, Any]) -> StackConfig:
-    services_raw = _require_mapping(stack_raw.get("services"), "stack.services")
+    services_raw = stack_raw.get("services")
+    services_raw = {} if services_raw is None else _require_mapping(services_raw, "stack.services")
     images_raw = _require_mapping(stack_raw.get("images"), "stack.images")
     components_raw = _require_mapping(images_raw.get("components"), "stack.images.components")
-    health_raw = _require_mapping(stack_raw.get("healthcheck"), "stack.healthcheck")
+    health_raw = stack_raw.get("healthcheck")
+    if health_raw is not None:
+        health_raw = _require_mapping(health_raw, "stack.healthcheck")
     components: dict[str, str] = {}
     for key, val in components_raw.items():
         components[str(key)] = _require_str({str(key): val}, str(key), section="stack.images.components")
+    services = StackServicesConfig(
+        web=_optional_str(services_raw, "web") or DEFAULT_STACK_WEB_SERVICE,
+        proxy=_optional_str(services_raw, "proxy") or DEFAULT_STACK_PROXY_SERVICE,
+        db=_optional_str(services_raw, "db") or DEFAULT_STACK_DB_SERVICE,
+    )
     origin_keys = _parse_env_key_list(
         stack_raw.get("origin_env_keys"),
         field="stack.origin_env_keys",
@@ -1298,18 +1396,18 @@ def _parse_stack(stack_raw: dict[str, Any]) -> StackConfig:
     )
     return StackConfig(
         compose_project_default=_require_str(stack_raw, "compose_project_default", section="stack"),
-        services=StackServicesConfig(
-            web=_require_str(services_raw, "web", section="stack.services"),
-            proxy=_require_str(services_raw, "proxy", section="stack.services"),
-            db=_require_str(services_raw, "db", section="stack.services"),
-        ),
+        services=services,
         images=StackImagesConfig(
-            registry_key=_require_str(images_raw, "registry_key", section="stack.images"),
+            registry_key=_optional_str(images_raw, "registry_key") or DEFAULT_STACK_REGISTRY_KEY,
             components=components,
         ),
-        healthcheck=StackHealthcheckConfig(
-            service=_require_str(health_raw, "service", section="stack.healthcheck"),
-            url=_require_str(health_raw, "url", section="stack.healthcheck"),
+        healthcheck=(
+            StackHealthcheckConfig(
+                service=_optional_str(health_raw, "service") or services.web,
+                url=_require_str(health_raw, "url", section="stack.healthcheck"),
+            )
+            if health_raw is not None
+            else None
         ),
         origin_env_keys=origin_keys,
         build_placeholders=_parse_build_placeholders(stack_raw.get("build_placeholders")),
@@ -1655,10 +1753,34 @@ def _parse_restic_verbose_field(raw: dict[str, Any], key: str, *, section: str) 
         raise ProjectConfigError(str(e)) from e
 
 
+_DERIVABLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _derive_from_name(project_name: str, field: str, template: str) -> str:
+    """Default for ``field`` built from ``project.name``, which must then be a plain slug.
+
+    ``project.name`` is otherwise free text; a space or slash in it would leak into host
+    paths (``/opt/My App``) or nested directories (``.org/app-transfer``).
+    """
+    if not _DERIVABLE_NAME_RE.fullmatch(project_name):
+        raise ProjectConfigError(
+            f"`{field}` is not set, and project.name {project_name!r} cannot be used to "
+            f"derive it (letters, digits, underscore, dot, hyphen only). Set `{field}` "
+            f"explicitly — see the settings table in catalpa-workspace-tooling's QUICKSTART.md."
+        )
+    return template.format(name=project_name)
+
+
 def _parse_ops(ops_raw: dict[str, Any], *, project_name: str) -> OpsConfig:
-    pg_raw = _require_mapping(ops_raw.get("pgbackrest"), "ops.pgbackrest")
-    zabbix_raw = _require_mapping(ops_raw.get("zabbix"), "ops.zabbix")
-    units_raw = _require_mapping(ops_raw.get("systemd_units"), "ops.systemd_units")
+    pg_raw = ops_raw.get("pgbackrest")
+    pg_raw = {} if pg_raw is None else _require_mapping(pg_raw, "ops.pgbackrest")
+    zabbix_raw = ops_raw.get("zabbix")
+    if zabbix_raw is not None:
+        zabbix_raw = _require_mapping(zabbix_raw, "ops.zabbix")
+    # Absent ``systemd_units`` means "no units declared" (empty lists); install-systemd
+    # names the missing list when it is asked to install one. Never invent unit names.
+    units_raw = ops_raw.get("systemd_units")
+    units_raw = {} if units_raw is None else _require_mapping(units_raw, "ops.systemd_units")
     pg_units = _parse_string_list(units_raw.get("pgbackrest"), field="ops.systemd_units.pgbackrest")
     restic_units = _parse_string_list(units_raw.get("restic"), field="ops.systemd_units.restic")
     timers_pg = _parse_string_list(
@@ -1673,7 +1795,10 @@ def _parse_ops(ops_raw: dict[str, Any], *, project_name: str) -> OpsConfig:
         timers_pg = tuple(u for u in pg_units if u.endswith(".timer"))
     if not timers_restic and restic_units:
         timers_restic = tuple(u for u in restic_units if u.endswith(".timer"))
-    unit_prefix = _require_str(ops_raw, "systemd_unit_prefix", section="ops")
+    explicit_prefix = _optional_str(ops_raw, "systemd_unit_prefix")
+    unit_prefix = explicit_prefix or _derive_from_name(
+        project_name, "ops.systemd_unit_prefix", "{name}-"
+    )
     systemd_units = SystemdUnitsOpsConfig(
         pgbackrest=pg_units,
         restic=restic_units,
@@ -1682,7 +1807,8 @@ def _parse_ops(ops_raw: dict[str, Any], *, project_name: str) -> OpsConfig:
     )
     from catalpa_tooling.systemd_render import validate_systemd_units
 
-    unit_errors = validate_systemd_units(systemd_units, unit_prefix)
+    # A derived prefix is only checked by install-systemd (see OpsConfig).
+    unit_errors = validate_systemd_units(systemd_units, explicit_prefix or "")
     if unit_errors:
         raise ProjectConfigError("; ".join(unit_errors))
     restic_raw = ops_raw.get("restic")
@@ -1695,16 +1821,33 @@ def _parse_ops(ops_raw: dict[str, Any], *, project_name: str) -> OpsConfig:
     if restic_backup_path is not None and not restic_backup_path.startswith("/"):
         raise ProjectConfigError("ops.restic.backup_path must be an absolute path")
     return OpsConfig(
-        install_prefix=_require_str(ops_raw, "install_prefix", section="ops"),
-        config_dir=_require_str(ops_raw, "config_dir", section="ops"),
+        install_prefix=_optional_str(ops_raw, "install_prefix")
+        or _derive_from_name(project_name, "ops.install_prefix", "/opt/{name}"),
+        config_dir=_optional_str(ops_raw, "config_dir")
+        or _derive_from_name(project_name, "ops.config_dir", "/etc/{name}"),
         systemd_unit_prefix=unit_prefix,
+        systemd_unit_prefix_derived=explicit_prefix is None,
         transfer_workdir=_validate_rel_path(
-            _require_str(ops_raw, "transfer_workdir", section="ops"), field="ops.transfer_workdir"
+            _optional_str(ops_raw, "transfer_workdir")
+            or _derive_from_name(project_name, "ops.transfer_workdir", ".{name}-transfer"),
+            field="ops.transfer_workdir",
         ),
         pgbackrest=PgbackrestOpsConfig(
-            postgres_conf=_require_str(pg_raw, "postgres_conf", section="ops.pgbackrest"),
-            pgbackrest_conf=_require_str(pg_raw, "pgbackrest_conf", section="ops.pgbackrest"),
-            default_registry=_require_str(pg_raw, "default_registry", section="ops.pgbackrest"),
+            # Default drop-in names assume the db image loads conf.d with ``include_dir``. A
+            # project whose entrypoint writes the archive drop-in itself sets the name it uses.
+            postgres_conf=(
+                _optional_str(pg_raw, "postgres_conf")
+                or _derive_from_name(
+                    project_name, "ops.pgbackrest.postgres_conf", "30-{name}-pgbackrest-archive.conf"
+                )
+            ),
+            pgbackrest_conf=(
+                _optional_str(pg_raw, "pgbackrest_conf")
+                or _derive_from_name(
+                    project_name, "ops.pgbackrest.pgbackrest_conf", "50-{name}-managed.conf"
+                )
+            ),
+            default_registry=_optional_str(pg_raw, "default_registry"),
             restore_temp_prefix=(
                 _optional_str(pg_raw, "restore_temp_prefix")
                 or default_pgbackrest_restore_temp_prefix(project_name)
@@ -1733,16 +1876,20 @@ def _parse_ops(ops_raw: dict[str, Any], *, project_name: str) -> OpsConfig:
                 restic_raw, "restore_verbose", section="ops.restic"
             ),
         ),
-        zabbix=ZabbixOpsConfig(
-            unit_name=_require_str(zabbix_raw, "unit_name", section="ops.zabbix"),
-            userparams_file=_require_str(zabbix_raw, "userparams_file", section="ops.zabbix"),
+        zabbix=(
+            ZabbixOpsConfig(
+                unit_name=_require_str(zabbix_raw, "unit_name", section="ops.zabbix"),
+                userparams_file=_require_str(zabbix_raw, "userparams_file", section="ops.zabbix"),
+            )
+            if zabbix_raw is not None
+            else None
         ),
         systemd_units=systemd_units,
         post_db_restore=_parse_post_db_restore(ops_raw.get("post_db_restore")),
         post_metabase_db_restore=_parse_post_metabase_db_restore(
             ops_raw.get("post_metabase_db_restore")
         ),
-        default_db_container=_require_str(ops_raw, "default_db_container", section="ops"),
+        default_db_container=_optional_str(ops_raw, "default_db_container"),
     )
 
 
@@ -1800,7 +1947,7 @@ def _parse_compliance_python(raw: Any) -> CompliancePythonConfig | None:
     return CompliancePythonConfig(lockfiles=validated)
 
 
-def _parse_compliance_javascript(raw: Any, *, frontend: str) -> ComplianceJavascriptConfig | None:
+def _parse_compliance_javascript(raw: Any, *, frontend: str | None) -> ComplianceJavascriptConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -1824,7 +1971,7 @@ def _parse_compliance(raw: Any, *, paths: PathsConfig) -> ComplianceConfig | Non
         raise ProjectConfigError("compliance must be a mapping")
     project_license = _require_str(raw, "project_license", section="compliance")
     if "license_files" not in raw:
-        license_files = (f"{paths.frontend_primary}/LICENSE",)
+        license_files = (f"{paths.frontend[0]}/LICENSE",) if paths.frontend else ()
     else:
         license_files = _parse_string_list(
             raw.get("license_files"), field="compliance.license_files"
@@ -1848,7 +1995,9 @@ def _parse_compliance(raw: Any, *, paths: PathsConfig) -> ComplianceConfig | Non
     )
     javascript_raw = raw.get("javascript")
     javascript = (
-        _parse_compliance_javascript(javascript_raw, frontend=paths.frontend_primary)
+        _parse_compliance_javascript(
+            javascript_raw, frontend=paths.frontend[0] if paths.frontend else None
+        )
         if "javascript" in raw
         else None
     )
@@ -1897,6 +2046,8 @@ def resolve_compliance_config(config: ProjectConfig) -> ComplianceConfig | None:
         return config.compliance
     from catalpa_tooling.compliance.javascript_scan import infer_javascript_lockfile
 
+    if not config.paths.frontend:
+        return None
     lockfile = infer_javascript_lockfile(config.frontend_dir)
     if lockfile is not None:
         return _infer_compliance_config(config.paths, lockfile=lockfile)

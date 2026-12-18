@@ -4,12 +4,43 @@
 set -euo pipefail
 
 : "${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME to match compose stack (e.g. in EnvironmentFile)}"
-: "${RESTIC_REPOSITORY:?set RESTIC_REPOSITORY (restic repo URL)}"
-: "${RESTIC_PASSWORD:?set RESTIC_PASSWORD}"
+# RESTIC_SECRETS_DIR (a rendered host, `dk <env> secrets push`): the repository, the password and
+# the S3 keys are FILES in that root-only directory, mounted read-only into the container and read
+# through RESTIC_REPOSITORY_FILE / RESTIC_PASSWORD_FILE / AWS_SHARED_CREDENTIALS_FILE, so none of
+# them is in the container's environment (/proc/<pid>/environ, `docker inspect`). Without it
+# (hosts set up by `install-systemd`) the old RESTIC_REPOSITORY / RESTIC_PASSWORD variables apply.
+SECRET_ARGS=()
+if [[ -n "${RESTIC_SECRETS_DIR:-}" ]]; then
+  for _f in restic_repository restic_password; do
+    if [[ ! -s "${RESTIC_SECRETS_DIR}/${_f}" ]]; then
+      echo "restic-files-backup: ${RESTIC_SECRETS_DIR}/${_f} is missing or empty (dk <env> secrets push writes it)." >&2
+      exit 1
+    fi
+  done
+  for _f in restic_repository restic_password; do
+    if grep -q '^<replace-me:' "${RESTIC_SECRETS_DIR}/${_f}"; then
+      echo "restic-files-backup: ${RESTIC_SECRETS_DIR}/${_f} still holds the placeholder from the .example: put the real value in it." >&2
+      exit 1
+    fi
+  done
+  SECRET_ARGS+=(-v "${RESTIC_SECRETS_DIR}:/run/secrets:ro"
+    -e RESTIC_REPOSITORY_FILE=/run/secrets/restic_repository
+    -e RESTIC_PASSWORD_FILE=/run/secrets/restic_password)
+  if [[ -f "${RESTIC_SECRETS_DIR}/aws_credentials" ]]; then
+    SECRET_ARGS+=(-e AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws_credentials)
+  fi
+  if [[ -f "${RESTIC_SECRETS_DIR}/region.env" ]]; then
+    SECRET_ARGS+=(--env-file "${RESTIC_SECRETS_DIR}/region.env")  # AWS_DEFAULT_REGION: not secret
+  fi
+else
+  : "${RESTIC_REPOSITORY:?set RESTIC_REPOSITORY (restic repo URL)}"
+  : "${RESTIC_PASSWORD:?set RESTIC_PASSWORD}"
+  SECRET_ARGS+=(-e RESTIC_REPOSITORY -e RESTIC_PASSWORD)
+fi
 
 DATA_VOLUME="${RESTIC_FILES_DATA_VOLUME:-django_media}"
 VOL="${COMPOSE_PROJECT_NAME}_${DATA_VOLUME}"
-IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3}"
+IMAGE="${RESTIC_IMAGE:-restic/restic:0.18.1}"
 MOUNT="${RESTIC_FILES_BACKUP_PATH:-/backup/${DATA_VOLUME}}"
 
 # Other compose volume keys (space-separated), each mounted at /backup/<key> in the same
@@ -33,6 +64,7 @@ DC_BACKUP_CA_CONTAINER_PATH="/etc/ssl/dc-backup-ca/ca.crt"
 
 # restic reads AWS_* inside the container; host can set RESTIC_S3_* (or legacy AWS_*).
 EXTRA_ENV=()
+if [[ -z "${RESTIC_SECRETS_DIR:-}" ]]; then
 AWS_ACCESS_KEY_ID="${RESTIC_S3_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}"
 AWS_SECRET_ACCESS_KEY="${RESTIC_S3_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}"
 AWS_DEFAULT_REGION="${RESTIC_S3_DEFAULT_REGION:-${AWS_DEFAULT_REGION:-}}"
@@ -41,6 +73,7 @@ if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then EXTRA_ENV+=(-e "AWS_ACCESS_KEY_ID=${A
 if [[ -n "${AWS_SECRET_ACCESS_KEY:-}" ]]; then EXTRA_ENV+=(-e "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}"); fi
 if [[ -n "${AWS_DEFAULT_REGION:-}" ]]; then EXTRA_ENV+=(-e "AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION}"); fi
 if [[ -n "${AWS_SESSION_TOKEN:-}" ]]; then EXTRA_ENV+=(-e "AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN}"); fi
+fi
 
 # Optional DOCKER_ADD_HOST=name:ip[,name:ip…] and DC_BACKUP_CA_FILE=/abs/path/on/host
 EXTRA_HOSTS=()
@@ -62,7 +95,7 @@ else
 fi
 
 docker run --rm --platform linux/amd64 \
-  -e RESTIC_REPOSITORY -e RESTIC_PASSWORD \
+  "${SECRET_ARGS[@]}" \
   "${EXTRA_ENV[@]}" \
   "${EXTRA_HOSTS[@]}" \
   "${EXTRA_CA[@]}" \

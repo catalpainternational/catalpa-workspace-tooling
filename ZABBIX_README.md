@@ -45,7 +45,7 @@ ops:
     userparams_file: 99-myapp-userparams.conf   # filename inside agent conf.d
 ```
 
-`config_dir` is shared with backup env files ([README_SYSTEMD.md](README_SYSTEMD.md)).
+`config_dir` is shared with backup env files ([README_SYSTEMD.md](README_SYSTEMD.md)) and defaults to `/etc/{project.name}`. `ops.zabbix` itself is optional: without it the manifest loads, and only the `dk <env> zabbix …` commands stop and ask for it.
 
 ## Configuration sources
 
@@ -117,7 +117,7 @@ Optional env overrides:
 
 ## Prerequisites
 
-1. Deploy host with Docker and SSH access from your workstation (same as `dk prod up`).
+1. Deploy host with Docker and SSH access from your workstation (same as `dk prod`).
 2. For **pgbackrest.info:** running `db` container and working pgBackRest config ([README_PGBACKREST.md](README_PGBACKREST.md)).
 3. For **restic.snapshots:** `restic-files-backup.env` on the host (from `bkp_files install-systemd` or manual copy).
 4. For **`--target backup`:** `dc_backup_docker_host`, Garage container named `garage`, and (for the timer item) offsite units from `dc-backup offsite install`.
@@ -136,6 +136,8 @@ dk prod zabbix --target backup enable
 dk prod zabbix --target backup restart
 ```
 
-Default agent image: `zabbix/zabbix-agent2:alpine-latest` (override with `install --image`).
+Default agent image: `zabbix/zabbix-agent2:alpine-7.0-latest` (override with `install --image`).
+It matches the Zabbix server's 7.0 series: an agent must not be newer than its server. The
+UserParameters are mounted in `/etc/zabbix/zabbix_agentd.d/`, which both 7.0 and 7.4 images read.
 
 After changing `info.yaml` compose or UserParameter toggles, re-run `install` and `restart`.

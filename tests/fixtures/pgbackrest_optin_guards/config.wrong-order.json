@@ -1,0 +1,71 @@
+{
+  "name": "optin_guards",
+  "networks": {
+    "default": {
+      "name": "optin_guards_default"
+    }
+  },
+  "secrets": {
+    "pgbackrest_s3_key": {
+      "environment": "PGBR_S3_WRITE_KEY",
+      "name": "optin_guards_pgbackrest_s3_key"
+    },
+    "pgbackrest_s3_key_secret": {
+      "environment": "PGBR_S3_WRITE_SECRET",
+      "name": "optin_guards_pgbackrest_s3_key_secret"
+    }
+  },
+  "services": {
+    "db": {
+      "environment": {
+        "PGBACKREST_STANZA": null,
+        "POSTGRES_PASSWORD": "pw"
+      },
+      "image": "postgres:17-alpine",
+      "networks": {
+        "default": null
+      },
+      "secrets": [
+        {
+          "source": "pgbackrest_s3_key",
+          "target": "/run/secrets/pgbackrest_s3_key"
+        },
+        {
+          "source": "pgbackrest_s3_key_secret",
+          "target": "/run/secrets/pgbackrest_s3_key_secret"
+        }
+      ],
+      "volumes": [
+        {
+          "source": "postgres_data",
+          "target": "/var/lib/postgresql",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "postgres_conf",
+          "target": "/etc/postgresql/conf.d",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "pgbackrest_conf",
+          "target": "/etc/pgbackrest/conf.d",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    }
+  },
+  "volumes": {
+    "pgbackrest_conf": {
+      "name": "optin_guards_pgbackrest_conf"
+    },
+    "postgres_conf": {
+      "name": "optin_guards_postgres_conf"
+    },
+    "postgres_data": {
+      "name": "optin_guards_postgres_data"
+    }
+  }
+}

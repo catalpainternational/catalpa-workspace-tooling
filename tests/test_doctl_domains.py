@@ -9,7 +9,10 @@ import pytest
 
 from catalpa_tooling.doctl_domains import (
     DEFAULT_DNS_TTL,
+    DnsConfigError,
     DnsTtlConfigError,
+    env_shared_domains,
+    host_dns_records_at,
     do_dns_resolve_ipv4,
     env_dns_ttl,
     find_a_record,
@@ -323,7 +326,18 @@ def test_verify_host_dns_skips_external(
     )
     info = {"site_origin": ["not-on-do.example.com"]}
     assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
-    assert "skipping DNS check" in capsys.readouterr().err
+    assert "skipping DigitalOcean DNS check" in capsys.readouterr().err
+
+
+def test_verify_host_dns_excluded_origin_note_names_the_digitalocean_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """The #329 note skips only the DO check, not the public one (#362)."""
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["catalpa.io"])
+    info = {"site_origin": ["ext.catalpa.io"], "dns_exclude_origins": ["ext.catalpa.io"]}
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert "skipping DigitalOcean DNS check" in capsys.readouterr().err
 
 
 def test_env_dns_ttl_default() -> None:
@@ -403,6 +417,85 @@ def test_sync_host_dns_dry_run(
     assert "dry-run" in err
     assert "--record-ttl" in err
     assert str(DEFAULT_DNS_TTL) in err
+    assert "DNS sync complete" not in err  # a dry run changes nothing (#362)
+
+
+def test_sync_host_dns_real_run_says_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["catalpa.io"])
+    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", lambda *a, **k: None)
+    info = {"site_origin": ["staging.catalpa.io"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert "DNS sync complete: 1 hostname(s) on DO-managed zone(s)." in capsys.readouterr().err
+
+
+def test_sync_host_dns_and_verify_include_dns_origins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    upserts: list[str] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains._upsert_a_record",
+        lambda target, ip, *, context, dry_run, ttl: upserts.append(target.hostname),
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda *a, **k: None)
+    info = {"site_origin": "https://example.org", "dns_origins": ["admin.example.org", "stats.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert upserts == ["example.org", "admin.example.org", "stats.example.org"]
+    # verify reports an extra name that points elsewhere
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_projects.resolve_project_id", lambda *_a, **_k: "proj-uuid"
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.list_project_domain_urns", lambda *_a, **_k: {"example.org"})
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.find_a_record",
+        lambda zone, name, *, context: {"id": 1, "type": "A", "name": name,
+                                         "data": "198.51.100.9" if name == "admin" else "203.0.113.5"},
+    )
+    capsys.readouterr()
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert "admin.example.org" in capsys.readouterr().err
+
+
+def test_sync_host_dns_says_what_changes_before_changing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    existing = {"app": {"id": 1, "data": "198.51.100.1", "ttl": 300}, "ok": {"id": 2, "data": "203.0.113.5", "ttl": 300}}
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda zone, name, *, context: existing.get(name))
+    seen_plan_before_upsert: list[bool] = []
+
+    def fake_upsert(target: Any, ip: str, *, context: str | None, dry_run: bool, ttl: int) -> None:
+        seen_plan_before_upsert.append("change A 198.51.100.1 -> 203.0.113.5" in capsys.readouterr().err)
+
+    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", fake_upsert)
+    info = {"site_origin": ["app.example.org", "ok.example.org", "new.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert seen_plan_before_upsert[0] is True
+
+
+def test_sync_host_dns_plan_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    existing = {"app": {"id": 1, "data": "198.51.100.1"}, "ok": {"id": 2, "data": "203.0.113.5"}}
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda zone, name, *, context: existing.get(name))
+    monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", lambda *a, **k: None)
+    info = {"site_origin": ["app.example.org", "ok.example.org", "new.example.org"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None, dry_run=True) == 0
+    err = capsys.readouterr().err
+    assert "would be pointed at 203.0.113.5" in err
+    assert "app.example.org: change A 198.51.100.1 -> 203.0.113.5" in err
+    assert "ok.example.org: already -> 203.0.113.5" in err
+    assert "new.example.org: create A -> 203.0.113.5" in err
 
 
 def test_sync_host_dns_includes_redirect_origins(
@@ -419,6 +512,8 @@ def test_sync_host_dns_includes_redirect_origins(
         dry_msgs.append(f"{target.hostname}->{ip}")
 
     monkeypatch.setattr("catalpa_tooling.doctl_domains._upsert_a_record", fake_upsert)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda *a, **k: None)
     info = {
         "site_origin": "https://example.org",
         "redirect_origins": ["www.example.org", "example.com"],
@@ -535,3 +630,201 @@ def test_sync_host_dns_removes_malformed_apex_record(
     assert "Removing malformed apex A record" in err
     assert calls[0][0:4] == ["compute", "domain", "records", "delete"]
     assert calls[1][calls[1].index("--record-name") + 1] == "@"
+
+
+# --- #324: names several labels below a managed zone ---------------------------------
+
+
+def test_hostname_to_zone_multi_label_below_zone() -> None:
+    t = hostname_to_zone_and_record_name("stats.app-staging.temp.build", ["temp.build"])
+    assert t is not None
+    assert (t.zone, t.record_name) == ("temp.build", "stats.app-staging")
+
+
+def test_hostname_to_zone_multi_label_prefers_longest_zone() -> None:
+    t = hostname_to_zone_and_record_name(
+        "stats.app-staging.temp.build", ["temp.build", "app-staging.temp.build"]
+    )
+    assert t is not None
+    assert (t.zone, t.record_name) == ("app-staging.temp.build", "stats")
+
+
+def test_sync_host_dns_creates_dotted_record_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["temp.build"])
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_domain_records", lambda zone, *, context: [])
+    cmds: list[list[str]] = []
+
+    def fake_run(args: list[str], *, context: str | None, **kwargs: Any) -> Any:
+        cmds.append(args)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("catalpa_tooling.doctl_binary.run_doctl", fake_run)
+    info = {"site_origin": "https://app-staging.temp.build", "dns_origins": ["stats.app-staging.temp.build"]}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    names = [c[c.index("--record-name") + 1] for c in cmds if "create" in c]
+    assert names == ["app-staging", "stats.app-staging"]
+
+
+# --- #328: digitalocean.shared_domains -----------------------------------------------
+
+
+def _verify_shared_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["temp.build"])
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.resolve_project_id", lambda *_a, **_k: "proj-uuid")
+    monkeypatch.setattr("catalpa_tooling.doctl_projects.list_project_domain_urns", lambda *_a, **_k: set())
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.find_a_record",
+        lambda zone, name, *, context: {"id": 1, "type": "A", "name": name, "data": "203.0.113.5"},
+    )
+    return config
+
+
+def test_verify_host_dns_warns_about_unassigned_zone_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _verify_shared_setup(tmp_path, monkeypatch)
+    info = {"site_origin": "https://app.temp.build"}
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert "not assigned to the configured DigitalOcean project" in capsys.readouterr().err
+
+
+def test_verify_host_dns_shared_domains_silences_project_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _verify_shared_setup(tmp_path, monkeypatch)
+    info = {"site_origin": "https://app.temp.build", "digitalocean": {"shared_domains": ["Temp.Build"]}}
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert "not assigned" not in capsys.readouterr().err
+
+
+def test_env_shared_domains_parsing_and_validation() -> None:
+    assert env_shared_domains({}) == set()
+    assert env_shared_domains({"digitalocean": {"shared_domains": "a.io, b.io."}}) == {"a.io", "b.io"}
+    with pytest.raises(DnsConfigError):
+        env_shared_domains({"digitalocean": {"shared_domains": 5}})
+    with pytest.raises(DnsConfigError):
+        env_shared_domains({"digitalocean": {"shared_domains": [{"x": 1}]}})
+
+
+def test_verify_host_dns_invalid_shared_domains_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _verify_shared_setup(tmp_path, monkeypatch)
+    info = {"site_origin": "https://app.temp.build", "digitalocean": {"shared_domains": 5}}
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert "shared_domains" in capsys.readouterr().err
+
+
+# --- #329: dns_exclude_origins -------------------------------------------------------
+
+
+def test_dns_exclude_origins_left_out_of_sync_verify_and_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.list_registered_domains",
+        lambda *, context: ["example.org", "app.partner.example"],
+    )
+    upserts: list[str] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains._upsert_a_record",
+        lambda target, ip, *, context, dry_run, ttl: upserts.append(target.hostname),
+    )
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_cname_record", lambda *a, **k: None)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.find_a_record", lambda *a, **k: None)
+    info = {
+        "site_origin": "https://app.partner.example",
+        "dns_origins": ["admin.example.org"],
+        "dns_exclude_origins": ["https://app.partner.example"],
+    }
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert upserts == ["admin.example.org"]
+    assert "externally managed" in capsys.readouterr().err
+
+    looked_up: list[str] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.doctl_domains.find_a_record_exact",
+        lambda zone, name, *, context: looked_up.append(f"{name}.{zone}") or None,
+    )
+    found, _ = host_dns_records_at(info, droplet_ip="203.0.113.5", context=None)
+    assert found == [] and looked_up == ["admin.example.org"]
+
+
+def test_dns_exclude_origins_only_excluded_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    config = _load_config(tmp_path)
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise AssertionError("DO DNS must not be touched")
+
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", boom)
+    info = {"site_origin": "https://app.partner.example", "dns_exclude_origins": "app.partner.example"}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 0
+    assert "externally managed" in capsys.readouterr().err
+
+
+def test_dns_exclude_origins_still_in_public_dns_names() -> None:
+    from catalpa_tooling.site_origin import dns_hostnames_from_info
+
+    info = {"site_origin": "https://app.partner.example", "dns_exclude_origins": ["app.partner.example"]}
+    assert dns_hostnames_from_info(info) == ["app.partner.example"]
+
+
+def test_dns_exclude_origins_rejects_bad_type() -> None:
+    from catalpa_tooling.site_origin import parse_dns_exclude_origins_from_info
+
+    with pytest.raises(ValueError, match="dns_exclude_origins"):
+        parse_dns_exclude_origins_from_info({"dns_exclude_origins": 5})
+
+
+# --- review follow-ups ---------------------------------------------------------------
+
+
+def test_hostname_to_zone_requires_label_boundary() -> None:
+    assert hostname_to_zone_and_record_name("notexample.com", ["example.com"]) is None
+
+
+def test_hostname_to_zone_is_case_insensitive() -> None:
+    t = hostname_to_zone_and_record_name("Stats.App.Example.COM", ["example.com"])
+    assert t is not None and (t.zone, t.record_name) == ("example.com", "stats.app")
+
+
+def test_dns_exclude_origins_case_insensitive_and_exact() -> None:
+    from catalpa_tooling.site_origin import do_dns_hostnames_from_info
+
+    info = {
+        "site_origin": ["https://App.Partner.Example", "https://www.partner.example"],
+        "dns_exclude_origins": ["app.partner.example"],
+    }
+    assert do_dns_hostnames_from_info(info) == ["www.partner.example"]
+
+
+def test_dns_exclude_origins_nested_env_form() -> None:
+    from catalpa_tooling.site_origin import do_dns_hostnames_from_info
+
+    info = {"site_origin": "https://a.example.org", "dns_origins": ["b.example.org"],
+            "env": {"dns_exclude_origins": ["b.example.org"]}}
+    assert do_dns_hostnames_from_info(info) == ["a.example.org"]
+
+
+def test_bad_dns_exclude_origins_is_a_clean_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from catalpa_tooling.doctl_domains import remove_host_dns
+
+    config = _load_config(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.doctl_domains.list_registered_domains", lambda *, context: ["example.org"])
+    info = {"site_origin": "https://example.org", "dns_exclude_origins": 5}
+    assert sync_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert verify_host_dns(config, info, droplet_ip="203.0.113.5", context=None) == 1
+    assert remove_host_dns(info, droplet_ip="203.0.113.5", context=None) == 1
+    assert capsys.readouterr().err.count("dns_exclude_origins must be") == 3
+    with pytest.raises(DnsConfigError):
+        host_dns_records_at(info, droplet_ip="203.0.113.5", context=None)

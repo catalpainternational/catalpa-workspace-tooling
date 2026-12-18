@@ -8,12 +8,14 @@ import re
 import sys
 import time
 import urllib.error
+from contextlib import contextmanager, suppress
 import urllib.request
 from pathlib import Path
 
 import yaml
 
 from catalpa_tooling.compose import _compose, _wait_for_web_service
+from catalpa_tooling.dk_stack import compose_yml_build
 from catalpa_tooling.config import (
     ProjectConfig,
     resolve_frontend_package_manager,
@@ -31,11 +33,16 @@ from catalpa_tooling.local_proxy import (
 )
 from catalpa_tooling.managed_deploy_env import ManagedDeployContext, load_managed_deploy_context, resolve_compose_file_from_info
 from catalpa_tooling.pgbackrest_db import db_service_responds
-from catalpa_tooling.pgbackrest_volume_config import materialize_configs, postgres_image_from_env
+from catalpa_tooling.pgbackrest_volume_config import (
+    materialize_configs,
+    postgres_image_from_env,
+    set_db_image_from_compose,
+)
 from catalpa_tooling.remote_deploy import _ensure_local_stack_images_built, _insert_up_build_if_no_registry
 from catalpa_tooling.restic_files import resolve_env_with_compose_project
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.site_origin import primary_site_origin_from_info
+from catalpa_tooling.stale_stack import write_label_override
 
 # Compose service that holds frontend deps (the ``node`` service in ``compose.dev.yaml``).
 _DEFAULT_NODE_SERVICE = "node"
@@ -74,6 +81,7 @@ def _resolve_deploy_context(
         config=config,
         dk_env_name=env_name,
     )
+    set_db_image_from_compose(config, compose_file, env_add)
     site_origin = primary_site_origin_from_info(ctx.info) or ctx.site_origin
     return compose_file, env_add, site_origin, ctx, ctx.info
 
@@ -91,6 +99,10 @@ def _prepare_compose_up(
     When ``lean_ci`` is true, build only ``db`` / web / ``node`` on the env compose file
     (no caddy/metabase/full stack build).
     """
+    from catalpa_tooling.pgbackrest_env import optin_preflight
+
+    if optin_preflight(ctx.config, compose_file or ctx.compose_file, env_add, what=f"dk smoke {ctx.env_name}") != 0:
+        return 1
     rc = _ensure_stack_volumes(
         ctx.config,
         ctx.env_name,
@@ -147,13 +159,37 @@ def _build_lean_ci_images(
     if _DEFAULT_NODE_SERVICE in names:
         services.append(_DEFAULT_NODE_SERVICE)
     print(f"smoke: building CI images ({', '.join(services)})", file=sys.stderr)
-    return _compose(
-        compose_file,
-        "build",
-        *services,
+    # Labelled like `dk dev up`'s build: unlabelled images look stale to the next `dk` command,
+    # which then rebuilds and recreates the stack (the trigger behind #77).
+    return compose_yml_build(
+        config,
         env_add=build_env,
-        check=False,
-    ).returncode
+        services=tuple(services),
+        compose_file=compose_file,
+    )
+
+
+@contextmanager
+def _label_override_for(
+    config: ProjectConfig,
+    compose_file: str,
+    env_add: dict[str, str],
+    compose_argv: list[str],
+):
+    """Yield ``[label override]`` when ``compose_argv`` builds (``up --build``), else ``[]``.
+
+    Matches ``dk <env> up``: an ``up --build`` without the label override retags the images
+    unlabelled, and the next ``dk`` command then sees a stale stack and rebuilds it.
+    """
+    if "--build" not in compose_argv:
+        yield []
+        return
+    path = write_label_override(config, compose_file, env_add)
+    try:
+        yield [path]
+    finally:
+        with suppress(OSError):
+            os.unlink(path)
 
 
 def _start_full_stack_with_proxy(
@@ -206,16 +242,15 @@ def _start_full_stack_with_proxy(
     except (LocalProxyConfigError, ValueError) as e:
         print(str(e), file=sys.stderr)
         return 1
-    if (
-        _compose(
+    with _label_override_for(config, compose_file, env_add, compose_argv) as label_files:
+        rc = _compose(
             compose_file,
             *compose_argv,
             env_add=env_add,
-            extra_compose_files=extra_compose_files,
+            extra_compose_files=merge_extra_compose_files(extra_compose_files, label_files),
             check=False,
         ).returncode
-        != 0
-    ):
+    if rc != 0:
         print(f"{p}: docker compose up failed", file=sys.stderr)
         return 1
     return 0
@@ -253,7 +288,15 @@ def _start_lean_ci_stack(
         ["up", "-d", db],
         use_prepulled_registry=deploy_ctx.use_prepulled_registry,
     )
-    if _compose(compose_file, *compose_argv, env_add=env_add, check=False).returncode != 0:
+    with _label_override_for(config, compose_file, env_add, compose_argv) as label_files:
+        rc = _compose(
+            compose_file,
+            *compose_argv,
+            env_add=env_add,
+            extra_compose_files=label_files or None,
+            check=False,
+        ).returncode
+    if rc != 0:
         print(f"{p}: docker compose up failed", file=sys.stderr)
         return 1
     return 0
@@ -915,6 +958,10 @@ def _run_frontend_build(
     Stops at the first frontend that fails: a red gate halts the caller anyway,
     and the failure the reader needs is the first one.
     """
+    if not config.has_frontend:
+        from catalpa_tooling.config import _missing_frontend
+
+        raise _missing_frontend()
     frontend_dirs = config.frontend_dirs
     multiple = len(frontend_dirs) > 1
     for index, frontend_dir in enumerate(frontend_dirs):
@@ -936,22 +983,40 @@ def _run_frontend_build(
     return 0
 
 
-def _refuse_inside_worktree(config: ProjectConfig, *, log_prefix: str) -> int:
-    """Return 2 (with a message) when ``config`` points at a worktree checkout."""
-    from catalpa_tooling.worktree_overlay import load_worktree_overlay
+def _refuse_worktree_env_mismatch(
+    config: ProjectConfig, env_name: str, *, log_prefix: str
+) -> int:
+    """Return 2 (with a message) when a worktree's overlay cannot apply to ``env_name``.
+
+    The overlay remaps only its ``base_env`` (normally ``dev``). Any other local env run from a
+    worktree would build the worktree's code into the **main** checkout's stack for that env,
+    so refuse rather than touch it. ``dk <env> ...`` refuses the same way (``env_handlers``).
+    """
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
 
     try:
         overlay = load_worktree_overlay(config.repo_root)
-    except Exception:
-        # A marker we cannot read is not a reason to refuse; the main checkout has none.
+    except WorktreeOverlayError:
+        # Reported (and failed on) by the deploy-context load that follows.
         return 0
     if overlay is None:
         return 0
+    try:
+        env_name = config.resolve_deploy_env_name(env_name) if config.has_deploy_paths else env_name
+    except Exception:  # an unknown env is reported by the deploy-context load that follows
+        pass
+    # Remote envs are refused here too: `tests` would build worktree code into a CI stack aimed
+    # at the remote host.
+    if not worktree_env_mismatch(overlay, env_name, None, include_remote=True):
+        return 0
+    what = f"--env {env_name}"
     print(
-        f"tests {log_prefix}: is not worktree-aware yet; run it from the main checkout "
-        f"(would recreate worktree {overlay.slug!r}'s caddy on host port 80, which the "
-        "shared local proxy holds, leaving every later `dk --worktree` command failing). "
-        f"Main checkout: {overlay.parent_repo_root or '..'}",
+        f"tests {log_prefix}: {worktree_env_mismatch_message(overlay, env_name, what=what)}",
         file=sys.stderr,
     )
     return 2
@@ -979,12 +1044,11 @@ def run_smoke(
     Functional (``functional=True``): skip the gate; wait for HTTP and run pytest
     (typically ``-m elearning``).
 
-    Refuses to run inside a worktree (exit 2): none of these modes applies the worktree
-    overlay, so an ``up`` here would recreate the worktree's containers from the base env's
-    compose config and publish host port 80 — which the shared local proxy already holds.
-    See issue #77.
+    Inside a worktree, the deploy context applies the worktree overlay, so every mode uses
+    the worktree's compose project, its code, and its origin (#167). Only ``env_name`` other
+    than the overlay's base env is refused (exit 2), since the overlay can't remap it.
     """
-    rc = _refuse_inside_worktree(config, log_prefix=log_prefix)
+    rc = _refuse_worktree_env_mismatch(config, env_name, log_prefix=log_prefix)
     if rc != 0:
         return rc
     pytest_args = list(pytest_args or [])

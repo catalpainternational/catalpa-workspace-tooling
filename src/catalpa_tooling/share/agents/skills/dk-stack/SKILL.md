@@ -14,7 +14,7 @@ rather than guessing them.
 **Local envs only.** `dk context` (below) marks each env `"location": "local"`
 or `"remote"`. A remote env (normally `staging`, `prod`) is a server: do not
 run any `dk` command against it, and do not run fetches that read from it
-(`native fetch`, `dk <remote> db pgdump`), unless the user confirms target and
+(`native fetch`, `dk fetch`, `dk <remote> db pgdump`), unless the user confirms target and
 action. See the `remote-environments` agent rule (`.cursor/rules/remote-environments.mdc`
 for Cursor, `.claude/rules/remote-environments.md` for Claude Code).
 
@@ -64,11 +64,11 @@ only the first origin).
 ## Start, wait, stop
 
 ```bash
-uv run dk dev up -d                      # main checkout
-uv run dk --worktree <slug> dev up -d    # a worktree, from the main checkout or inside it
+uv run dk dev                      # main checkout
+uv run dk --worktree <slug> dev    # a worktree, from the main checkout or inside it
 uv run dk dev ps
 uv run dk dev logs -f <service>
-uv run dk dev down                       # keeps volumes
+uv run dk dev compose down                       # keeps volumes
 ```
 
 Everything after `dk <env>` that is a compose verb is passed to
@@ -118,8 +118,9 @@ uv run dk worktree remove <slug>         # stops the stack, keeps volumes; print
   `dk context` `origins` in the worktree with the main checkout's. A project
   that publishes a host port (a debugger, a database) may not work in a
   worktree either. Check its `run-app` skill.
-- `tests ci`, `tests guest` and `tests functional` refuse to run inside a
-  worktree (since 1.5.0) and say to run them from the main checkout.
+- `tests ci`, `tests guest` and `tests functional` run inside a worktree
+  against its own stack and origin (they refused there in 1.5.0–1.6.x). Only
+  the base env works: `--env full` in a worktree is refused, as is any stack command for a non-base local env (`dk worktree create <name> --base-env full` makes a worktree for it).
 
 ## Management commands
 

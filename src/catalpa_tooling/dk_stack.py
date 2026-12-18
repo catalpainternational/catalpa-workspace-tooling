@@ -94,8 +94,12 @@ def compose_yml_build(
     env_add: dict[str, str] | None = None,
     services: tuple[str, ...] | None = None,
     compose_file: str | None = None,
+    every_service: bool = False,
 ) -> int:
     """Run ``docker compose -f compose.yml build`` from repo root.
+
+    ``every_service`` builds every service that has a ``build:``, not only the three stack roles,
+    so a following ``up`` has nothing left to build and can run with ``--no-build`` (vk-2626).
 
     ``compose_file`` defaults to the production compose file. Local environments pass their own
     (``info.yaml`` ``compose_file``) so ``dk dev up`` builds the images it is about to run.
@@ -108,7 +112,9 @@ def compose_yml_build(
     """
     from catalpa_tooling.stale_stack import write_label_override
 
-    names = services if services else stack_build_services(config)
+    names: tuple[str, ...] = ()
+    if not every_service:
+        names = services if services else stack_build_services(config)
     compose_file = compose_file or config.compose_prod
     label_override = write_label_override(config, compose_file, env_add)
     cmd = [
@@ -281,8 +287,14 @@ def env_for_stack_build(
     github_repository: str | None = None,
     image_registry: str | None = None,
     image_tag: str | None = None,
+    stack_platform: str | None = None,
 ) -> dict[str, str]:
-    """Env vars for compose build: project env, placeholders, ``STACK_IMAGE_*``, VITE metadata."""
+    """Env vars for compose build: project env, placeholders, ``STACK_IMAGE_*``, VITE metadata.
+
+    ``STACK_PLATFORM`` is ``stack_platform`` when given (``dk push`` passes the deploy platform,
+    overriding the project ``.env``). Otherwise it defaults to ``""`` so a compose
+    ``platform: ${STACK_PLATFORM-linux/amd64}`` builds natively, unless ``.env`` sets it.
+    """
     out: dict[str, str] = dict(_load_dotenv_file(_project_env_file(config)))
     _apply_build_placeholders(out, config.stack.build_placeholders)
     gh = (github_repository or "").strip() or _github_repository(config.repo_root)
@@ -296,6 +308,10 @@ def env_for_stack_build(
     if tag is None or tag == "":
         tag = _default_image_tag(config.repo_root)
     out["STACK_IMAGE_TAG"] = str(tag)
+    if stack_platform is not None:
+        out["STACK_PLATFORM"] = stack_platform
+    else:
+        out.setdefault("STACK_PLATFORM", "")
     out.update(vite_build_metadata_env(config, str(tag)))
     return out
 

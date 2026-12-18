@@ -1,0 +1,8 @@
+name: dev
+docker_host: ""
+compose_file: compose.yml
+credentials_decrypt_optional: true
+site_origin: http://localdb.localdev.temp.build
+backups: [db]
+env:
+  compose_project_name: localdb_dev

@@ -536,3 +536,14 @@ def test_hook_already_in_settings_stays_the_projects(
 
     apply_remove(plan_remove())
     assert json.loads(settings_path.read_text(encoding="utf-8")) == project
+
+
+def test_shipped_text_names_dk_fetch_not_only_native_fetch() -> None:
+    """`native fetch db` is deprecated for `dk fetch db`; shipped hints and the skill must say so (#279)."""
+    from importlib import resources
+
+    root = resources.files("catalpa_tooling")
+    skill = (root / "share/agents/skills/dk-stack/SKILL.md").read_text(encoding="utf-8")
+    assert "`dk fetch`" in skill
+    native_cli = (root / "native_cli.py").read_text(encoding="utf-8")
+    assert "uv run native fetch db" not in native_cli

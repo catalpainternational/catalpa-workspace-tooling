@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,8 @@ import yaml
 from catalpa_tooling.config import ProjectConfig
 
 DEFAULT_SSH_USER = "root"
+#: ``patch_info_docker_host``'s result when it left the file alone (a value it can't edit in place).
+DOCKER_HOST_PATCH_REFUSED = 3
 _INFO_DO_EXAMPLE = """\
 digitalocean:
   droplet_name: my-hostname   # optional; default is {project.name}-{env}
@@ -23,6 +26,9 @@ digitalocean:
   region: sgp1                # optional; for `dk <env> host create`
   image: ubuntu-24-04-x64     # optional; for `dk <env> host create`
   dns_ttl: 3600               # optional; DO A record TTL in seconds (default 300)
+  allow_destroy: false        # true: `dk <env> host destroy` may delete this host (disposable envs)
+  shared_domains: [example.org]  # optional; zones deliberately in no DO project (no "not assigned" warning)
+  firewall: false             # optional; default: cloud firewall dk-<droplet> (SSH/web/ping in, deploy traffic out)
 """
 
 
@@ -285,17 +291,39 @@ def patch_info_docker_host(
     *,
     dry_run: bool = False,
 ) -> int:
-    with open(info_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        data = {}
-    data["docker_host"] = docker_host
+    """Set ``docker_host`` in ``info.yaml``, changing nothing else in the file (#323): the
+    key's own line is replaced (or the key appended), so comments, quoting and layout stay."""
+    from catalpa_tooling.yaml_text_edit import UnsupportedEdit, set_top_level_scalar
+
     if dry_run:
         print(f"dry-run: would set docker_host in {info_path}:", file=sys.stderr)
         print(f"  docker_host: {docker_host}", file=sys.stderr)
         return 0
-    with open(info_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
+    with open(info_path, encoding="utf-8", newline="") as f:  # keep CRLF as it is
+        text = f.read()
+    try:
+        new = set_top_level_scalar(text, "docker_host", docker_host)
+    except UnsupportedEdit as exc:
+        print(
+            f"{info_path}: not changed: {exc}. Set docker_host to {docker_host} by hand "
+            "(dk won't rewrite the whole file and lose its comments).",
+            file=sys.stderr,
+        )
+        return DOCKER_HOST_PATCH_REFUSED
+    if new != text:
+        import os
+        import shutil
+        import tempfile
+
+        fd, tmp = tempfile.mkstemp(dir=info_path.parent, prefix=f".{info_path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+            shutil.copymode(info_path, tmp)
+            os.replace(tmp, info_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
     print(f"Updated {info_path}", file=sys.stderr)
     return 0
 
@@ -317,12 +345,36 @@ def _docker_host_ssh_target(docker_host: str) -> str:
     return f"{DEFAULT_SSH_USER}@{raw}" if raw else ""
 
 
-def _compare_docker_host(configured: str, resolved: str, *, writing: bool = False) -> None:
+def _hostname_resolves_to(host: str, ip: str) -> bool:
+    """Does ``host`` (a name or an address) resolve to ``ip``? A failed lookup is a no."""
+    import socket
+
+    try:
+        return ip in {info[4][0] for info in socket.getaddrinfo(host, None, family=socket.AF_INET)}
+    except OSError:
+        return False
+
+
+def _compare_docker_host(
+    configured: str, resolved: str, *, writing: bool = False, rendered: bool = False
+) -> None:
+    """Note a ``docker_host`` that points somewhere other than the droplet.
+
+    Same user and a name that resolves to the droplet's address is the same place, not a
+    difference. A rendered host's ``docker_host`` is the account's podman socket by design, so
+    nothing is compared there (the DNS checks cover that the name reaches the droplet).
+    """
+    if rendered:
+        return
     configured_target = _docker_host_ssh_target(configured)
     resolved_target = _docker_host_ssh_target(resolved)
     if not configured_target or not resolved_target:
         return
     if configured_target != resolved_target:
+        user, _, host = configured_target.partition("@")
+        resolved_user, _, resolved_ip = resolved_target.partition("@")
+        if user == resolved_user and _hostname_resolves_to(host, resolved_ip):
+            return
         if writing:
             print(
                 f"Note: info.yaml docker_host ({configured!r}) differs from droplet "
@@ -405,8 +457,16 @@ def _print_host_provisioning_recovery(
     known_hosts_failed: bool = False,
     dns_sync_failed: bool = False,
     dns_verify_failed: bool = False,
+    docker_host_refused: bool = False,
 ) -> None:
-    print("Droplet and docker_host are ready. To finish:", file=sys.stderr)
+    if docker_host_refused:
+        print(
+            "The droplet exists, but docker_host is not set in info.yaml: set it by hand as printed "
+            "above (`host --write` would refuse again). Then:",
+            file=sys.stderr,
+        )
+    else:
+        print("Droplet and docker_host are ready. To finish:", file=sys.stderr)
     if known_hosts_failed:
         print(f"  dk {env_name} host --write", file=sys.stderr)
     if dns_sync_failed:
@@ -421,6 +481,7 @@ def _finish_host_provisioning(
     *,
     context: str | None,
     dry_run: bool = False,
+    new_droplet: bool = True,
 ) -> int:
     """Patch docker_host, register SSH known_hosts, sync DO DNS, verify DNS."""
     failures: list[tuple[str, int]] = []
@@ -433,7 +494,9 @@ def _finish_host_provisioning(
         verify_dns=False,
         recovery_env_name=env_name,
     )
-    if host_rc != 0:
+    if host_rc == DOCKER_HOST_PATCH_REFUSED:
+        failures.append(("docker_host", host_rc))
+    elif host_rc != 0:
         failures.append(("known_hosts", host_rc))
 
     loaded = load_env_info(config, env_name)
@@ -469,6 +532,25 @@ def _finish_host_provisioning(
             file=sys.stderr,
         )
         return 1
+
+    from catalpa_tooling.doctl_firewall import ensure_droplet_firewall, env_firewall_settings
+
+    fw_settings = env_firewall_settings(info)
+    if fw_settings is None:
+        print("No cloud firewall (digitalocean.firewall: false).", file=sys.stderr)
+    elif not new_droplet:
+        # An outbound allowlist on a server that is already running could cut off
+        # something it relies on, so only a droplet this run made gets one.
+        print(
+            f"Droplet {link.droplet_name!r} already existed: its cloud firewall is left as it is.",
+            file=sys.stderr,
+        )
+    else:
+        fw_rc = ensure_droplet_firewall(
+            link.droplet_name, droplet["id"], fw_settings, context=context, dry_run=dry_run
+        )
+        if fw_rc != 0:
+            failures.append(("firewall", fw_rc))
 
     from catalpa_tooling.host_storage import ensure_do_block_volumes_for_specs
     from catalpa_tooling.storage_config import parse_storage_volumes_from_info
@@ -523,10 +605,97 @@ def _finish_host_provisioning(
     _print_host_provisioning_recovery(
         env_name,
         known_hosts_failed=any(name == "known_hosts" for name, _ in failures),
+        docker_host_refused=any(name == "docker_host" for name, _ in failures),
         dns_sync_failed=any(name == "dns_sync" for name, _ in failures),
         dns_verify_failed=any(name == "dns_verify" for name, _ in failures),
     )
     return max(rc for _, rc in failures)
+
+
+#: Stands in for the IP of a droplet a dry run does not create.
+DRY_RUN_DROPLET_IP = "<droplet-ip>"
+
+
+def _dry_run_finish_provisioning(
+    config: ProjectConfig,
+    env_name: str,
+    *,
+    context: str | None,
+    droplet_ip: str | None = None,
+) -> int:
+    """What ``_finish_host_provisioning`` does after the droplet exists, printed and not done:
+    the ``docker_host`` patch, ``known_hosts``, the cloud firewall, DigitalOcean block volumes and
+    DNS (#326). The droplet isn't made, so its IP is a placeholder and nothing here asks
+    DigitalOcean about it; DNS, which has to list the account's domains, falls back to naming the
+    hostnames when ``doctl`` can't."""
+    loaded = load_env_info(config, env_name)
+    if loaded is None:
+        return 1
+    info_path, info = loaded
+    link = resolve_env_do_link(config, env_name, info)
+    ip = droplet_ip or DRY_RUN_DROPLET_IP  # a droplet that exists has a real IP (#355)
+    docker_host = format_docker_host(link.ssh_user, ip)
+    print("dry-run: then, once the droplet is active:", file=sys.stderr)
+
+    rc = patch_info_docker_host(info_path, docker_host, dry_run=True)
+    print(
+        f"dry-run: would register {ip}'s SSH host key in known_hosts (waits for sshd to answer)",
+        file=sys.stderr,
+    )
+    print(
+        f"dry-run: for a droplet made by this run (not a reused one), would record docker_group_gid in {info_path}",
+        file=sys.stderr,
+    )
+
+    from catalpa_tooling.doctl_firewall import ensure_droplet_firewall, env_firewall_settings
+
+    fw_settings = env_firewall_settings(info)
+    if fw_settings is None:
+        print("dry-run: no cloud firewall (digitalocean.firewall: false).", file=sys.stderr)
+    else:
+        print("dry-run: for a droplet made by this run (a reused droplet keeps its firewall):", file=sys.stderr)
+        ensure_droplet_firewall(link.droplet_name, "<droplet-id>", fw_settings, context=context, dry_run=True)
+
+    from catalpa_tooling.host_storage import resolve_do_volume_names
+    from catalpa_tooling.storage_config import StorageConfigError, parse_storage_volumes_from_info
+
+    try:
+        storage_specs = parse_storage_volumes_from_info(info, config)
+    except StorageConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    for key, vol_name in resolve_do_volume_names(info, storage_specs, droplet_name=link.droplet_name).items():
+        spec = storage_specs[key].digitalocean
+        print(
+            f"dry-run: would create (or reuse) DigitalOcean volume {vol_name} ({spec.size_gib} GiB), "
+            f"attach it to the droplet and mount it at {storage_specs[key].path}",
+            file=sys.stderr,
+        )
+
+    from catalpa_tooling.doctl_binary import DoctlCommandError, DoctlNotFoundError
+    from catalpa_tooling.doctl_domains import DnsConfigError, _do_hostnames, sync_host_dns
+
+    try:
+        dns_rc = sync_host_dns(config, info, droplet_ip=ip, context=context, dry_run=True)
+    except (DoctlCommandError, DoctlNotFoundError) as exc:
+        # Which names are in DigitalOcean's domains needs a login; the plan can still say which
+        # names it would try.
+        try:
+            names = _do_hostnames(info, action="sync", quiet=True)
+        except DnsConfigError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(
+            f"dry-run: DNS: could not ask DigitalOcean which domains it manages ({exc}); would point "
+            f"{', '.join(names) if names else 'no hostnames'} at the new IP where DigitalOcean manages the zone",
+            file=sys.stderr,
+        )
+        dns_rc = 0
+    print(
+        f"dry-run: then check public DNS for those names against {ip} (`dk {env_name} host` repeats the check)",
+        file=sys.stderr,
+    )
+    return rc or dns_rc
 
 
 def _print_no_doctl_hints(
@@ -846,6 +1015,16 @@ def cmd_env_host(
     link = resolve_env_do_link(config, env_name, info)
     configured_host = str(info.get("docker_host") or "").strip()
     do_disabled = is_digitalocean_host_disabled(info)
+    from catalpa_tooling.fcos.settings import runtime_of
+
+    rendered = runtime_of(info) == "quadlet"
+    if rendered and write:
+        print(
+            f"dk {env_name} host --write: not for a rendered host. Its docker_host is the "
+            "account's podman socket (set by `host create`), not root@<droplet address>.",
+            file=sys.stderr,
+        )
+        return 0
 
     if do_disabled:
         return _cmd_env_host_manual(
@@ -962,20 +1141,43 @@ def cmd_env_host(
     print_host_resolution(link=link, droplet=droplet, docker_host=docker_host)
 
     if configured_host:
-        _compare_docker_host(configured_host, docker_host, writing=write)
+        _compare_docker_host(configured_host, docker_host, writing=write, rendered=rendered)
 
     # host --write only refreshes docker_host; DNS checks run on plain `dk <env> host`
     # and after `host create` (which syncs DO A records first).
     if sync_dns:
         from catalpa_tooling.doctl_domains import sync_host_dns
 
-        return sync_host_dns(
+        rc = sync_host_dns(
             config,
             info,
             droplet_ip=ip,
             context=context,
             dry_run=dry_run,
         )
+        if rc == 0 and rendered:
+            # The other half of what `host create --no-dns` left for later.
+            from catalpa_tooling.fcos.host_create import _docker_host_ip_replaced
+
+            _docker_host_ip_replaced(info_path, ip, dry_run=dry_run)
+            from catalpa_tooling.ssh_known_hosts import alias_known_host, ssh_host_from_docker_host
+
+            name = ssh_host_from_docker_host(str(info.get("docker_host") or ""))
+            if name and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name):
+                if dry_run:
+                    print(f"dry-run: would give {name!r} the SSH host key of {ip}", file=sys.stderr)
+                else:
+                    # The name now reaches this droplet: it gets the droplet's keys (a no-op when
+                    # `host create` already registered them; skipped when docker_host names an IP).
+                    from catalpa_tooling.fcos.host import Host
+
+                    if alias_known_host(name, ip, port=Host(ip).port) != 0:
+                        print(
+                            f"couldn't copy {ip}'s host key to {name!r}; if ssh to {name} reports a "
+                            f"changed key, check it's {ip}'s and run `ssh-keygen -R {name}`.",
+                            file=sys.stderr,
+                        )
+        return rc
 
     if verify_dns and not write:
         dns_rc = _run_host_dns_checks(
@@ -1023,7 +1225,7 @@ def droplet_name_for_env(config: ProjectConfig, env_name: str) -> str | None:
 
 
 def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
-    from catalpa_tooling.cloud_config.render import DEFAULT_TIMEZONE
+    from catalpa_tooling.host_create_args import add_host_create_arguments
 
     p = argparse.ArgumentParser(
         prog=f"dk {env_name} host create",
@@ -1032,52 +1234,25 @@ def _host_create_parser(env_name: str) -> argparse.ArgumentParser:
             "then update docker_host in info.yaml."
         ),
     )
-    p.add_argument(
-        "--project",
-        metavar="NAME|UUID",
-        help="Project name or UUID (default: digitalocean.* in tooling.yaml)",
-    )
-    p.add_argument(
-        "--size",
-        help="Droplet size slug (default: info.yaml digitalocean.size, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--image",
-        help="Image slug (default: info.yaml digitalocean.image, then tooling.yaml, then ubuntu-24-04-x64)",
-    )
-    p.add_argument(
-        "--region",
-        help="Region slug (default: info.yaml digitalocean.region, then tooling.yaml)",
-    )
-    p.add_argument(
-        "--ssh-key",
-        action="append",
-        dest="ssh_keys",
-        default=[],
-        metavar="ID|FINGERPRINT",
-        help="SSH key ID or fingerprint (repeatable; default: all keys from host doctl)",
-    )
-    p.add_argument(
-        "--timezone",
-        help=f"IANA timezone (default: {DEFAULT_TIMEZONE} or digitalocean.timezone)",
-    )
-    p.add_argument("--context", help="Authentication context")
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print cloud-config and host doctl command without creating or patching",
-    )
-    p.add_argument(
-        "--no-monitoring",
-        action="store_true",
-        help="Omit --enable-monitoring (default: install DO metrics agent)",
-    )
-    p.add_argument(
-        "--no-reuse-existing",
-        action="store_true",
-        help="Fail if the env droplet already exists instead of finishing provisioning",
-    )
+    add_host_create_arguments(p, "compose")
     return p
+
+
+def _dry_run_find_existing_droplet(name: str, *, context: str | None) -> dict[str, Any] | None:
+    """The droplet a real ``host create`` would find and reuse (#355), by the same read-only
+    ``doctl compute droplet list``. Without a doctl login (or doctl) the plan still prints: it
+    says the lookup couldn't be made and assumes a new droplet."""
+    from catalpa_tooling.doctl_binary import DoctlCommandError, DoctlNotFoundError
+
+    try:
+        return find_droplet_by_name(name, context=context)
+    except (DoctlCommandError, DoctlNotFoundError) as exc:
+        print(
+            f"dry-run: could not look up whether droplet {name!r} already exists ({exc}); "
+            "the plan below assumes it doesn't.",
+            file=sys.stderr,
+        )
+        return None
 
 
 def cmd_env_host_create(
@@ -1107,17 +1282,10 @@ def cmd_env_host_create(
         )
         return 1
 
-    p = _host_create_parser(env_name)
-    ns, rest = p.parse_known_args(argv)
-    if rest:
-        p.error(f"unrecognized arguments: {' '.join(rest)}")
-
-    dry_run = global_dry_run or ns.dry_run
-
     loaded = load_env_info(config, env_name)
     if loaded is None:
         return 1
-    _, info = loaded
+    info_path, info = loaded
 
     if is_digitalocean_host_disabled(info):
         print(
@@ -1127,45 +1295,164 @@ def cmd_env_host_create(
         )
         return 1
 
+    from catalpa_tooling.fcos.settings import FcosConfigError, runtime_of
+
+    try:
+        quadlet = runtime_of(info) == "quadlet"
+    except FcosConfigError as exc:
+        print(f"{info_path}: {exc}", file=sys.stderr)
+        return 1
+    if quadlet:
+        # A rendered host: its own volume, the render's Ignition, then `host provision`.
+        from catalpa_tooling.fcos.host_create import cmd_quadlet_host_create
+
+        return cmd_quadlet_host_create(config, env_name, info_path, info, argv, global_dry_run=global_dry_run)
+
+    p = _host_create_parser(env_name)
+    # QUICKSTART tells operators to put create-only flags after `--` so the top-level
+    # parser leaves them alone; argparse would then read them as stray positionals.
+    ns, rest = p.parse_known_args([a for a in argv if a != "--"])
+    if rest:
+        p.error(f"unrecognized arguments: {' '.join(rest)}")
+
+    dry_run = global_dry_run or ns.dry_run
+
     link = resolve_env_do_link(config, env_name, info)
     _print_droplet_name_source(config=config, env_name=env_name, link=link)
 
     do_config = config.digitalocean
     context = ns.context or (do_config.context if do_config else None)
+    from catalpa_tooling.doctl_projects import describe_do_target
 
+    print(describe_do_target(ns.project, do_config=do_config, context=context, context_flag=ns.context), file=sys.stderr)
+
+    overridden = _with_do_overrides(config, project=ns.project, context=ns.context)
+    existing: dict[str, Any] | None = None
     if dry_run:
-        project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+        try:
+            project_id = resolve_project_id_dry_run(ns.project, do_config=do_config)
+        except SystemExit:
+            return 1
+        existed = False
+        existing = _dry_run_find_existing_droplet(link.droplet_name, context=context)
+        if existing is not None and ns.no_reuse_existing:
+            print(
+                f"dry-run: droplet {link.droplet_name!r} already exists (id {existing.get('id')}) and "
+                "--no-reuse-existing is set: the real run would stop here. "
+                "Choose another name or remove the existing droplet.",
+                file=sys.stderr,
+            )
+            return 1
     else:
+        from catalpa_tooling.doctl_binary import DoctlCommandError
+
         ensure_doctl_available()
         try:
             project_id = resolve_project_id(ns.project, do_config=do_config, context=context)
+            # Anywhere in the account, not only in the project: `create_droplet` reuses a
+            # droplet of this name from outside the project too, and moves it in.
+            existed = (
+                find_droplet_for_link(overridden, link, context=context) is not None
+                or find_droplet_by_name(link.droplet_name, context=context) is not None
+            )
         except SystemExit:
             return 1
+        except DoctlCommandError as e:
+            if "access token is required" in str(e).lower():
+                print(str(e), file=sys.stderr)  # a login problem; the message says what to run
+            else:
+                print(f"Could not look up droplet {link.droplet_name!r}: {e}", file=sys.stderr)
+            return 1
 
-    rc = create_droplet(
-        link.droplet_name,
-        size=ns.size,
-        image=ns.image,
-        region=ns.region,
-        env_size=link.size,
-        env_region=link.region,
-        env_image=link.image,
-        project_id=project_id,
-        ssh_keys=tuple(ns.ssh_keys),
-        timezone=ns.timezone,
-        context=context,
-        wait=True,
-        dry_run=dry_run,
-        do_config=do_config,
-        for_env=None,
-        enable_monitoring=False if ns.no_monitoring else None,
-        reuse_existing=not ns.no_reuse_existing,
-    )
-    if rc != 0 or dry_run:
+    if dry_run and existing is not None:
+        from catalpa_tooling.doctl_droplets import report_existing_droplet_for_dry_run
+
+        try:
+            report_existing_droplet_for_dry_run(
+                existing, link.droplet_name,
+                size=ns.size, image=ns.image, region=ns.region,
+                env_size=link.size, env_region=link.region, env_image=link.image,
+                do_config=do_config,
+            )  # fmt: skip
+        except SystemExit as exc:  # a missing size or region, as the real run's create step says
+            return int(exc.code or 1)
+        rc = 0
+    else:
+        rc = create_droplet(
+            link.droplet_name,
+            size=ns.size,
+            image=ns.image,
+            region=ns.region,
+            env_size=link.size,
+            env_region=link.region,
+            env_image=link.image,
+            project_id=project_id,
+            ssh_keys=tuple(ns.ssh_keys),
+            timezone=ns.timezone,
+            context=context,
+            wait=True,
+            dry_run=dry_run,
+            do_config=do_config,
+            for_env=None,
+            enable_monitoring=False if ns.no_monitoring else None,
+            reuse_existing=not ns.no_reuse_existing,
+        )
+    if rc != 0:
         return rc
+    if dry_run:
+        return _dry_run_finish_provisioning(
+            overridden, env_name, context=context,
+            droplet_ip=(public_ipv4(existing) or None) if existing is not None else None,
+        )  # fmt: skip
+    if not existed:
+        # Only a droplet this run built has the bundled cloud-config's docker group: one it reused
+        # keeps whatever ID it has, so an older host never gets the marker.
+        record_docker_group_gid(config.deploy_envs_dir / env_name / "info.yaml")
     return _finish_host_provisioning(
-        config,
+        overridden,
         env_name,
         context=context,
         dry_run=False,
+        new_droplet=not existed,
     )
+
+
+def record_docker_group_gid(info_path: Path, gid: int | None = None) -> None:
+    """Set ``docker_group_gid`` in ``info.yaml`` (the ID the cloud-config gave the new host's
+    ``docker`` group), keeping the file's comments. A compose render reads it instead of
+    ``env.zabbix_docker_group_gid``, which still wins when set."""
+    import re
+
+    from catalpa_tooling.cloud_config.render import DOCKER_GROUP_GID
+
+    line = f"docker_group_gid: {DOCKER_GROUP_GID if gid is None else gid}"
+    text = info_path.read_text(encoding="utf-8")
+    new, n = re.subn(r"(?m)^docker_group_gid:.*$", line, text, count=1)
+    if n == 0:
+        new = text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+    if new != text:
+        info_path.write_text(new, encoding="utf-8")
+    print(f"Recorded {line} in {info_path}: a compose render uses it as the host's docker group.", file=sys.stderr)
+
+
+def _with_do_overrides(
+    config: ProjectConfig, *, project: str | None, context: str | None
+) -> ProjectConfig:
+    """``config`` with ``host create --project/--context`` applied, so the steps after the
+    droplet exists (docker_host, DNS) look in the same account and project it was made in."""
+    import dataclasses
+
+    from catalpa_tooling.config import DigitalOceanConfig
+
+    if not project and not context:
+        return config
+    base = config.digitalocean or DigitalOceanConfig(
+        project_name=None, project_id=None, context=None, timezone=None,
+        region=None, size=None, image=None, ssh_keys=None,
+    )  # fmt: skip
+    changes: dict[str, str | None] = {}
+    if project:
+        changes.update(project_name=project, project_id=None)
+    if context:
+        changes["context"] = context
+    return dataclasses.replace(config, digitalocean=dataclasses.replace(base, **changes))

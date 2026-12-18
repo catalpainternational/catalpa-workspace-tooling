@@ -16,6 +16,7 @@ SPECIAL_ENV_COMMANDS: frozenset[str] = frozenset(
         "trust-caddy-cert",
         "manage",
         "pull_media",
+        "restore",
         "wipe",
         "files",
         "bkp_files",
@@ -24,6 +25,11 @@ SPECIAL_ENV_COMMANDS: frozenset[str] = frozenset(
         "dc-backup",
         "compose",
         "docker",
+        "fcos",
+        "render",
+        "check",
+        "diff",
+        "apply",
     }
 )
 
@@ -74,6 +80,27 @@ COMPOSE_VERBS: frozenset[str] = frozenset(
 )
 
 
+#: Compose verbs that stay ``dk <env> <verb>`` on a compose env: the running app's commands,
+#: which every runtime has (tooling 2.0, docs/TOOLING_2.md). Every other compose verb is
+#: refused there with a hint: ``dk <env> compose <verb> …`` runs it, and a bare ``dk <env>`` is
+#: ``up -d``. They still parse as compose verbs, so a quadlet env can refuse them with its own
+#: hints.
+RUNNING_APP_VERBS: frozenset[str] = frozenset({"ps", "logs", "exec", "start", "stop", "restart"})
+
+
+def implicit_compose_refused_message(env_name: str, compose_args: list[str]) -> str:
+    verb = compose_args[0]
+    typed = " ".join(compose_args)
+    lines = [f"dk {env_name}: `dk {env_name} {typed}` no longer runs docker compose."]
+    if verb == "up":
+        lines.append(f"  A bare `dk {env_name}` brings the env up to date (`up -d`).")
+    lines.append(f"  For compose itself: `dk {env_name} compose {typed}`.")
+    lines.append(
+        f"  `dk {env_name} {'|'.join(sorted(RUNNING_APP_VERBS))}` stay, as on every runtime."
+    )
+    return "\n".join(lines)
+
+
 def peel_worktree_flag(argv: list[str]) -> tuple[str | None, list[str]]:
     """Strip ``--worktree SLUG`` / ``-W SLUG`` / ``--worktree=SLUG`` from argv.
 
@@ -89,7 +116,7 @@ def peel_worktree_flag(argv: list[str]) -> tuple[str | None, list[str]]:
             if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
                 raise ValueError(
                     f"dk: {tok} requires a worktree slug "
-                    "(e.g. dk --worktree onboarding dev up -d)"
+                    "(e.g. dk --worktree onboarding dev)"
                 )
             if slug is not None:
                 raise ValueError("dk: --worktree / -W may only be given once")
@@ -123,6 +150,55 @@ def normalize_dk_root_argv(argv: list[str]) -> list[str]:
     return out
 
 
+YES_FLAGS: frozenset[str] = frozenset({"-y", "--yes"})
+
+
+def _command_words(tokens: list[str]) -> list[str]:
+    """The env command and its subcommand from the tokens after the env name.
+
+    Skips the env-level flags (``--dry-run``, ``-y``/``--yes``, ``--tag``) that may come first.
+    """
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--dry-run", *YES_FLAGS) or tok.startswith("--tag="):
+            i += 1
+        elif tok == "--tag":
+            i += 2
+        else:
+            return tokens[i : i + 2]
+    return []
+
+
+def _passes_args_on(words: list[str]) -> bool:
+    """True when the command hands its arguments to another program.
+
+    A ``-y`` there may belong to that program (``dk dev manage somecommand -y …``), so only
+    a trailing one is taken as dk's. ``host create`` is not one: it parses its own options.
+    """
+    if not words:
+        return True
+    first, second = words[0], (words[1] if len(words) > 1 else "")
+    if first not in SPECIAL_ENV_COMMANDS or first in ("compose", "docker", "manage"):
+        return True
+    return first in ("db", "bkp_db") and second == "pgdump"
+
+
+def _runs_container_command(words: list[str]) -> bool:
+    """True when the rest of the line is a command run inside a container (#164, #320).
+
+    ``manage``, ``exec``/``run`` (typed straight after the env, or after ``compose``) and
+    ``docker``. A ``-y`` anywhere after the command name, trailing included, belongs to that
+    command; dk's own ``--yes`` goes before it (``dk dev --yes manage …``).
+    """
+    if not words:
+        return False
+    first, second = words[0], (words[1] if len(words) > 1 else "")
+    if first in ("manage", "docker", "exec", "run"):
+        return True
+    return first == "compose" and second in ("exec", "run")
+
+
 def normalize_dk_env_argv(argv: list[str]) -> list[str]:
     """Rewrite argv for ``dk <env> …`` (no ``dk`` token).
 
@@ -130,16 +206,40 @@ def normalize_dk_env_argv(argv: list[str]) -> list[str]:
     (e.g. ``local --tag v1 info``). This helper only normalizes:
 
     - ``<env> --help`` / ``-h`` (two args only) → ``--help`` (env CLI help, not compose).
-    - Trailing ``--yes`` / ``-y`` → ``<env> --yes …`` so confirmation flags are not swallowed
-      by ``implicit_compose_argv`` (REMAINDER).
+    - ``--yes`` / ``-y`` → ``<env> --yes …``, because only the env parser defines it. For dk's
+      own commands that means any ``--yes`` before ``--``; everything after ``--`` is passed on
+      untouched (``db restore --yes -- --type=immediate``). For commands that pass their
+      arguments to another program (compose verbs, ``compose``, ``docker``, ``manage``,
+      ``pgdump``) only a trailing ``--yes`` is moved, so it is not swallowed by REMAINDER.
+      Commands that run a program in a container (``manage``, ``exec``, ``run``, ``docker``,
+      ``compose exec|run``) keep every ``-y``, trailing included: it belongs to that program
+      (#164). Put dk's own before the command: ``dk dev --yes manage …``.
+
+    The first two rules follow the POSIX Utility Syntax Guidelines, guideline 10 (``--`` ends
+    the options; what follows is operands even if it starts with ``-``,
+    https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap12.html) and clig.dev
+    ("make arguments, flags and subcommands order-independent", https://clig.dev/). argparse
+    cannot do the second itself: ``parse_intermixed_args`` does not support subparsers. The
+    trailing rule for passthrough commands goes against guideline 10 and is kept because
+    scripts rely on it, e.g. ``dk <env> compose down -v --yes`` for the wipe guard.
     """
     out = list(argv)
     if len(out) == 2 and not out[0].startswith("-") and out[1] in ("--help", "-h"):
         return ["--help"]
-    if len(out) >= 3 and not out[0].startswith("-") and out[-1] in ("--yes", "-y"):
-        yes_flag = out.pop()
-        out.insert(1, yes_flag)
-    return out
+    if len(out) < 3 or out[0].startswith("-"):
+        return out
+    words = _command_words(out[1:])
+    if _passes_args_on(words):
+        if out[-1] in YES_FLAGS and not _runs_container_command(words):
+            yes_flag = out.pop()
+            out.insert(1, yes_flag)
+        return out
+    end = out.index("--") if "--" in out else len(out)
+    head = out[1:end]
+    yes_flags = [tok for tok in head if tok in YES_FLAGS]
+    if not yes_flags:
+        return out
+    return [out[0], yes_flags[0], *(tok for tok in head if tok not in YES_FLAGS), *out[end:]]
 
 
 def _split_env_flags(tokens: list[str]) -> tuple[dict[str, Any], list[str]]:
@@ -169,6 +269,10 @@ def _split_env_flags(tokens: list[str]) -> tuple[dict[str, Any], list[str]]:
             continue
         rest.append(tok)
         i += 1
+        if not rest[1:] and tok in ("exec", "run"):
+            # The command after exec/run is another program's: keep its -y and flags (#164).
+            rest.extend(tokens[i:])
+            break
     return {"dry_run": dry_run, "yes": yes, "tag": tag}, rest
 
 
@@ -222,14 +326,40 @@ def unknown_env_subcommand(argv: list[str]) -> str | None:
     return first
 
 
+# Subcommands that were removed or exist only on another runtime, and what to use instead.
+REMOVED_SUBCOMMAND_HINTS = {
+    "pgrestore": "use `dk {env} db restore --dumps` (or `db restore --file X`)",
+    "install-systemd": (
+        "on a compose host it is `dk {env} db install-systemd` / `files install-systemd`; "
+        "a rendered host has none, `dk {env} apply` installs its units"
+    ),
+}
+
+
+# Names people guess that never existed, and which command answers the question.
+NO_SUCH_SUBCOMMAND_HINTS = {
+    "status": (
+        "there is no `status`; each layer has its own command: `{env} ps` the running app, "
+        "`{env} host` the machine, `{env} diff` drift from the render, `{env} info` the config"
+    ),
+}
+
+
 def unknown_env_subcommand_message(env_name: str, token: str) -> str:
     """Error text naming both the dk subcommands and the compose verbs that are valid."""
     dk_names = ", ".join(sorted(SPECIAL_ENV_COMMANDS))
-    compose_names = ", ".join(sorted(COMPOSE_VERBS))
+    app_names = ", ".join(sorted(RUNNING_APP_VERBS))
+    hint = REMOVED_SUBCOMMAND_HINTS.get(token)
+    replaced = f"  {token!r} has moved: {hint.format(env=env_name)}.\n" if hint else ""
+    no_such = NO_SUCH_SUBCOMMAND_HINTS.get(token)
+    if no_such:
+        replaced = f"  {no_such.format(env='dk ' + env_name)}.\n"
     return (
         f"dk {env_name}: unknown subcommand {token!r}.\n"
+        f"{replaced}"
         f"  dk subcommands: {dk_names}\n"
-        f"  compose verbs:  {compose_names}\n"
+        f"  the running app: {app_names}\n"
+        f"  compose itself: `dk {env_name} compose <verb> …` (e.g. `compose up -d`)\n"
         f"  Bare `dk {env_name}` runs `up -d`, so an unrecognised subcommand is refused here\n"
         "  rather than starting the stack."
     )

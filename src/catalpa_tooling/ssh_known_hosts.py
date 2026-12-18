@@ -100,6 +100,59 @@ def host_in_known_hosts(host: str, path: Path | None = None) -> bool:
     return r.returncode == 0
 
 
+def remove_known_host(host: str, path: Path | None = None, *, dry_run: bool = False) -> int:
+    """``ssh-keygen -R host``: forget a host's key (a rebuilt host has a new one). A no-op when
+    there is no entry."""
+    h = (host or "").strip()
+    kh = path or known_hosts_path()
+    if not h or not kh.is_file() or not host_in_known_hosts(h, kh):
+        return 0
+    if dry_run:
+        print(f"dry-run: would run ssh-keygen -R {h} -f {kh}", file=sys.stderr)
+        return 0
+    r = run_cmd(["ssh-keygen", "-R", h, "-f", str(kh)], check=False, capture_output=True, print_cmd=False)
+    if r.returncode == 0:
+        print(f"Removed {h} from {kh}", file=sys.stderr)
+    return r.returncode
+
+
+def _known_hosts_name(host: str, port: int) -> str:
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def alias_known_host(name: str, ip: str, *, port: int = 22, path: Path | None = None) -> int:
+    """Give ``name`` the keys known_hosts has for ``ip``, replacing what ``name`` had.
+
+    For a new droplet: dk records its keys under the IP it connects to, but later commands reach it
+    by ``docker_host``'s name, whose entry may still hold an earlier host's keys (one not destroyed
+    through dk). Copying the IP's keys, rather than scanning the name, doesn't depend on DNS having
+    caught up. Returns 1 when the IP has no keys to copy."""
+    n, a = (name or "").strip(), (ip or "").strip()
+    if not n or not a or n == a:
+        return 0
+    kh = path or known_hosts_path()
+    r = run_cmd(
+        ["ssh-keygen", "-F", _known_hosts_name(a, port), "-f", str(kh)],
+        check=False, capture_output=True, text=True, print_cmd=False,
+    )  # fmt: skip
+    keys = [
+        " ".join(parts[1:3])
+        for ln in (r.stdout or "").splitlines()
+        if ln.strip() and not ln.startswith("#") and len(parts := ln.split()) >= 3
+    ]
+    if r.returncode != 0 or not keys:
+        return 1
+    alias = _known_hosts_name(n, port)
+    if host_in_known_hosts(alias, kh):
+        run_cmd(["ssh-keygen", "-R", alias, "-f", str(kh)], check=False, capture_output=True, print_cmd=False)
+        print(f"Replaced the host key for {n!r} in {kh} with {a}'s (the new host)", file=sys.stderr)
+    else:
+        print(f"Registered {a}'s host key for {n!r} in {kh}", file=sys.stderr)
+    with open(kh, "a", encoding="utf-8") as f:
+        f.writelines(f"{alias} {k}\n" for k in dict.fromkeys(keys))
+    return 0
+
+
 def _ssh_port_open(host: str, port: int, *, timeout: float = 2.0) -> bool:
     """True if TCP connect to ``(host, port)`` succeeds."""
     try:
@@ -127,6 +180,8 @@ def _print_ssh_keyscan_failure(
     *,
     recovery_env_name: str | None = None,
     timed_out: bool = False,
+    coreos_droplet: str | None = None,
+    context: str | None = None,
 ) -> None:
     print(
         f"ssh-keyscan failed for {host!r} (port {port}): {err}",
@@ -143,6 +198,25 @@ def _print_ssh_keyscan_failure(
             "Ensure the host is reachable and openssh-client (ssh-keyscan) is installed.",
             file=sys.stderr,
         )
+    if coreos_droplet and timed_out:
+        # A Fedora CoreOS droplet that never answered. The wait is short, so don't call it dead yet.
+        flag = f" --context {context}" if context else ""
+        env = recovery_env_name or "<env>"
+        print(
+            f"Fedora CoreOS droplet {coreos_droplet!r} did not answer SSH within the wait, which is "
+            "only a couple of minutes. First check that the cloud firewall allows SSH in (dk-<droplet>) "
+            "and wait a little longer: a healthy first boot can be slow. If it still never answers, it "
+            "most likely failed its first boot (https://github.com/coreos/ignition/issues/2314: some "
+            "images or sizes never get network on DigitalOcean); look at its console in the "
+            "DigitalOcean control panel. To recreate it, perhaps on another FCOS image version or "
+            f"size: destroy DELETES the droplet {coreos_droplet!r} (--keep-volumes keeps its data volume):",
+            file=sys.stderr,
+        )
+        print(
+            f"  dk {env} host destroy --keep-volumes{flag} && dk {env} host create{flag}",
+            file=sys.stderr,
+        )
+        return
     print("SSH may still be starting on the new droplet. Retry:", file=sys.stderr)
     if recovery_env_name:
         print(f"  dk {recovery_env_name} host --write", file=sys.stderr)
@@ -158,8 +232,14 @@ def ensure_known_host(
     timeout_seconds: int = DEFAULT_SSH_READY_TIMEOUT_SECONDS,
     poll_interval: int = DEFAULT_SSH_READY_POLL_INTERVAL,
     recovery_env_name: str | None = None,
+    coreos_droplet: str | None = None,
+    context: str | None = None,
 ) -> int:
-    """Append ``host`` keys via ``ssh-keyscan`` if not already in known_hosts. Returns 0 on success."""
+    """Append ``host`` keys via ``ssh-keyscan`` if not already in known_hosts. Returns 0 on success.
+
+    ``coreos_droplet``: the name of the Fedora CoreOS droplet being waited for, so a wait that
+    runs out is reported as a possible failed first boot, with recreate commands carrying
+    ``context``."""
     h = (host or "").strip()
     if not h:
         return 0
@@ -222,6 +302,8 @@ def ensure_known_host(
         last_err or "timed out",
         recovery_env_name=recovery_env_name,
         timed_out=True,
+        coreos_droplet=coreos_droplet,
+        context=context,
     )
     return 1
 

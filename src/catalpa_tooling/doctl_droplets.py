@@ -93,6 +93,14 @@ def _resolve_ssh_keys(
                 file=sys.stderr,
             )
             return ()
+        except DoctlCommandError as e:
+            # No login (or no token for the context): the plan is still worth showing (#146).
+            print(
+                f"dry-run: could not list the account's SSH keys ({e}); the real run needs "
+                "them (--ssh-key or digitalocean.ssh_keys name them without a lookup).",
+                file=sys.stderr,
+            )
+            return ()
         if keys:
             print(
                 f"Using {len(keys)} SSH key(s) from account (doctl compute ssh-key list).",
@@ -130,6 +138,7 @@ def _build_create_argv(
     user_data_path: Path,
     wait: bool,
     enable_monitoring: bool,
+    volume_ids: tuple[str, ...] = (),
 ) -> list[str]:
     args = [
         "compute",
@@ -149,6 +158,8 @@ def _build_create_argv(
     ]
     for key in ssh_keys:
         args.extend(["--ssh-keys", key])
+    if volume_ids:
+        args.extend(["--volumes", ",".join(volume_ids)])
     if enable_monitoring:
         args.append("--enable-monitoring")
     if wait:
@@ -231,17 +242,110 @@ def _ensure_created_droplets_in_project(
     return 0
 
 
+def droplet_differences(
+    droplet: dict[str, Any], *, image: str | None, size: str | None, region: str | None
+) -> list[str]:
+    """How a droplet that exists differs from the requested ``image``, ``size`` and ``region``,
+    as ``"<what> <has> (requested <wanted>)"``. A value the droplet JSON doesn't carry, or one
+    that wasn't requested, is not a difference. A custom image has no slug, so its ID counts."""
+    def norm(v: object) -> str:
+        return str(v or "").strip().lower()
+
+    out: list[str] = []
+    img = droplet.get("image")
+    want = norm(image)
+    if want and isinstance(img, dict):
+        slug, img_id = norm(img.get("slug")), norm(img.get("id"))
+        if want.isdigit():
+            # A custom image is requested by ID (it has no slug).
+            known, differs = img_id, bool(img_id) and want != img_id
+        else:
+            # A slug can only be compared with a slug: DigitalOcean returns none for deprecated,
+            # private and custom images, and an ID says nothing about the distribution.
+            known, differs = slug, bool(slug) and want != slug
+        if differs:
+            out.append(f"image {known} (requested {str(image).strip()})")
+    size_obj = droplet.get("size")
+    size_has = droplet.get("size_slug") or (size_obj.get("slug") if isinstance(size_obj, dict) else None)
+    if norm(size) and norm(size_has) and norm(size) != norm(size_has):
+        out.append(f"size {size_has} (requested {size})")
+    reg = droplet.get("region")
+    region_has = reg.get("slug") if isinstance(reg, dict) else None
+    if norm(region) and norm(region_has) and norm(region) != norm(region_has):
+        out.append(f"region {region_has} (requested {region})")
+    return out
+
+
+def _warn_if_reused_droplet_differs(
+    droplet: dict[str, Any],
+    droplet_name: str,
+    *,
+    image: str | None,
+    size: str | None,
+    region: str | None,
+) -> None:
+    """A reused droplet keeps its image, size and region (#160): say so when they differ from
+    what was asked for, rather than letting a changed ``digitalocean.image`` look applied."""
+    differences = droplet_differences(droplet, image=image, size=size, region=region)
+    if differences:
+        print(
+            f"Warning: droplet {droplet_name!r} is being reused as it is: it has "
+            f"{'; '.join(differences)}. Image, size and region apply only to a new droplet; "
+            "destroy it (dk <env> host destroy) and run host create again to change them.",
+            file=sys.stderr,
+        )
+
+
+def report_existing_droplet_for_dry_run(
+    droplet: dict[str, Any],
+    droplet_name: str,
+    *,
+    size: str | None,
+    image: str | None,
+    region: str | None,
+    env_size: str | None = None,
+    env_region: str | None = None,
+    env_image: str | None = None,
+    do_config: DigitalOceanConfig | None = None,
+) -> None:
+    """A dry run that finds the droplet already there (#355): say the real run would reuse it
+    and print the same image/size/region warning it would (#160). Resolves the three values
+    as ``create_droplet`` does."""
+    print(
+        f"dry-run: droplet {droplet_name!r} already exists (id {droplet.get('id')}); "
+        "would reuse it, no create (and add it to the project if it isn't in it).",
+        file=sys.stderr,
+    )
+    _warn_if_reused_droplet_differs(
+        droplet,
+        droplet_name,
+        # Only an image somebody asked for: the default says nothing about this droplet.
+        image=_pick(image, do_config.image if do_config else None, env_value=env_image, field="image") or None,
+        size=_pick(size, do_config.size if do_config else None, env_value=env_size, field="size", required=True),
+        region=_pick(
+            region, do_config.region if do_config else None, env_value=env_region, field="region", required=True
+        ),
+    )
+
+
 def _resolve_existing_droplet_for_create(
     droplet_name: str,
     *,
     project_id: str,
     context: str | None,
     reuse_existing: bool,
+    image: str | None = None,
+    size: str | None = None,
+    region: str | None = None,
 ) -> int | None:
-    """Return exit code when an existing droplet short-circuits create, else None."""
+    """Return exit code when an existing droplet short-circuits create, else None.
+
+    ``image``, ``size`` and ``region`` are what the run resolved: a reused droplet that
+    differs gets a warning."""
     from catalpa_tooling.deploy_do_link import find_droplet_by_name
     from catalpa_tooling.doctl_projects import (
         ensure_droplet_in_project,
+        find_project_droplet_by_name,
         find_project_droplet_id_by_name,
         wait_for_project_droplet_by_name,
     )
@@ -258,6 +362,11 @@ def _resolve_existing_droplet_for_create(
                 f"(id {existing_id}); continuing provisioning.",
                 file=sys.stderr,
             )
+            in_project = find_project_droplet_by_name(project_id, droplet_name, context=context)
+            if in_project is not None:
+                _warn_if_reused_droplet_differs(
+                    in_project, droplet_name, image=image, size=size, region=region
+                )
             return 0
         print(
             f"Droplet {droplet_name!r} already exists in this project (id {existing_id}). "
@@ -303,6 +412,9 @@ def _resolve_existing_droplet_for_create(
                 file=sys.stderr,
             )
             return 1
+        _warn_if_reused_droplet_differs(
+            global_droplet, droplet_name, image=image, size=size, region=region
+        )
         return 0
 
     print(
@@ -336,8 +448,13 @@ def create_droplet(
     for_env: str | None = None,
     enable_monitoring: bool | None = None,
     reuse_existing: bool = False,
+    user_data: str | None = None,
+    user_data_label: str = "",
+    volume_ids: tuple[str, ...] = (),
 ) -> int:
-    """Create a droplet with the standard bootstrap cloud-config user-data."""
+    """Create a droplet with the standard bootstrap cloud-config user-data, or ``user_data``
+    (a rendered host's Ignition) with ``volume_ids`` attached at creation. ``user_data_label``
+    names it in a dry run instead of printing it."""
     from catalpa_tooling.deploy_do_link import normalize_droplet_hostname
     from catalpa_tooling.doctl_binary import (
         DoctlCommandError,
@@ -377,15 +494,21 @@ def create_droplet(
         field="timezone",
         default=DEFAULT_TIMEZONE,
     )
-    resolved_keys = _resolve_ssh_keys(
-        ssh_keys, do_config, context=context, dry_run=dry_run
-    )
+    try:
+        resolved_keys = _resolve_ssh_keys(
+            ssh_keys, do_config, context=context, dry_run=dry_run
+        )
+    except DoctlCommandError as e:
+        print(str(e), file=sys.stderr)
+        return e.returncode
     resolved_monitoring = (
         enable_monitoring
         if enable_monitoring is not None
         else (do_config.monitoring if do_config else True)
     )
-    user_data = render_droplet_bootstrap(timezone=resolved_timezone)
+    if user_data is None:
+        user_data = render_droplet_bootstrap(timezone=resolved_timezone)
+        user_data_label = ""
 
     tmp_path: Path | None = None
     try:
@@ -409,10 +532,14 @@ def create_droplet(
             user_data_path=tmp_path,
             wait=wait,
             enable_monitoring=resolved_monitoring,
+            volume_ids=volume_ids,
         )
 
         if dry_run:
-            print(user_data, end="" if user_data.endswith("\n") else "\n")
+            if user_data_label:
+                print(f"user data: {user_data_label} ({len(user_data.encode())} bytes)", file=sys.stderr)
+            else:
+                print(user_data, end="" if user_data.endswith("\n") else "\n")
             print("---", file=sys.stderr)
             print(f"host doctl command: doctl {' '.join(argv)}", file=sys.stderr)
             from catalpa_tooling.doctl_projects import ensure_droplet_in_project
@@ -430,6 +557,10 @@ def create_droplet(
             project_id=project_id,
             context=context,
             reuse_existing=reuse_existing,
+            # Only an image somebody asked for: the default says nothing about this droplet.
+            image=_pick(image, do_config.image if do_config else None, env_value=env_image, field="image") or None,
+            size=resolved_size,
+            region=resolved_region,
         )
         if existing_rc is not None:
             return existing_rc
@@ -470,3 +601,32 @@ def create_droplet(
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def _droplet_action(args: list[str], what: str, *, context: str | None, dry_run: bool) -> int:
+    from catalpa_tooling.doctl_binary import format_doctl_failure, run_doctl
+
+    if dry_run:
+        print(f"dry-run: would run doctl {' '.join(args)}", file=sys.stderr)
+        return 0
+    result = run_doctl(args, context=context, check=False)
+    if result.returncode != 0:
+        print(f"doctl {what} failed: {format_doctl_failure(result)}", file=sys.stderr)
+    return result.returncode
+
+
+def shutdown_droplet(droplet_id: str, *, context: str | None = None, dry_run: bool = False) -> int:
+    """``doctl compute droplet-action shutdown <id> --wait``: a clean OS shutdown, so file writes
+    in the page cache reach the disk before a delete (which is a hard power cut)."""
+    return _droplet_action(
+        ["compute", "droplet-action", "shutdown", str(droplet_id), "--wait"],
+        "droplet shutdown", context=context, dry_run=dry_run,
+    )  # fmt: skip
+
+
+def delete_droplet(droplet_id: str, *, context: str | None = None, dry_run: bool = False) -> int:
+    """``doctl compute droplet delete <id> --force``; returns the exit code."""
+    return _droplet_action(
+        ["compute", "droplet", "delete", str(droplet_id), "--force"],
+        "droplet delete", context=context, dry_run=dry_run,
+    )  # fmt: skip

@@ -175,7 +175,7 @@ def test_docker_volume_mountpoint_parses_json(monkeypatch) -> None:
     assert docker_volume_mountpoint_ssh("root@h", "vol") == "/var/lib/docker/volumes/vol/_data"
 
 
-def test_run_fetch_media_docker_volume(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+def _prod_env(tmp_path: Path):
     _write_minimal_tooling(tmp_path)
     env_dir = tmp_path / "docker" / "envs" / "prod"
     env_dir.mkdir(parents=True)
@@ -183,26 +183,90 @@ def test_run_fetch_media_docker_volume(tmp_path: Path, isolated_tooling: None, m
         yaml.dump({"docker_host": "ssh://u@h", "env": {}}),
         encoding="utf-8",
     )
-    cfg = load_project_config(tmp_path)
-    calls: list[tuple[str, str, Path]] = []
+    return load_project_config(tmp_path)
 
-    def fake_rsync(ssh_target: str, remote_path: str, local_path: Path) -> int:
-        calls.append((ssh_target, remote_path, local_path))
+
+def _fetch(cfg, dest: Path, **kw) -> None:
+    args = dict(dk_env="prod", host=None, dest=dest, partial=False, legacy_path=False,
+                legacy_remote=None, compose_project=None)  # fmt: skip
+    run_fetch_media(cfg, **{**args, **kw})
+
+
+class _FakeBackend:
+    def __init__(self, source: str | None) -> None:
+        self.source, self.pulled = source, []
+
+    def describe(self) -> str:
+        return "prod (fake)"
+
+    def pull_media(self, target: Path) -> int:
+        self.pulled.append(target)
         return 0
 
+    def media_rsync_source(self) -> str | None:
+        return self.source
+
+
+def test_run_fetch_media_asks_the_envs_backend(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    cfg = _prod_env(tmp_path)
+    b = _FakeBackend("u@h:/vol/mount")
+    monkeypatch.setattr("catalpa_tooling.stack_backend.backend_for", lambda config, env, **kw: b)
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/x")
+    _fetch(cfg, tmp_path / "media")
+    assert b.pulled == [tmp_path / "media"]
+
+
+def test_run_fetch_media_partial_rsyncs_two_directories(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    cfg = _prod_env(tmp_path)
+    b = _FakeBackend("u@h:/vol/mount")
+    calls = []
+    monkeypatch.setattr("catalpa_tooling.stack_backend.backend_for", lambda config, env, **kw: b)
+    monkeypatch.setattr(
+        "catalpa_tooling.fetch_media.rsync_between_endpoints", lambda s, d, **k: calls.append((s, d, k)) or 0
+    )
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/x")
+    _fetch(cfg, tmp_path / "media", partial=True)
+    assert b.pulled == []
+    assert calls == [
+        ("u@h:/vol/mount/documents", str(tmp_path / "media" / "documents"), {"delete": False, "dry_run": False}),
+        (
+            "u@h:/vol/mount/original_images",
+            str(tmp_path / "media" / "original_images"),
+            {"delete": False, "dry_run": False},
+        ),
+    ]
+
+
+def test_run_fetch_media_partial_needs_an_rsync_route(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    cfg = _prod_env(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.stack_backend.backend_for", lambda config, env, **kw: _FakeBackend(None))
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/x")
+    with pytest.raises(ValueError, match="--partial needs rsync"):
+        _fetch(cfg, tmp_path / "media", partial=True)
+
+
+def test_run_fetch_media_explicit_host_keeps_the_docker_volume_path(
+    tmp_path: Path, isolated_tooling: None, monkeypatch
+) -> None:
+    cfg = _prod_env(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        "catalpa_tooling.stack_backend.backend_for", lambda *a: pytest.fail("--host doesn't use the backend")
+    )
     monkeypatch.setattr(
         "catalpa_tooling.fetch_media.docker_volume_mountpoint_ssh",
         lambda _s, _v, **_: "/vol/mount",
     )
-    monkeypatch.setattr("catalpa_tooling.fetch_media.rsync_pull_remote_to_local", fake_rsync)
+    monkeypatch.setattr(
+        "catalpa_tooling.fetch_media.rsync_between_endpoints", lambda s, d, **k: calls.append((s, d)) or 0
+    )
     monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(
         "catalpa_tooling.fetch_media.ensure_ssh_known_host_for_ssh_target",
         lambda *_a, **_k: 0,
     )
-
-    run_fetch_media(cfg, dk_env="prod", host=None, dest=tmp_path / "media", partial=False, legacy_path=False, legacy_remote=None, compose_project=None)
-    assert calls == [("u@h", "/vol/mount/", tmp_path / "media")]
+    _fetch(cfg, tmp_path / "media", host="v@other")
+    assert calls == [("v@other:/vol/mount", str(tmp_path / "media"))]
 
 
 def test_run_fetch_media_legacy_requires_host(tmp_path: Path, isolated_tooling: None) -> None:
@@ -227,3 +291,111 @@ def test_legacy_remote_must_be_mapping(tmp_path: Path, isolated_tooling: None) -
     (tmp_path / "tooling.yaml").write_text(text, encoding="utf-8")
     with pytest.raises(ProjectConfigError, match="legacy"):
         load_project_config(tmp_path)
+
+
+# --- fetch media needs no secret values (#271) -----------------------------------------------
+
+
+def _prod_env_with_origin(tmp_path: Path):
+    cfg = _prod_env(tmp_path)
+    (cfg.deploy_envs_dir / "prod" / "info.yaml").write_text(
+        yaml.dump({"docker_host": "ssh://u@h", "site_origin": "prod.example.org", "env": {}}), encoding="utf-8"
+    )
+    (tmp_path / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    return cfg
+
+
+def _undecryptable_prod_env(tmp_path: Path):
+    """A compose env whose credentials.yaml is SOPS-shaped, and which the operator can't open."""
+    cfg = _prod_env_with_origin(tmp_path)
+    (cfg.deploy_envs_dir / "prod" / "credentials.yaml").write_text(
+        "DB_PASSWORD: ENC[AES256_GCM,data:xx]\nsops:\n  age: []\n", encoding="utf-8"
+    )
+    return cfg
+
+
+def test_fetch_media_finds_the_volume_without_decrypting(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    from catalpa_tooling import managed_deploy_env, media_storage, stack_backend
+
+    cfg = _undecryptable_prod_env(tmp_path)
+    ran: list[list[str]] = []
+
+    def run_cmd(argv, **kw):
+        ran.append(list(argv))
+        raise AssertionError(f"ran {argv}")  # sops -d, or anything else, must not run
+
+    seen: dict = {}
+
+    def compose_config(compose_file, env, *, cwd=None):
+        seen["env"] = env
+        return {"volumes": {"django_media": {}}, "services": {}}
+
+    monkeypatch.setattr(managed_deploy_env, "run_cmd", run_cmd)
+    monkeypatch.setattr(managed_deploy_env.shutil, "which", lambda _n: "/usr/bin/x")
+    monkeypatch.setattr("catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host", lambda *a, **k: 0)
+    monkeypatch.setattr(media_storage, "load_compose_config", compose_config)
+
+    b = stack_backend.backend_for(cfg, "prod", secrets=False)
+    storage = b.media_storage()
+
+    assert ran == []
+    from catalpa_tooling.fcos.quadlets import SECRET_MARK
+
+    assert seen["env"]["DB_PASSWORD"] == SECRET_MARK.format(key="DB_PASSWORD")
+    assert seen["env"]["DOCKER_HOST"] == "ssh://u@h"
+    assert "django_media" in storage.describe()
+
+
+def test_fetch_media_without_credentials_file_still_works(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    from catalpa_tooling import stack_backend
+
+    cfg = _prod_env_with_origin(tmp_path)
+    monkeypatch.setattr("catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host", lambda *a, **k: 0)
+    b = stack_backend.backend_for(cfg, "prod", secrets=False)
+    assert b.ctx.docker_host == "ssh://u@h"
+
+
+def test_fetch_media_registers_the_ssh_host_key(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    from catalpa_tooling import stack_backend
+
+    cfg = _undecryptable_prod_env(tmp_path)
+    registered: list[str] = []
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host",
+        lambda host, **k: registered.append(host) or 0,
+    )
+    stack_backend.backend_for(cfg, "prod", secrets=False)
+    assert registered == ["ssh://u@h"]
+
+
+def test_a_failing_sops_no_longer_stops_run_fetch_media(tmp_path: Path, isolated_tooling: None, monkeypatch) -> None:
+    from catalpa_tooling import managed_deploy_env
+
+    cfg = _undecryptable_prod_env(tmp_path)
+    b = _FakeBackend("u@h:/vol/mount")
+    monkeypatch.setattr("catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        managed_deploy_env, "run_cmd", lambda *a, **k: pytest.fail("sops was invoked")
+    )
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/x")
+    from catalpa_tooling import stack_backend
+
+    monkeypatch.setattr(
+        stack_backend.ComposeBackend, "pull_media", lambda self, target, **k: b.pull_media(target) or 0
+    )
+    _fetch(cfg, tmp_path / "media")
+    assert b.pulled == [tmp_path / "media"]
+
+
+def test_no_deploy_context_error_points_at_host_and_compose_project(
+    tmp_path: Path, isolated_tooling: None, monkeypatch
+) -> None:
+    from catalpa_tooling import managed_deploy_env, stack_backend
+
+    cfg = _prod_env_with_origin(tmp_path)
+    monkeypatch.setattr(managed_deploy_env, "load_managed_deploy_context", lambda *a, **k: None)
+    with pytest.raises(stack_backend.BackendError, match=r"--host USER@HOST --compose-project NAME"):
+        stack_backend.backend_for(cfg, "prod", secrets=False)
+    with pytest.raises(stack_backend.BackendError) as exc:
+        stack_backend.backend_for(cfg, "prod")
+    assert "--host" not in str(exc.value)

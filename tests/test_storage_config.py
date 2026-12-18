@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from catalpa_tooling.pgbackrest_volume_config import (
+from catalpa_tooling.stack_volumes import (
     _volume_bind_host_path,
     ensure_external_stack_volumes,
     stack_volume_docker_name,
@@ -115,7 +115,7 @@ def test_creates_bind_volume(minimal_project) -> None:
             return subprocess.CompletedProcess(cmd, 1, "", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    with patch("catalpa_tooling.pgbackrest_volume_config.run_cmd", side_effect=fake_run):
+    with patch("catalpa_tooling.stack_volumes.run_cmd", side_effect=fake_run):
         rc = ensure_external_stack_volumes(
             env,
             config=minimal_project,
@@ -142,7 +142,7 @@ def test_mismatch_existing_volume_fails(minimal_project) -> None:
             return subprocess.CompletedProcess(cmd, 0, inspect_payload, "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    with patch("catalpa_tooling.pgbackrest_volume_config.run_cmd", side_effect=fake_run):
+    with patch("catalpa_tooling.stack_volumes.run_cmd", side_effect=fake_run):
         rc = ensure_external_stack_volumes(
             env,
             config=minimal_project,

@@ -4,13 +4,15 @@ Install rendered pgBackRest and restic timer units on the machine referenced by 
 
 **Related docs**
 
-- [README_PGBACKREST.md](README_PGBACKREST.md) — S3 credentials, `bkp_db configure`, prerequisites for pgBackRest timers
+- [README_PGBACKREST.md](README_PGBACKREST.md) — S3 credentials, `db configure`, prerequisites for pgBackRest timers
 - [README_RESTIC.md](README_RESTIC.md) — restic repository credentials, `bkp_files init`, prerequisites for restic timers
 - [ZABBIX_README.md](ZABBIX_README.md) — Zabbix Agent 2 (separate from backup timers; uses some of the same env files for monitoring)
 
 ## `tooling.yaml` configuration
 
 Unit **filenames** are project-specific: `ops.systemd_unit_prefix` + a fixed template suffix. Paths in rendered units come from `ops.install_prefix` and `ops.config_dir`.
+
+`install_prefix`, `config_dir` and `systemd_unit_prefix` default to `/opt/{project.name}`, `/etc/{project.name}` and `{project.name}-`. The unit lists have no default: `install-systemd` stops and names `ops.systemd_units.pgbackrest` / `.restic` when the list it would install is empty.
 
 ```yaml
 ops:
@@ -71,7 +73,7 @@ Common strategies:
 
 Do **not** enable a daily **incr** timer and a daily **diff** timer on overlapping schedules unless you design a hybrid calendar explicitly — both would compete for the same backup chain.
 
-When using differential backups in production, consider setting `repo1-retention-diff` (not yet rendered by `bkp_db configure`; see [README_PGBACKREST.md](README_PGBACKREST.md)).
+When using differential backups in production, consider setting `repo1-retention-diff` (not yet rendered by `db configure`; see [README_PGBACKREST.md](README_PGBACKREST.md)).
 
 ## Install commands
 
@@ -79,8 +81,8 @@ From the **application repo root** (where `tooling.yaml` and `docker/envs/<env>/
 
 ```bash
 # pgBackRest timers (requires WRITE-mode pgbr_s3_write_* — see README_PGBACKREST.md)
-dk prod bkp_db install-systemd --dry-run
-dk prod bkp_db install-systemd --enable
+dk prod db install-systemd --dry-run
+dk prod db install-systemd --enable
 
 # restic media timers (requires WRITE/legacy restic credentials — see README_RESTIC.md)
 dk prod bkp_files install-systemd --dry-run
