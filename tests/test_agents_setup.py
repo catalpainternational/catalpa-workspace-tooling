@@ -13,6 +13,7 @@ from catalpa_tooling.agents_setup import (
     MANAGED_MARKER,
     apply_remove,
     apply_setup,
+    DUMP_SUFFIX_PATTERNS,
     claude_deny_rules,
     cursor_rule_to_claude,
     inspect_status,
@@ -23,7 +24,7 @@ from catalpa_tooling.agents_setup import (
 from catalpa_tooling.config import ProjectConfigError
 
 
-def _write_repo(repo: Path, *, agents: str = "") -> None:
+def _write_repo(repo: Path, *, agents: str = "", paths: str = "") -> None:
     (repo / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
     (repo / "tooling.yaml").write_text(
         """
@@ -43,6 +44,7 @@ paths:
     default_compose: compose.yaml
     dev_compose: compose.dev.yaml
 """
+        + paths
         + agents,
         encoding="utf-8",
     )
@@ -547,3 +549,114 @@ def test_shipped_text_names_dk_fetch_not_only_native_fetch() -> None:
     assert "`dk fetch`" in skill
     native_cli = (root / "native_cli.py").read_text(encoding="utf-8")
     assert "uv run native fetch db" not in native_cli
+
+
+def _patterns(root: Path) -> list[str]:
+    lines = (root / ".cursorignore").read_text(encoding="utf-8").splitlines()
+    return [ln for ln in lines if ln and not ln.startswith("#")]
+
+
+def test_dump_paths_and_suffixes_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    apply_setup(plan_setup())
+
+    wanted = ["docker/postgres/dumps/db.custom", "docker/postgres/dumps/**", *DUMP_SUFFIX_PATTERNS]
+    patterns = _patterns(tmp_path)
+    assert set(wanted) <= set(patterns)
+    assert "*.sql" not in patterns
+    deny = _deny(tmp_path)
+    assert {claude_deny_rules(p)[0] for p in wanted} <= set(deny)
+    assert "Read(/docker/postgres/dumps/db.custom)" in deny
+    assert "Read(*.custom)" in deny
+
+
+def test_metabase_dump_is_ignored_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_repo(tmp_path)
+    text = (tmp_path / "tooling.yaml").read_text(encoding="utf-8")
+    (tmp_path / "tooling.yaml").write_text(
+        text.replace(
+            "  fetch_db_dump: docker/postgres/dumps/db.custom\n",
+            "  fetch_db_dump: docker/postgres/dumps/db.custom\n"
+            "  fetch_metabase_db_dump: docker/mb/mb.custom\n",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    apply_setup(plan_setup())
+
+    assert {"docker/mb/mb.custom", "docker/mb/**"} <= set(_patterns(tmp_path))
+    assert {"Read(/docker/mb/mb.custom)", "Read(/docker/mb/**)"} <= set(_deny(tmp_path))
+
+
+def test_dump_at_repo_root_does_not_ignore_the_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_repo(tmp_path)
+    text = (tmp_path / "tooling.yaml").read_text(encoding="utf-8")
+    (tmp_path / "tooling.yaml").write_text(
+        text.replace("docker/postgres/dumps/db.custom", "db.custom"), encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    apply_setup(plan_setup())
+
+    patterns = _patterns(tmp_path)
+    assert "db.custom" in patterns
+    assert not {"**", "/**", "./**"} & set(patterns)
+    assert not any(p.endswith("/**") and p.startswith("docker/postgres") for p in patterns)
+
+
+def test_status_reports_missing_dump_lines_as_outdated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    apply_setup(plan_setup())
+    assert inspect_status().ready
+
+    # An install from before the dump lines: managed file and settings without them.
+    ignore = tmp_path / ".cursorignore"
+    kept = [
+        ln
+        for ln in ignore.read_text(encoding="utf-8").splitlines()
+        if ln.startswith("#") or not (ln.endswith(".custom") or "dumps" in ln or ln.startswith("*."))
+    ]
+    ignore.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    settings_path = tmp_path / ".claude/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["permissions"]["deny"] = [r for r in settings["permissions"]["deny"] if "dump" not in r and "*." not in r]
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    assert not inspect_status().ready
+    plan = plan_setup()
+    assert ignore in [f.path for f in plan.writes]
+    apply_setup(plan)
+    assert inspect_status().ready
+    assert "docker/postgres/dumps/db.custom" in _patterns(tmp_path)
+
+
+def test_dump_lines_removed_with_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    apply_setup(plan_setup())
+
+    apply_remove(plan_remove())
+
+    assert not (tmp_path / ".cursorignore").exists()
+    assert not (tmp_path / ".claude/settings.json").exists()
+
+
+def test_owned_cursorignore_keeps_its_own_patterns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".cursorignore").write_text("secret.txt\n", encoding="utf-8")
+
+    apply_setup(plan_setup())
+
+    assert (tmp_path / ".cursorignore").read_text(encoding="utf-8") == "secret.txt\n"
+    assert _deny(tmp_path) == ["Read(secret.txt)"]

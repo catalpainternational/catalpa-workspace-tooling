@@ -193,10 +193,47 @@ def selected_skills(config: ProjectConfig) -> tuple[str, ...]:
 
 
 def _managed_file(root: Path, rel: Path, source: Traversable) -> ManagedFile:
-    bundled = source.read_text(encoding="utf-8")
+    return _managed_text(root, rel, source.read_text(encoding="utf-8"))
+
+
+def _managed_text(root: Path, rel: Path, bundled: str) -> ManagedFile:
     return ManagedFile(
         path=root / rel, content=with_marker(bundled, name=rel.name), bundled=bundled
     )
+
+
+# Suffixes of database dumps kept in the working tree. ``*.sql`` is left out on purpose: it
+# would also hide migrations, fixtures and schema files agents need to read.
+DUMP_SUFFIX_PATTERNS = ("*.custom", "*.dump", "*.sql.gz", "*.pgdump")
+
+
+def dump_patterns(config: ProjectConfig) -> list[str]:
+    """Ignore patterns for fetched database dumps: the configured paths, their folders, suffixes.
+
+    The folder of a dump (``docker/postgres/dumps/**``) is skipped when the dump sits at the
+    repo root, where it would hide the whole repository.
+    """
+    dumps = [config.paths.fetch_db_dump]
+    if config.paths.fetch_metabase_db_dump:
+        dumps.append(config.paths.fetch_metabase_db_dump)
+    patterns: list[str] = []
+    for dump in dumps:
+        patterns.append(dump)
+        parent = Path(dump).parent.as_posix()
+        if parent not in (".", ""):
+            patterns.append(f"{parent}/**")
+    patterns += DUMP_SUFFIX_PATTERNS
+    return list(dict.fromkeys(patterns))
+
+
+def cursorignore_text(config: ProjectConfig) -> str:
+    """The bundled ``.cursorignore`` plus the lines generated from ``tooling.yaml``."""
+    bundled = _bundle().joinpath("cursorignore").read_text(encoding="utf-8")
+    header = (
+        "\n# Fetched database dumps (paths.fetch_db_dump, paths.fetch_metabase_db_dump, usual "
+        "dump suffixes);\n# can be production data. Generated from tooling.yaml.\n"
+    )
+    return bundled.rstrip("\n") + "\n" + header + "\n".join(dump_patterns(config)) + "\n"
 
 
 def _skill_files(root: Path, skill: str) -> list[ManagedFile]:
@@ -253,12 +290,12 @@ def _rule_files(root: Path, rule: str) -> list[ManagedFile]:
     return [cursor, claude]
 
 
-def _deny_rules(root: Path, *, force: bool = False) -> list[str]:
+def _deny_rules(root: Path, config: ProjectConfig, *, force: bool = False) -> list[str]:
     """Deny rules from the ``.cursorignore`` this run leaves in place.
 
     A project that owns its ``.cursorignore`` (marker deleted, e.g. for a custom
     ``paths.deploy.envs_dir``) gets rules from its own patterns; otherwise from the bundle,
-    which setup writes there (``force`` overwrites an owned one with it too).
+    plus the dump lines from ``tooling.yaml``, which setup writes there (``force`` overwrites an owned one with it too).
     """
     path = root / CURSORIGNORE
     if not force and path.is_file() and not _is_managed(path):
@@ -266,7 +303,7 @@ def _deny_rules(root: Path, *, force: bool = False) -> list[str]:
             return claude_deny_rules(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             pass
-    return claude_deny_rules(_bundle().joinpath("cursorignore").read_text(encoding="utf-8"))
+    return claude_deny_rules(cursorignore_text(config))
 
 
 def _claude_hooks(config: ProjectConfig) -> dict[str, str]:
@@ -421,7 +458,7 @@ def _settings_change(
 
 
 def _desired(root: Path, config: ProjectConfig) -> tuple[list[ManagedFile], list[ManagedLink]]:
-    wanted = [_managed_file(root, Path(CURSORIGNORE), _bundle().joinpath("cursorignore"))]
+    wanted = [_managed_text(root, Path(CURSORIGNORE), cursorignore_text(config))]
     for r in selected_rules(config):
         wanted += _rule_files(root, r)
     links: list[ManagedLink] = []
@@ -501,7 +538,7 @@ def inspect_status(*, repo_root: Path | None = None) -> AgentsSetupStatus:
             # Readable, so setup-agents can merge into it.
             managed=settings is not None,
             current=settings is not None
-            and not _settings_change(root, _deny_rules(root), _claude_hooks(config)),
+            and not _settings_change(root, _deny_rules(root, config), _claude_hooks(config)),
             ownable=False,
         )
     )
@@ -561,7 +598,7 @@ def plan_setup(*, repo_root: Path | None = None, force: bool = False) -> AgentsS
         removals=tuple(removals),
         skipped=tuple(skipped),
         settings=tuple(
-            _settings_change(root, _deny_rules(root, force=force), _claude_hooks(config))
+            _settings_change(root, _deny_rules(root, config, force=force), _claude_hooks(config))
         ),
     )
 
