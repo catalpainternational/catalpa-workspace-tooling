@@ -37,7 +37,7 @@ Claude Code, with a `.cursor/skills/<name>` symlink to the same directory for Cu
 
 | File | Purpose |
 |------|---------|
-| [`.cursorignore`](../src/catalpa_tooling/share/agents/cursorignore) | Excludes credential and env files from agent indexing |
+| [`.cursorignore`](../src/catalpa_tooling/share/agents/cursorignore) | Excludes credential and env files, and fetched database dumps, from agent indexing |
 | [`secrets-and-agents.mdc`](../src/catalpa_tooling/share/agents/rules/secrets-and-agents.mdc) | No decrypt/show of SOPS or env secrets |
 | [`remote-environments.mdc`](../src/catalpa_tooling/share/agents/rules/remote-environments.mdc) | No `dk staging`/`prod`, push, transfer, `clean-images --apply`, or fetch-from-prod without user confirmation |
 | [`smoke-tests.mdc`](../src/catalpa_tooling/share/agents/rules/smoke-tests.mdc) | Optional (`smoke-tests`) — `tests smoke` setup and when to run after tooling bumps ([SMOKE_TESTS.md](SMOKE_TESTS.md)) |
@@ -65,7 +65,7 @@ guardrails in its own formats:
 | Cursor | Claude Code | How |
 |--------|-------------|-----|
 | `.cursor/rules/<rule>.mdc` | `.claude/rules/<rule>.md` | Converted from the same source. A rule scoped by `globs` gets them as `paths:`. Every other rule loads at each session start, including ones Cursor applies only when the agent picks them by description |
-| `.cursorignore` | `Read(...)` deny rules in `.claude/settings.json` | One rule per pattern, from the project's own `.cursorignore` if it has taken it over (marker deleted), otherwise from the bundled one. A pattern with a `/` is anchored at the directory Claude Code was started in, normally the repo root (`Read(/docker/envs/**/credentials.yaml)`). One without a `/` matches at any depth under that directory (`Read(.env)`) |
+| `.cursorignore` | `Read(...)` deny rules in `.claude/settings.json` | One rule per pattern, from the project's own `.cursorignore` if it has taken it over (marker deleted), otherwise from the bundled one plus the dump lines below. A pattern with a `/` is anchored at the directory Claude Code was started in, normally the repo root (`Read(/docker/envs/**/credentials.yaml)`). One without a `/` matches at any depth under that directory (`Read(.env)`) |
 
 `.claude/settings.json` is the project's file too: allow rules, env, hooks. `setup-agents` only adds
 its own deny entries to `permissions.deny`, leaving everything else as it is. JSON can't carry a
@@ -118,6 +118,38 @@ Check `docker/envs/<env>/info.yaml` for `docker_host`. Custom env names follow t
 
 Adjust paths if your manifest uses different `paths.deploy.envs_dir` or `paths.env_local`.
 
+### Fetched database dumps
+
+`dk fetch db` writes a dump into the working tree, and it can be production data. `setup-agents`
+therefore adds a generated block to `.cursorignore` (and so to the Claude `Read(...)` deny rules),
+built from `tooling.yaml`:
+
+- `paths.fetch_db_dump` and `paths.fetch_metabase_db_dump` (when set), e.g. `docker/postgres/dumps/db.custom`
+- the folder of each, e.g. `docker/postgres/dumps/**` (skipped when the dump sits at the repo root)
+- the usual dump suffixes: `*.custom`, `*.dump`, `*.sql.gz`, `*.pgdump`
+
+The folder rule hides the dump's whole parent folder: a dump in `docker/postgres/` hides everything
+under `docker/postgres/`. Keep dumps in a folder of their own.
+
+A configured path such as `./a/b` or `a//b` is normalised first. Glob characters in a path
+(`[`, `*`, `?`) are not escaped and would be read as patterns; avoid them in dump paths.
+
+`*.sql` is not listed: it would also hide migrations, fixtures and schema files from agents. A plain
+SQL dump kept elsewhere is not covered unless you add it to your own `.cursorignore`.
+
+The lines follow `tooling.yaml`: change a dump path, re-run `uv run setup-agents`, and
+`setup-agents --status` reports an install without them as outdated. Because the suffix lines
+are always added, every install that was up to date shows as outdated in `--status` until
+`uv run setup-agents` is re-run. A project that has taken over `.cursorignore` (marker line
+deleted) gets nothing: it keeps its own file and must add these lines itself.
+
+Limits:
+
+- A `Read(...)` deny stops Claude Code's file-read tool. It does not stop a shell command on the same
+  file (`cat`, `pg_restore -l`); that needs permission rules for shell commands, a separate piece.
+- Cursor honours `.cursorignore` for indexing and context; whether it stops every read is Cursor's business.
+- Dumps already on disk stay readable by anything else. This only changes what the agents' tools are told to refuse.
+
 ## Safe validation (agents and humans)
 
 ```bash
@@ -140,7 +172,7 @@ Examples (non-exhaustive):
 - `uv run dk staging`, `uv run dk prod compose down`
 - `uv run dk push`, `uv run dk transfer`
 - `uv run dk clean-images --apply` (deletes GHCR package versions; dry-run without `--apply` is read-only but still needs a GitHub token with `read:packages`)
-- `uv run native fetch db`, `uv run native fetch media`
+- `uv run dk fetch db`, `uv run dk fetch media`
 - `ssh` to hosts named in `info.yaml`
 
 ## Dev environments

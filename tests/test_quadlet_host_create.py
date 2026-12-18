@@ -815,3 +815,29 @@ def test_docker_host_in_a_single_document_with_a_start_marker_is_replaced(tmp_pa
     path.write_text(text)
     assert _docker_host_ip_replaced(path, "143.198.216.225", dry_run=False) == "replaced"
     assert path.read_text() == text.replace("203.0.113.5", "143.198.216.225")
+
+
+@pytest.mark.parametrize("argv", [[], ["--", "--no-provision"]])
+def test_malformed_decrypted_yaml_prints_no_value_in_host_create(site, do, monkeypatch, capsys, argv) -> None:
+    """The parser's message quotes the decrypted line; the preflight prints fixed text instead."""
+    from catalpa_tooling.project_credentials import credentials_for_env
+
+    sentinel = "s3cr3t-sops-output"
+    config, _ = site
+    (config.deploy_envs_dir / "staging" / "credentials.yaml").write_text("encrypted: placeholder\n")
+
+    class Out:
+        returncode, stderr, stdout = 0, "", f"key: [{sentinel}\n"
+
+    from tests.test_check_credentials import REAL_DECRYPT, REAL_DECRYPT_CREDENTIALS
+
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.decrypt_sops_yaml", REAL_DECRYPT)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.decrypt_credentials_yaml", REAL_DECRYPT_CREDENTIALS)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.ensure_sops_available", lambda: None)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.run_cmd", lambda *a, **k: Out())
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.shutil.which", lambda name: "/usr/bin/sops")
+    monkeypatch.setattr("catalpa_tooling.fcos.cli._credentials", credentials_for_env)
+    cmd_env_host_create(config, "staging", argv)
+    out, err = capsys.readouterr()
+    assert sentinel not in out + err
+    assert "credentials.yaml decrypted but is not valid YAML" in err

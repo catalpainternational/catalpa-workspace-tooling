@@ -29,6 +29,17 @@ class SopsCommandError(RuntimeError):
         self.returncode = returncode
 
 
+class SopsOutputError(SopsCommandError):
+    """``sops -d`` succeeded but its output is not YAML. Fixed text only: the parser's message
+    quotes the offending line of the decrypted text, which must never reach a message."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "sops decrypted the file but its content is not valid YAML; run `sops -d` on it yourself to see why",
+            returncode=0,
+        )
+
+
 def ensure_sops_available() -> None:
     if not shutil.which("sops"):
         raise SopsNotFoundError(
@@ -72,7 +83,10 @@ def decrypt_sops_yaml(path: Path) -> dict:
     if result.returncode != 0:
         err = (result.stderr or result.stdout or "").strip() or "sops decrypt failed"
         raise SopsCommandError(err, returncode=result.returncode)
-    data = yaml.safe_load(result.stdout) or {}
+    try:
+        data = yaml.safe_load(result.stdout) or {}
+    except yaml.YAMLError:
+        raise SopsOutputError() from None  # `from None`: a chained error would print the original
     if not isinstance(data, dict):
         return {}
     return data
