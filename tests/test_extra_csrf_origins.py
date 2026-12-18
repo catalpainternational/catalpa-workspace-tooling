@@ -60,14 +60,16 @@ def test_routes_unchanged(minimal_project, ctx) -> None:
     assert sorted(r.host for r in routes) == sorted(_EXPECTED_ROUTE_HOSTS)
     # Same list without the resolved env (what ``dk proxy`` sees from info.yaml alone).
     bare = local_proxy_routes(_INFO, minimal_project, "local", "c")
-    assert {r.host for r in bare} <= set(_EXPECTED_ROUTE_HOSTS)
+    assert sorted(r.host for r in bare) == sorted(_EXPECTED_ROUTE_HOSTS)
 
 
 def test_caddy_hosts_unchanged(ctx) -> None:
-    hosts = _split(ctx.env_add["CADDY_DJANGO_SITE_HOSTS"])
-    assert "stats.app-dev.localdev.temp.build" in hosts
-    assert "admin.app-dev.localdev.temp.build" in hosts
-    assert "admin.app-dev.localhost" in hosts
+    assert _split(ctx.env_add["CADDY_DJANGO_SITE_HOSTS"]) == [
+        "admin.app-dev.localdev.temp.build",
+        "stats.app-dev.localdev.temp.build",
+        "admin.app-dev.localhost",
+        "stats.app-dev.localhost",
+    ]
 
 
 def test_old_list_keys_keep_their_values(ctx) -> None:
@@ -162,8 +164,6 @@ def test_each_host_list_caller_unchanged(minimal_project, ctx) -> None:
     source = localhost_alias_source_hosts(_INFO, config=minimal_project, env_name="local", env=env)
     assert "admin.app-dev.localdev.temp.build" in source
     assert "stats.app-dev.localdev.temp.build" in source
-    # caddy_site_addresses: CADDY_DJANGO_SITE_HOSTS comes from the same env.
-    assert "stats.app-dev.localdev.temp.build" in _split(env["CADDY_DJANGO_SITE_HOSTS"])
     # ``dk context``: roles come from the resolved origins; the info.yaml env block adds nothing.
     origins = [urlparse(o).netloc for o in _env_origins(_INFO, minimal_project, "local")]
     assert origins == [
@@ -171,3 +171,65 @@ def test_each_host_list_caller_unchanged(minimal_project, ctx) -> None:
         "admin.app-dev.localdev.temp.build",
         "stats.app-dev.localdev.temp.build",
     ]
+
+
+def test_pinned_django_extra_origins_still_routes_with_roles(minimal_project) -> None:
+    """Pinning the legacy key no longer shadows the role hosts in the Caddy host list."""
+    env_dir = minimal_project.deploy_envs_dir / "local"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "name": "local",
+        "credentials_decrypt_optional": True,
+        "site_origin": "https://app-dev.localdev.temp.build",
+        "local_proxy": {"roles": ["admin", "stats"]},
+        "env": {"django_extra_origins": "api.app-dev.localdev.temp.build"},
+    }
+    (env_dir / "info.yaml").write_text(yaml.safe_dump(info), encoding="utf-8")
+    loaded = load_managed_deploy_context(minimal_project, "local")
+    assert loaded is not None
+    assert loaded.env_add["DJANGO_EXTRA_ORIGINS"] == "api.app-dev.localdev.temp.build"
+    assert _split(loaded.env_add["CADDY_DJANGO_SITE_HOSTS"]) == [
+        "admin.app-dev.localdev.temp.build",
+        "stats.app-dev.localdev.temp.build",
+        "api.app-dev.localdev.temp.build",
+    ]
+
+
+def test_legacy_lan_merges_with_overlay_role_hosts(tmp_path, isolated_tooling, monkeypatch) -> None:
+    """Legacy host-port LAN (proxy off) extends the overlay's extra hosts instead of replacing them.
+
+    Roles plus legacy LAN is only reachable through the worktree overlay (it writes the role
+    hosts whether or not the proxy is on); ``merge_keys`` in ``managed_deploy_env`` guards it.
+    """
+    from catalpa_tooling.config import load_project_config
+    from catalpa_tooling.worktree_overlay import build_worktree_overlay, write_worktree_overlay
+    from tests.helpers import write_dev_env, write_minimal_tooling_tree
+
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    info_path = tmp_path / "docker" / "envs" / "dev" / "info.yaml"
+    info = yaml.safe_load(info_path.read_text(encoding="utf-8"))
+    info["local_proxy"] = {"enabled": False, "roles": ["admin", "stats"]}
+    info["dev_lan_access"] = True
+    info_path.write_text(yaml.safe_dump(info), encoding="utf-8")
+    config = load_project_config(tmp_path)
+    write_worktree_overlay(tmp_path, build_worktree_overlay(config, slug="bar", parent_repo_root=tmp_path))
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host",
+        lambda *a, **k: 0,
+    )
+    monkeypatch.setattr("catalpa_tooling.dev_lan_access.detect_dev_lan_hosts", lambda: ["192.168.1.42"])
+    loaded = load_managed_deploy_context(config, "dev")
+    assert loaded is not None
+    env = loaded.env_add
+    roles = [
+        "https://admin.minimal-dev-bar.localdev.temp.build",
+        "https://stats.minimal-dev-bar.localdev.temp.build",
+    ]
+    for key in ("DJANGO_EXTRA_CSRF_ORIGINS", "DK_PROXY_EXTRA_HOSTS"):
+        assert set(roles) <= set(_split(env[key])), key
+        assert any(o.startswith("http://192.168.1.42:") for o in _split(env[key])), key
+    allowed = _split(env["DJANGO_EXTRA_ALLOWED_HOSTS"])
+    assert "admin.minimal-dev-bar.localdev.temp.build" in allowed
+    assert "192.168.1.42" in allowed
+    assert allowed == _split(env["BERO_EXTRA_ALLOWED_HOSTS"])
