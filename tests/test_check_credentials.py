@@ -12,7 +12,13 @@ from catalpa_tooling.config import load_project_config
 from catalpa_tooling.fcos import cli
 from catalpa_tooling.fcos import host as h
 from catalpa_tooling.fcos.render import Render, generated_dir
-from catalpa_tooling.sops_credentials import SopsCommandError
+from catalpa_tooling.sops_credentials import SopsCommandError, SopsOutputError
+
+from catalpa_tooling import sops_credentials
+
+# The autouse sops mock replaces these per test; bound here at import they are the real ones.
+REAL_DECRYPT = sops_credentials.decrypt_sops_yaml
+REAL_DECRYPT_CREDENTIALS = sops_credentials.decrypt_credentials_yaml
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "fcos"
 MANIFEST = json.loads((FIXTURES / "site" / "expected" / "manifest.json").read_text())
@@ -98,7 +104,13 @@ def test_without_sops_check_says_so_and_exits_as_before(site, monkeypatch, capsy
     creds(monkeypatch, {})  # would refuse if it ran
     assert run_check(site) == 0
     lines = capsys.readouterr().err.splitlines()
-    assert "dk staging check: credentials not checked: sops is not installed (`host provision` needs it)." in lines
+    assert "dk staging check: credentials not checked: sops is not installed, so credentials.yaml was not read." in lines
+
+
+def test_skip_is_not_reported_as_a_credentials_pass(site, monkeypatch, capsys) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert run_check(site) == 0
+    assert "credentials.yaml was not checked" in capsys.readouterr().err
 
 
 def test_without_a_credentials_file_check_says_so(site, monkeypatch, capsys) -> None:
@@ -106,7 +118,7 @@ def test_without_a_credentials_file_check_says_so(site, monkeypatch, capsys) -> 
     creds(monkeypatch, {})
     assert run_check(site) == 0
     lines = capsys.readouterr().err.splitlines()
-    assert "dk staging check: credentials not checked: no credentials.yaml to read (`host provision` needs it)." in lines
+    assert "dk staging check: credentials not checked: there is no credentials.yaml to read." in lines
 
 
 def test_decrypt_failure_fails_check_without_sops_output(site, monkeypatch, capsys) -> None:
@@ -132,7 +144,111 @@ def test_a_key_dk_makes_later_is_not_a_refusal(site, monkeypatch) -> None:
     assert run_check(site) == 0
 
 
-def test_no_value_is_printed(site, monkeypatch, capsys) -> None:
+def boom_if_called(config, env):
+    raise AssertionError("credentials must not be read")
+
+
+def test_non_strict_check_does_not_read_credentials(site, monkeypatch) -> None:
+    """Host commands run `_check(strict=False)` first; they and `host create` read credentials themselves."""
+    monkeypatch.setattr(cli, "_credentials", boom_if_called)
+    render = Render(files={}, compose_file="nowhere.yml", env={})
+    assert cli._check(site, "staging", render, strict=False) == 0
+
+
+def test_a_render_diff_skips_the_credentials_rule(site, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "compare_render", lambda *a: ["changed"])
+    monkeypatch.setattr(cli, "_credentials", boom_if_called)
+    assert run_check(site) == 1
+
+
+def test_a_project_credentials_file_alone_counts(site, monkeypatch) -> None:
+    (site.deploy_envs_dir / "staging" / "credentials.yaml").unlink()
+    (site.deploy_envs_dir.parent / "credentials.yaml").write_text("encrypted: placeholder\n")
+    creds(monkeypatch, {k: "x" for k in KEYS} | {KEYS[0]: ""})
+    assert run_check(site) == 1
+
+
+@pytest.fixture
+def composed(monkeypatch):
+    real = h.load_committed
+
+    def committed(gen_dir):
+        c = real(gen_dir)
+        c.manifest["composed_secrets"] = {
+            "restic_aws": {
+                "format": "aws-credentials",
+                "from": {"access_key_id": "OTHER_ID", "secret_access_key": "OTHER_SECRET"},
+            }
+        }
+        return c
+
+    monkeypatch.setattr(h, "load_committed", committed)
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "  ", '"quoted"', ""])
+def test_composed_secret_check_and_provision_both_refuse(site, composed, monkeypatch, bad) -> None:
+    values = {k: "x" for k in KEYS} | {"OTHER_ID": bad, "OTHER_SECRET": "ok"}
+    creds(monkeypatch, values)
+    c = h.load_committed(generated_dir(site, "staging"))
+    assert h.secret_values(c, values, ["restic_aws"])[1]  # provision refuses
+    assert run_check(site) == 1
+
+
+# --- malformed YAML out of sops: the parser's message quotes the decrypted line ---------------
+
+
+class _Out:
+    returncode = 0
+    stderr = ""
+
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+
+
+def fake_sops(monkeypatch, stdout: str) -> None:
+    """The real decrypt functions over a fake `sops -d` that prints ``stdout``."""
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.decrypt_sops_yaml", REAL_DECRYPT)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.decrypt_credentials_yaml", REAL_DECRYPT_CREDENTIALS)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.ensure_sops_available", lambda: None)
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.run_cmd", lambda *a, **k: _Out(stdout))
+    monkeypatch.setattr("catalpa_tooling.sops_credentials.shutil.which", lambda name: "/usr/bin/sops")
+
+
+MALFORMED = [f"key: [{SENTINEL}\n", f"a: b: {SENTINEL}\n", f"\tkey: {SENTINEL}\n"]
+
+
+def chain_text(exc: BaseException | None) -> str:
+    out = []
+    while exc is not None:
+        out.append(f"{type(exc).__name__}: {exc}")
+        # What a traceback prints: the cause, or the context unless `from None` suppressed it.
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n".join(out)
+
+
+@pytest.mark.parametrize("text", MALFORMED)
+def test_decrypt_of_malformed_yaml_raises_fixed_text_with_no_chain(tmp_path, monkeypatch, text) -> None:
+    fake_sops(monkeypatch, text)
+    with pytest.raises(SopsOutputError) as info:
+        REAL_DECRYPT(tmp_path / "credentials.yaml")
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert SENTINEL not in chain_text(info.value)
+
+
+@pytest.mark.parametrize("text", MALFORMED)
+def test_check_with_malformed_decrypted_yaml_prints_no_value(site, monkeypatch, capsys, text) -> None:
+    from catalpa_tooling.project_credentials import credentials_for_env
+
+    fake_sops(monkeypatch, text)
+    monkeypatch.setattr(cli, "_credentials", credentials_for_env)
+    assert run_check(site) == 1
+    out, err = capsys.readouterr()
+    assert SENTINEL not in out + err
+    assert "dk staging check: credentials.yaml decrypted but is not valid YAML; run `sops -d` on it yourself" in err
+
+
+def test_no_value_is_printed_for_a_refused_secret(site, monkeypatch, capsys) -> None:
     creds(monkeypatch, {k: SENTINEL for k in KEYS} | {KEYS[0]: ""})
-    run_check(site)
-    assert SENTINEL not in capsys.readouterr().err
+    assert run_check(site) == 1
+    out, err = capsys.readouterr()
+    assert SENTINEL not in out + err

@@ -56,8 +56,10 @@ def add_render_verbs(sub: argparse._SubParsersAction) -> None:
     sub.add_parser(
         "check",
         help=(
-            "Fail if the committed render differs from a fresh one, or if plain compose would "
-            "start without a credential."
+            "Fail if the committed render differs from a fresh one, if plain compose would "
+            "start without a credential, or if credentials.yaml has a secret `host provision` "
+            "would refuse (checked only when sops is on PATH and a credentials.yaml exists; "
+            "otherwise says it was not checked)."
         ),
     )
     d = sub.add_parser(
@@ -211,22 +213,27 @@ def _check(config: ProjectConfig, env_name: str, render: Render, *, strict: bool
             rc = 1
     if strict and not diffs:
         # Only a committed render is what `host provision` reads; with a diff, rc is already 1.
-        rc = max(rc, _credentials_check(config, env_name, gen_dir))
+        cred_rc, cred_checked = _credentials_check(config, env_name, gen_dir)
+        rc = max(rc, cred_rc)
+    else:
+        cred_checked = False
     if rc == 0 and strict:
+        tail = "" if cred_checked else " credentials.yaml was not checked (see above)."
         print(
             f"{rel}: matches a fresh render; every credential is required and every declared "
-            "secret has a source.",
+            f"secret has a source.{tail}",
             file=sys.stderr,
         )
     return rc
 
 
-def _credentials_check(config: ProjectConfig, env_name: str, gen_dir: Path) -> int:
+def _credentials_check(config: ProjectConfig, env_name: str, gen_dir: Path) -> tuple[int, bool]:
     """`check` applies the rule `host provision` (and `host create`'s preflight) applies to
     credentials.yaml: the same function, so the same refusals and fix text (#375).
 
     Runs only where it can: sops on PATH and a credentials file to read. Otherwise one fixed line
-    says it was not checked, and the exit code is unchanged. Nothing but problems is printed."""
+    says it was not checked, and the exit code is unchanged. Returns (exit code, whether it ran).
+    Nothing but problems is printed."""
     import shutil
 
     from catalpa_tooling.fcos import host as h
@@ -235,20 +242,20 @@ def _credentials_check(config: ProjectConfig, env_name: str, gen_dir: Path) -> i
 
     label = f"dk {env_name} check"
     if not any(p.is_file() for p in (project_credentials_path(config), env_credentials_path(config, env_name))):
-        print(f"{label}: credentials not checked: no credentials.yaml to read (`host provision` needs it).", file=sys.stderr)
-        return 0
+        print(f"{label}: credentials not checked: there is no credentials.yaml to read.", file=sys.stderr)
+        return 0, False
     if shutil.which("sops") is None:
-        print(f"{label}: credentials not checked: sops is not installed (`host provision` needs it).", file=sys.stderr)
-        return 0
+        print(f"{label}: credentials not checked: sops is not installed, so credentials.yaml was not read.", file=sys.stderr)
+        return 0, False
     try:
         c = h.load_committed(gen_dir)
     except h.HostError:
-        return 0  # the render diff above already says what is wrong
+        return 0, False  # the render diff above already says what is wrong
     refusal, _made = _secrets_problem(config, env_name, c, label=label)
     if refusal:
         print(refusal, file=sys.stderr)
-        return 1
-    return 0
+        return 1, True
+    return 0, True
 
 
 def handle_fcos_command(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int:

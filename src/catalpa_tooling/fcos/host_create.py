@@ -464,13 +464,16 @@ def _secrets_problem(config: ProjectConfig, env_name: str, c, *, label: str) -> 
     Unreadable credentials (no sops, no key) are reported the way provision would fail."""
     from catalpa_tooling.fcos import host as h
     from catalpa_tooling.fcos.cli import _credentials
-    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError
+    from catalpa_tooling.sops_credentials import SopsCommandError, SopsNotFoundError, SopsOutputError
 
     try:
         creds = _credentials(config, env_name)
     except SopsNotFoundError:
         # Fixed text, never the exception's: sops's output must not reach a message.
         return f"{label}: sops is not installed, and `host provision` needs it to read credentials.yaml", ""
+    except SopsOutputError as exc:
+        # Fixed text, never the parser's: it quotes the decrypted line.
+        return f"{label}: credentials.yaml decrypted but is not valid YAML; run `sops -d` on it yourself to see why", ""
     except SopsCommandError as exc:
         return (
             f"{label}: sops could not decrypt credentials.yaml (exit {int(exc.returncode)}), which "
