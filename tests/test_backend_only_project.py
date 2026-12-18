@@ -405,16 +405,16 @@ def test_dispatch_defaults_cover_local_stack_commands_and_no_host_op(
 
     monkeypatch.setattr(env_handlers, "_handle_env_command", spy)
     commands = [
-        None, "compose", "manage", "ensure_volumes", "storage", "trust-caddy-cert", "docker",
-        "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+        None, "compose", "manage", "ensure_volumes", "trust-caddy-cert",
+        "storage", "docker", "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
     ]
     for command in commands:
         env_handlers.handle_env_command(argparse.Namespace(env_command=command), backend_only)
     assert {c for c, ok in seen.items() if ok} == {
-        None, "compose", "manage", "ensure_volumes", "storage", "trust-caddy-cert", "docker",
+        None, "compose", "manage", "ensure_volumes", "trust-caddy-cert",
     }
     assert {c for c, ok in seen.items() if not ok} == {
-        "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+        "storage", "docker", "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
     }
 
 
@@ -523,3 +523,18 @@ def test_bare_dk_env_needs_no_ops(
     err = capsys.readouterr().err
     assert rc == 0, err
     assert "no `ops:` section" not in err
+
+
+def test_storage_ensure_still_needs_ops(
+    backend_only_dev: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`storage ensure` attaches DigitalOcean volumes, a host op: the `bindable_volume_keys`
+    change must not make it proceed on defaults."""
+    import subprocess
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *_a, **_k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("Popen"))
+    with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
+        _run_dk(monkeypatch, backend_only_dev.repo_root, "dev", "storage", "ensure")
