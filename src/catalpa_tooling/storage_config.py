@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from catalpa_tooling.config import ProjectConfig
+from catalpa_tooling.config import ProjectConfig, ops_or_default
 
 DEFAULT_DO_VOLUME_FILESYSTEM = "ext4"
 CADDY_DATA_VOLUME_KEY = "caddy_data"
@@ -55,8 +55,8 @@ def bindable_volume_keys(config: ProjectConfig) -> frozenset[str]:
     """Compose volume keys that may appear under ``storage.volumes``."""
     return frozenset(
         {
-            config.ops.restic.data_volume,
-            config.ops.pgbackrest.data_volume,
+            ops_or_default(config).restic.data_volume,
+            ops_or_default(config).pgbackrest.data_volume,
             CADDY_DATA_VOLUME_KEY,
         }
     )

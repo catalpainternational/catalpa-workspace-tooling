@@ -383,6 +383,49 @@ def test_only_the_compose_env_command_enters_the_fallback(
     assert seen == {"compose": True, "db": False, "host": False, "wipe": False}
 
 
+def test_dispatch_defaults_cover_local_stack_commands_and_no_host_op(
+    backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins #327: a bare `dk <env>` (env_command None) and the local-stack commands get the
+    defaults; backup, restore, transfer-style, systemd and zabbix commands keep raising."""
+    import argparse
+
+    from catalpa_tooling import env_handlers
+    from catalpa_tooling.config import ops_or_default
+
+    seen: dict[object, bool] = {}
+
+    def spy(ns, config):
+        try:
+            ops_or_default(config)
+            seen[ns.env_command] = True
+        except ProjectConfigError:
+            seen[ns.env_command] = False
+        return 0
+
+    monkeypatch.setattr(env_handlers, "_handle_env_command", spy)
+    commands = [
+        None, "compose", "manage", "ensure_volumes", "storage", "trust-caddy-cert", "docker",
+        "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+    ]
+    for command in commands:
+        env_handlers.handle_env_command(argparse.Namespace(env_command=command), backend_only)
+    assert {c for c, ok in seen.items() if ok} == {
+        None, "compose", "manage", "ensure_volumes", "storage", "trust-caddy-cert", "docker",
+    }
+    assert {c for c, ok in seen.items() if not ok} == {
+        "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+    }
+
+
+def test_storage_bindable_keys_use_defaults_only_in_local_stack(
+    local_defaults, backend_only: ProjectConfig
+) -> None:
+    from catalpa_tooling.storage_config import bindable_volume_keys
+
+    assert {"django_media", "postgres_data"} <= bindable_volume_keys(backend_only)
+
+
 # --- CLI level: `dk dev compose config` on a backend-only project (the issue's three errors) ---
 
 
@@ -427,3 +470,56 @@ def test_restic_files_helpers_use_ops_defaults(
     assert [t[0] for t in restic_backup_targets("p", config=backend_only)] == [
         "django_media"
     ]
+
+
+# --- #327 follow-up: a bare `dk <env>` goes through the real argument path ---
+
+
+@pytest.fixture
+def backend_only_dev(backend_only: ProjectConfig) -> ProjectConfig:
+    root = backend_only.repo_root
+    (root / "docker" / "envs" / "dev").mkdir(parents=True)
+    (root / "docker" / "images.yaml").write_text("image_registry: ghcr.io/x/bo\n", encoding="utf-8")
+    (root / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n",
+        encoding="utf-8",
+    )
+    return backend_only
+
+
+def _run_dk(monkeypatch: pytest.MonkeyPatch, root: Path, *argv: str) -> int:
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(root)
+    monkeypatch.setattr("sys.argv", ["dk", *argv])
+    with pytest.raises(SystemExit) as exc:
+        dk_cli._main_impl()
+    return exc.value.code
+
+
+@pytest.mark.parametrize("argv", [("dev",), ("dev", "ps"), ("dev", "logs")])
+def test_bare_dk_env_needs_no_ops(
+    backend_only_dev: ProjectConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: tuple[str, ...],
+) -> None:
+    import subprocess
+
+    # Hermetic: no docker is ever started. Every subprocess is recorded and answered with success.
+    commands: list[object] = []
+
+    def fake_run(cmd, *_a, **_k):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def no_popen(*_a, **_k):
+        pytest.fail("a subprocess was started with Popen")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", no_popen)
+    rc = _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert "no `ops:` section" not in err

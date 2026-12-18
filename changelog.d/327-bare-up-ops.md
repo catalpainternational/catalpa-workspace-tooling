@@ -1,0 +1,1 @@
+- `dk <env>` (bare up) and the other local-stack commands (`ps`, `logs`, `manage`, `storage`, ...) now work on a project with no `ops:` section, using the same defaults as `dk <env> compose ...`; backup, restore, transfer, systemd and zabbix commands still require `ops:` (#327).
