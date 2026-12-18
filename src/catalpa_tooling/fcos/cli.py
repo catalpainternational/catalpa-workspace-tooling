@@ -209,6 +209,9 @@ def _check(config: ProjectConfig, env_name: str, render: Render, *, strict: bool
             for p in declared:
                 print(f"  - {p}", file=sys.stderr)
             rc = 1
+    if strict and not diffs:
+        # Only a committed render is what `host provision` reads; with a diff, rc is already 1.
+        rc = max(rc, _credentials_check(config, env_name, gen_dir))
     if rc == 0 and strict:
         print(
             f"{rel}: matches a fresh render; every credential is required and every declared "
@@ -216,6 +219,36 @@ def _check(config: ProjectConfig, env_name: str, render: Render, *, strict: bool
             file=sys.stderr,
         )
     return rc
+
+
+def _credentials_check(config: ProjectConfig, env_name: str, gen_dir: Path) -> int:
+    """`check` applies the rule `host provision` (and `host create`'s preflight) applies to
+    credentials.yaml: the same function, so the same refusals and fix text (#375).
+
+    Runs only where it can: sops on PATH and a credentials file to read. Otherwise one fixed line
+    says it was not checked, and the exit code is unchanged. Nothing but problems is printed."""
+    import shutil
+
+    from catalpa_tooling.fcos import host as h
+    from catalpa_tooling.fcos.host_create import _secrets_problem
+    from catalpa_tooling.project_credentials import env_credentials_path, project_credentials_path
+
+    label = f"dk {env_name} check"
+    if not any(p.is_file() for p in (project_credentials_path(config), env_credentials_path(config, env_name))):
+        print(f"{label}: credentials not checked: no credentials.yaml to read (`host provision` needs it).", file=sys.stderr)
+        return 0
+    if shutil.which("sops") is None:
+        print(f"{label}: credentials not checked: sops is not installed (`host provision` needs it).", file=sys.stderr)
+        return 0
+    try:
+        c = h.load_committed(gen_dir)
+    except h.HostError:
+        return 0  # the render diff above already says what is wrong
+    refusal, _made = _secrets_problem(config, env_name, c, label=label)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 1
+    return 0
 
 
 def handle_fcos_command(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int:
