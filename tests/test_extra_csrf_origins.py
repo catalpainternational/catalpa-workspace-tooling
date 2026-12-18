@@ -149,3 +149,24 @@ def test_worktree_overlay_keys_and_routes(tmp_path, isolated_tooling, monkeypatc
         "minimal-dev-bar.localdev.temp.build",
         "stats.minimal-dev-bar.localdev.temp.build",
     ]
+
+
+def test_each_host_list_caller_unchanged(minimal_project, ctx) -> None:
+    """Every caller of the extra-host list sees the same hosts as before the key moved."""
+    from catalpa_tooling.context_cli import _env_origins
+    from catalpa_tooling.dev_lan_access import localhost_alias_source_hosts
+
+    env = ctx.env_add
+    # dev_lan_access: the alias/LAN builder reads env_add; the role hosts must be in its list.
+    source = localhost_alias_source_hosts(_INFO, config=minimal_project, env_name="local", env=env)
+    assert "admin.app-dev.localdev.temp.build" in source
+    assert "stats.app-dev.localdev.temp.build" in source
+    # caddy_site_addresses: CADDY_DJANGO_SITE_HOSTS comes from the same env.
+    assert "stats.app-dev.localdev.temp.build" in _split(env["CADDY_DJANGO_SITE_HOSTS"])
+    # ``dk context``: roles come from the resolved origins; the info.yaml env block adds nothing.
+    origins = [urlparse(o).netloc for o in _env_origins(_INFO, minimal_project, "local")]
+    assert origins == [
+        "app-dev.localdev.temp.build",
+        "admin.app-dev.localdev.temp.build",
+        "stats.app-dev.localdev.temp.build",
+    ]
