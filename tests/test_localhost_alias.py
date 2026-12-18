@@ -141,6 +141,10 @@ def test_domain_env(minimal_config: ProjectConfig) -> None:
         "DOMAIN": "https://ambulancia-dev.localhost, https://admin.ambulancia-dev.localhost",
         "BERO_EXTRA_ALLOWED_HOSTS": "ambulancia-dev.localhost, admin.ambulancia-dev.localhost",
         "BERO_EXTRA_ORIGINS": "https://ambulancia-dev.localhost, https://admin.ambulancia-dev.localhost",
+        "DJANGO_EXTRA_ALLOWED_HOSTS": "ambulancia-dev.localhost, admin.ambulancia-dev.localhost",
+        "DJANGO_EXTRA_CSRF_ORIGINS": (
+            "https://ambulancia-dev.localhost, https://admin.ambulancia-dev.localhost"
+        ),
     }
 
 
@@ -254,7 +258,14 @@ def test_context_caddy_addresses_and_extra_origins(minimal_project) -> None:
         "admin.app-dev.localdev.temp.build",
         "admin.app-dev.localhost",
     ]
-    assert env["DJANGO_EXTRA_ORIGINS"] == "admin.app-dev.localdev.temp.build"
+    assert "DJANGO_EXTRA_ORIGINS" not in env
+    assert env["DK_PROXY_EXTRA_HOSTS"] == "admin.app-dev.localdev.temp.build"
+    assert env["DJANGO_EXTRA_CSRF_ORIGINS"].split(", ") == [
+        "https://admin.app-dev.localdev.temp.build",
+        "https://app-dev.localhost",
+        "https://admin.app-dev.localhost",
+    ]
+    assert env["DJANGO_EXTRA_ALLOWED_HOSTS"] == env["BERO_EXTRA_ALLOWED_HOSTS"]
     assert env["BERO_EXTRA_ALLOWED_HOSTS"].split(", ") == [
         "admin.app-dev.localdev.temp.build",
         "app-dev.localhost",

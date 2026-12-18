@@ -169,9 +169,20 @@ def test_local_proxy_uses_http_addresses() -> None:
     allowed = env["BERO_EXTRA_ALLOWED_HOSTS"]
     assert "admin.ncd-dev.localdev.temp.build" in allowed
     assert "stats.ncd-dev.localdev.temp.build" in allowed
-    django_extra = env["DJANGO_EXTRA_ORIGINS"]
-    assert "admin.ncd-dev.localdev.temp.build" in django_extra
-    assert "stats.ncd-dev.localdev.temp.build" in django_extra
+    assert env["DJANGO_EXTRA_ALLOWED_HOSTS"].split(", ") == [
+        "admin.ncd-dev.localdev.temp.build",
+        "stats.ncd-dev.localdev.temp.build",
+    ]
+    assert env["DJANGO_EXTRA_CSRF_ORIGINS"].split(", ") == [
+        "https://admin.ncd-dev.localdev.temp.build",
+        "https://stats.ncd-dev.localdev.temp.build",
+    ]
+    assert env["DK_PROXY_EXTRA_HOSTS"].split(", ") == [
+        "admin.ncd-dev.localdev.temp.build",
+        "stats.ncd-dev.localdev.temp.build",
+    ]
+    # Never a side effect any more: a consumer reading it as CSRF origins would crash on bare hosts.
+    assert "DJANGO_EXTRA_ORIGINS" not in env
     assert env["CADDY_DJANGO_SITE_HOSTS"] == (
         "admin.ncd-dev.localdev.temp.build stats.ncd-dev.localdev.temp.build"
     )

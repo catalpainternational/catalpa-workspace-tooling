@@ -490,7 +490,9 @@ def load_managed_deploy_context(
         merge_keys = (
             "BERO_EXTRA_ALLOWED_HOSTS",
             "BERO_EXTRA_ORIGINS",
-            "DJANGO_EXTRA_ORIGINS",
+            "DJANGO_EXTRA_ALLOWED_HOSTS",
+            "DJANGO_EXTRA_CSRF_ORIGINS",
+            "DK_PROXY_EXTRA_HOSTS",
             "DOMAIN",
             "VITE_EXTRA_ALLOWED_HOSTS",
         )
