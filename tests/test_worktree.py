@@ -220,7 +220,8 @@ def test_load_managed_deploy_applies_overlay(
     assert ctx.info["env"]["compose_project_name"] == overlay.compose_project_name
     assert ctx.env_add["COMPOSE_PROJECT_NAME"] == overlay.compose_project_name
     assert ctx.env_add["BERO_ORIGIN"] == overlay.site_origin
-    assert ctx.env_add["DJANGO_EXTRA_ORIGINS"] == (
+    assert "DJANGO_EXTRA_ORIGINS" not in ctx.env_add
+    assert ctx.env_add["DJANGO_EXTRA_CSRF_ORIGINS"] == (
         "https://admin.minimal-dev-bar.localdev.temp.build, "
         "https://stats.minimal-dev-bar.localdev.temp.build"
     )
@@ -2675,7 +2676,9 @@ def test_multi_origin_overlay_maps_every_origin(tmp_path: Path, isolated_tooling
             "third-dev-demo.localdev.temp.build",
         )
     )
-    extra = env_add["DJANGO_EXTRA_ORIGINS"].split(", ")
+    assert env_add["DK_PROXY_EXTRA_HOSTS"] == env_add["DJANGO_EXTRA_CSRF_ORIGINS"]
+    assert "DJANGO_EXTRA_ORIGINS" not in env_add
+    extra = env_add["DJANGO_EXTRA_CSRF_ORIGINS"].split(", ")
     assert extra == [
         "https://other-dev-demo.localdev.temp.build",
         "https://third-dev-demo.localdev.temp.build",
@@ -2749,7 +2752,11 @@ def test_single_origin_overlay_output_unchanged(tmp_path: Path, isolated_tooling
         "CADDY_METABASE_SITE_ADDRESS": "http://stats.minimal-dev-foo.localdev.temp.build",
         "BERO_EXTRA_ALLOWED_HOSTS": "admin.minimal-dev-foo.localdev.temp.build,"
         " stats.minimal-dev-foo.localdev.temp.build",
-        "DJANGO_EXTRA_ORIGINS": "https://admin.minimal-dev-foo.localdev.temp.build,"
+        "DJANGO_EXTRA_ALLOWED_HOSTS": "admin.minimal-dev-foo.localdev.temp.build,"
+        " stats.minimal-dev-foo.localdev.temp.build",
+        "DJANGO_EXTRA_CSRF_ORIGINS": "https://admin.minimal-dev-foo.localdev.temp.build,"
+        " https://stats.minimal-dev-foo.localdev.temp.build",
+        "DK_PROXY_EXTRA_HOSTS": "https://admin.minimal-dev-foo.localdev.temp.build,"
         " https://stats.minimal-dev-foo.localdev.temp.build",
     }
 

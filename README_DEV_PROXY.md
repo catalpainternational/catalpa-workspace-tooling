@@ -97,17 +97,33 @@ How it works, and its limits:
   prefix carries the project and env and so cannot collide with another stack's. A host on another
   domain, an IP or a single label gets none. If two hosts of one stack map to the same alias, the first
   wins. The hosts are the resolved origins (worktree origins included) plus `DJANGO_ORIGIN` /
-  `DJANGO_EXTRA_ORIGINS`; routes, env, Caddy lists and the printout all use that one list.
+  `DK_PROXY_EXTRA_HOSTS` / `DJANGO_EXTRA_ORIGINS`; routes, env, Caddy lists and the printout all use that one list.
 - Unlike the LAN routes, the alias route does **not** rewrite `Host`: the stack sees
   `myapp-dev.localhost` as its Host, so a redirect or link Django builds from the request stays on a name
   the pane allows (whether a consumer builds from `Host` or `X-Forwarded-Host` is consumer-dependent;
   bero sets `USE_X_FORWARDED_HOST = True`). To make that work, `dk` appends the alias to the stack's own
   Caddy site lists (`CADDY_SITE_ADDRESS`, `CADDY_DJANGO_SITE_ADDRESS`, `CADDY_METABASE_SITE_ADDRESS`,
   `CADDY_DJANGO_SITE_HOSTS`, including values pinned in `info.yaml`) and to the settings that gate Host
-  and Origin: `DOMAIN` (`https://` origins), and for bero `BERO_EXTRA_ALLOWED_HOSTS` (bare hosts, bero's
-  `ALLOWED_HOSTS`) and `BERO_EXTRA_ORIGINS` (`https://` origins, bero's CSRF and CORS origins; the browser
-  sends `Origin: https://…localhost` on a POST). The alias is never put in `DJANGO_EXTRA_ORIGINS`,
-  because the proxy would register that as a base route.
+  and Origin: `DOMAIN` (`https://` origins), plus the generic `DJANGO_EXTRA_ALLOWED_HOSTS` (bare hosts)
+  and `DJANGO_EXTRA_CSRF_ORIGINS` (`https://` origins; CSRF and CORS, the browser sends
+  `Origin: https://…localhost` on a POST), and their `BERO_*` twins `BERO_EXTRA_ALLOWED_HOSTS` and
+  `BERO_EXTRA_ORIGINS` for consumers still on the old names. The alias is never put in a proxy-routing
+  key (`DK_PROXY_EXTRA_HOSTS`), because the proxy would register that as a base route.
+
+### Extra-host keys (#383)
+
+| Key | Holds | Written by `dk` | Read by |
+| --- | --- | --- | --- |
+| `DJANGO_EXTRA_ALLOWED_HOSTS` | bare hostnames | role hosts, LAN, alias, worktree overlay | the consumer (`ALLOWED_HOSTS`) |
+| `DJANGO_EXTRA_CSRF_ORIGINS` | origins with scheme | same sites | the consumer (CSRF and CORS origins) |
+| `DK_PROXY_EXTRA_HOSTS` | hosts or origins | role hosts, LAN, worktree overlay | `dk` only: proxy routes, Caddy host lists, `dk context` |
+| `DJANGO_EXTRA_ORIGINS` | hosts or origins | **never** | `dk` only, and only when `info.yaml` pins it (routes it like `DK_PROXY_EXTRA_HOSTS`) |
+| `BERO_EXTRA_ALLOWED_HOSTS`, `BERO_EXTRA_ORIGINS` | as the `DJANGO_*` twins | alongside them | consumers not yet moved |
+
+`DJANGO_EXTRA_ORIGINS` used to be written with bare role hostnames, which a consumer reading it as CSRF
+origins rejects at startup (`4_0.E001`, `corsheaders.E013`). Consumers read the two `DJANGO_EXTRA_*` names
+above. The `BERO_*` names are the dual-read window and go in a later release (#383). The name
+`DJANGO_EXTRA_CSRF_ORIGINS` is still open for review.
 - Still canonical: `SITE_ORIGIN`, `BERO_ORIGIN`, `WAGTAILADMIN_BASE_URL` and anything built from them:
   absolute links in API payloads and e-mails, Wagtail admin links, and (in bero) `LOGIN_REDIRECT_URL` /
   `LOGOUT_REDIRECT_URL`, so after a login on the alias bero redirects to the canonical name, which the

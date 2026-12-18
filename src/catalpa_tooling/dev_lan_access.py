@@ -9,7 +9,13 @@ import sys
 from typing import TYPE_CHECKING, Any, TextIO
 from urllib.parse import urlparse
 
-from catalpa_tooling.site_origin import hostnames_from_origins, parse_site_origins_from_info
+from catalpa_tooling.site_origin import (
+    EXTRA_ALLOWED_HOSTS_KEY,
+    EXTRA_CSRF_ORIGINS_KEY,
+    PROXY_EXTRA_HOSTS_KEY,
+    hostnames_from_origins,
+    parse_site_origins_from_info,
+)
 
 if TYPE_CHECKING:
     from catalpa_tooling.config import ProjectConfig
@@ -298,9 +304,15 @@ _CADDY_ALIAS_KEYS = (
     "CADDY_DJANGO_SITE_HOSTS",
 )
 # Consumer settings that gate Host and CSRF/CORS origin (bero: ALLOWED_HOSTS, CSRF_TRUSTED_ORIGINS);
-# ``DOMAIN`` is read by other consumers. Never ``DJANGO_EXTRA_ORIGINS``: the proxy turns that into
-# a base route.
-_ALIAS_ENV_LIST_KEYS = ("DOMAIN", "BERO_EXTRA_ALLOWED_HOSTS", "BERO_EXTRA_ORIGINS")
+# ``DOMAIN`` is read by other consumers. Never ``DK_PROXY_EXTRA_HOSTS`` / ``DJANGO_EXTRA_ORIGINS``:
+# the proxy turns those into base routes.
+_ALIAS_ENV_LIST_KEYS = (
+    "DOMAIN",
+    "BERO_EXTRA_ALLOWED_HOSTS",
+    "BERO_EXTRA_ORIGINS",
+    EXTRA_ALLOWED_HOSTS_KEY,
+    EXTRA_CSRF_ORIGINS_KEY,
+)
 
 
 def localhost_alias_enabled(info: dict[str, Any]) -> bool:
@@ -416,6 +428,8 @@ def build_localhost_alias_env(
         "DOMAIN": ", ".join(urls),
         "BERO_EXTRA_ALLOWED_HOSTS": ", ".join(hosts),
         "BERO_EXTRA_ORIGINS": ", ".join(urls),
+        EXTRA_ALLOWED_HOSTS_KEY: ", ".join(hosts),
+        EXTRA_CSRF_ORIGINS_KEY: ", ".join(urls),
     }
 
 
@@ -443,7 +457,7 @@ def apply_localhost_alias_caddy_addresses(
 
     Only hosts in the alias list (the ones that get a proxy route) are extended. Works on whatever
     the keys hold at this point, so an address pinned in ``info.yaml`` gets its alias too. Does not
-    touch ``DJANGO_EXTRA_ORIGINS``.
+    touch ``DK_PROXY_EXTRA_HOSTS`` / ``DJANGO_EXTRA_ORIGINS``.
     """
     if not localhost_alias_enabled(info):
         return
@@ -538,7 +552,9 @@ def build_dev_lan_env(
     return {
         "BERO_EXTRA_ALLOWED_HOSTS": ",".join(hosts),
         "BERO_EXTRA_ORIGINS": ",".join(origins),
-        "DJANGO_EXTRA_ORIGINS": ",".join(origins),
+        EXTRA_ALLOWED_HOSTS_KEY: ",".join(hosts),
+        EXTRA_CSRF_ORIGINS_KEY: ",".join(origins),
+        PROXY_EXTRA_HOSTS_KEY: ",".join(origins),
     }
 
 

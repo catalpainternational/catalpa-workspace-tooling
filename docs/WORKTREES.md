@@ -58,7 +58,7 @@ Slug sanitization: hyphens become underscores in the directory and compose proje
 When `.catalpa-worktree.yaml` is present and you run `dk <base_env>` (default `base_env: dev`):
 
 - Remaps `COMPOSE_PROJECT_NAME` → `{compose_project_default}_dev_{slug}`
-- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`. An env with several `site_origin` entries gets one worktree origin per entry: `-{slug}` goes after the first label (`getbero-site-dev.X` → `getbero-site-dev-{slug}.X`). `CADDY_SITE_ADDRESS`, `DOMAIN`, `DJANGO_EXTRA_ORIGINS`, the proxy routes and `dk context` carry all of them; `admin.`/`stats.` role hosts hang off the first only. A project that maps hostnames to its own records (Wagtail `Site`s) must do that mapping itself (#133)
+- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`. An env with several `site_origin` entries gets one worktree origin per entry: `-{slug}` goes after the first label (`getbero-site-dev.X` → `getbero-site-dev-{slug}.X`). `CADDY_SITE_ADDRESS`, `DOMAIN`, `DJANGO_EXTRA_CSRF_ORIGINS` / `DJANGO_EXTRA_ALLOWED_HOSTS` (and their `BERO_*` twins), `DK_PROXY_EXTRA_HOSTS`, the proxy routes and `dk context` carry all of them; `admin.`/`stats.` role hosts hang off the first only. A project that maps hostnames to its own records (Wagtail `Site`s) must do that mapping itself (#133)
 
 `create` cuts a new branch from **`origin/<base branch>`, fetched first**. `--base-branch`
 defaults to the main checkout's current branch. A local branch's configured upstream is used

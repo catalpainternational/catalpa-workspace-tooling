@@ -30,6 +30,9 @@ from typing import TYPE_CHECKING
 
 from catalpa_tooling.site_origin import (
     derive_site_origin,
+    EXTRA_ALLOWED_HOSTS_KEY,
+    EXTRA_CSRF_ORIGINS_KEY,
+    PROXY_EXTRA_HOSTS_KEY,
     django_site_hosts_from_env,
     format_caddy_site_hosts,
     hostnames_from_origins,
@@ -73,16 +76,20 @@ def _apply_local_proxy(
     }
     roles = local_proxy_role_names(info)
     extra_allowed: list[str] = []
+    extra_origins: list[str] = []
     for role in roles:
         role_origin = _role_origin(config, env_name, site_origin, role)
         role_host = hostnames_from_origins([role_origin])[0]
         extra_allowed.append(role_host)
+        extra_origins.append(role_origin)
         for env_key, caddy_key in role_env_keys.get(role, ()):
             env_add.setdefault(env_key, role_origin)
             env_add.setdefault(caddy_key, f"http://{role_host}")
     if extra_allowed:
         env_add.setdefault("BERO_EXTRA_ALLOWED_HOSTS", ", ".join(extra_allowed))
-        env_add.setdefault("DJANGO_EXTRA_ORIGINS", ", ".join(extra_allowed))
+        env_add.setdefault(EXTRA_ALLOWED_HOSTS_KEY, ", ".join(extra_allowed))
+        env_add.setdefault(EXTRA_CSRF_ORIGINS_KEY, ", ".join(extra_origins))
+        env_add.setdefault(PROXY_EXTRA_HOSTS_KEY, ", ".join(extra_allowed))
     env_add.setdefault("VITE_BEHIND_PROXY", "true")
     if "stats" in roles:
         env_add.setdefault(

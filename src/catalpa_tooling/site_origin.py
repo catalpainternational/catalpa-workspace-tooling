@@ -85,9 +85,22 @@ def hostname_from_host_spec(spec: str) -> str:
     return parsed.netloc or parsed.path.split("/")[0]
 
 
+# Generic names a consumer reads (#383). Always written with scheme / bare host as named. The
+# ``BERO_*`` twins are the dual-read window and are written alongside until they are dropped.
+EXTRA_CSRF_ORIGINS_KEY = "DJANGO_EXTRA_CSRF_ORIGINS"  # https://... origins (CSRF + CORS)
+EXTRA_ALLOWED_HOSTS_KEY = "DJANGO_EXTRA_ALLOWED_HOSTS"  # bare hostnames (ALLOWED_HOSTS)
+# Tooling-internal: extra hosts the dev proxy routes and Caddy serves. Not a consumer setting.
+PROXY_EXTRA_HOSTS_KEY = "DK_PROXY_EXTRA_HOSTS"
+
+
 def django_site_hosts_from_env(env: dict[str, str]) -> list[str]:
-    """Deduplicated hosts from ``DJANGO_ORIGIN`` and ``DJANGO_EXTRA_ORIGINS``."""
+    """Deduplicated hosts from ``DJANGO_ORIGIN``, ``DK_PROXY_EXTRA_HOSTS`` and ``DJANGO_EXTRA_ORIGINS``.
+
+    ``DJANGO_EXTRA_ORIGINS`` is only read here (proxy routes, Caddy hosts); the tooling no longer
+    writes it, but a value an ``info.yaml`` declares still routes.
+    """
     specs = split_env_host_tokens(env.get("DJANGO_ORIGIN"))
+    specs.extend(split_env_host_tokens(env.get(PROXY_EXTRA_HOSTS_KEY)))
     specs.extend(split_env_host_tokens(env.get("DJANGO_EXTRA_ORIGINS")))
     seen: set[str] = set()
     hosts: list[str] = []

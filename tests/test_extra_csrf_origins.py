@@ -1,0 +1,151 @@
+"""#383: one generic key for extra CSRF/CORS origins; ``DJANGO_EXTRA_ORIGINS`` stays out of it.
+
+Stack under test: ``local_proxy.roles: [admin, stats]``, LAN access on, the ``.localhost`` alias
+on, plus the same stack inside a worktree overlay. The *route* tests pin what the proxy routes
+and Caddy serves; they held before this change and must keep holding. The *key* tests pin the
+env a consumer reads.
+"""
+
+from __future__ import annotations
+
+from urllib.parse import urlparse
+
+import pytest
+import yaml
+
+from catalpa_tooling.local_proxy import local_proxy_routes
+from catalpa_tooling.managed_deploy_env import load_managed_deploy_context
+
+_INFO = {
+    "name": "local",
+    "credentials_decrypt_optional": True,
+    "site_origin": "https://app-dev.localdev.temp.build",
+    "local_proxy": {"roles": ["admin", "stats"], "lan_access": True, "localhost_alias": True},
+}
+
+# Resolved before the change (checked against origin/main): every host the proxy routes.
+_EXPECTED_ROUTE_HOSTS = [
+    "app-dev.localdev.temp.build",
+    "admin.app-dev.localdev.temp.build",
+    "stats.app-dev.localdev.temp.build",
+    "app-dev.192-168-1-42.lan.localdev.temp.build",
+    "admin.app-dev.192-168-1-42.lan.localdev.temp.build",
+    "stats.app-dev.192-168-1-42.lan.localdev.temp.build",
+    "app-dev.localhost",
+    "admin.app-dev.localhost",
+    "stats.app-dev.localhost",
+]
+
+
+def _split(value: str) -> list[str]:
+    return [p for p in value.replace(",", " ").split() if p]
+
+
+@pytest.fixture
+def ctx(minimal_project, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "catalpa_tooling.dev_lan_access.detect_dev_lan_ipv4", lambda: ["192.168.1.42"]
+    )
+    monkeypatch.setattr("catalpa_tooling.local_proxy.detect_dev_lan_ipv4", lambda: ["192.168.1.42"])
+    env_dir = minimal_project.deploy_envs_dir / "local"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    (env_dir / "info.yaml").write_text(yaml.safe_dump(_INFO), encoding="utf-8")
+    loaded = load_managed_deploy_context(minimal_project, "local")
+    assert loaded is not None
+    return loaded
+
+
+def test_routes_unchanged(minimal_project, ctx) -> None:
+    routes = local_proxy_routes(_INFO, minimal_project, "local", "c", env_add=ctx.env_add)
+    assert sorted(r.host for r in routes) == sorted(_EXPECTED_ROUTE_HOSTS)
+    # Same list without the resolved env (what ``dk proxy`` sees from info.yaml alone).
+    bare = local_proxy_routes(_INFO, minimal_project, "local", "c")
+    assert {r.host for r in bare} <= set(_EXPECTED_ROUTE_HOSTS)
+
+
+def test_caddy_hosts_unchanged(ctx) -> None:
+    hosts = _split(ctx.env_add["CADDY_DJANGO_SITE_HOSTS"])
+    assert "stats.app-dev.localdev.temp.build" in hosts
+    assert "admin.app-dev.localdev.temp.build" in hosts
+    assert "admin.app-dev.localhost" in hosts
+
+
+def test_old_list_keys_keep_their_values(ctx) -> None:
+    env = ctx.env_add
+    assert _split(env["BERO_EXTRA_ALLOWED_HOSTS"]) == [
+        "admin.app-dev.localdev.temp.build",
+        "stats.app-dev.localdev.temp.build",
+        "app-dev.localhost",
+        "admin.app-dev.localhost",
+        "stats.app-dev.localhost",
+    ]
+    assert _split(env["BERO_EXTRA_ORIGINS"]) == [
+        "https://app-dev.localhost",
+        "https://admin.app-dev.localhost",
+        "https://stats.app-dev.localhost",
+    ]
+
+
+def test_new_csrf_key_holds_only_schemed_origins(ctx) -> None:
+    origins = _split(ctx.env_add["DJANGO_EXTRA_CSRF_ORIGINS"])
+    assert origins
+    for origin in origins:
+        parsed = urlparse(origin)
+        assert parsed.scheme in ("http", "https"), origin
+        assert parsed.netloc and not parsed.path, origin
+    assert "https://stats.app-dev.localdev.temp.build" in origins
+    assert "https://stats.app-dev.localhost" in origins
+    # BERO_EXTRA_ORIGINS' alias origins are all in the new key.
+    assert set(_split(ctx.env_add["BERO_EXTRA_ORIGINS"])) <= set(origins)
+
+
+def test_extra_allowed_hosts_mirrors_bero_twin(ctx) -> None:
+    env = ctx.env_add
+    assert _split(env["DJANGO_EXTRA_ALLOWED_HOSTS"]) == _split(env["BERO_EXTRA_ALLOWED_HOSTS"])
+    assert all("://" not in h for h in _split(env["DJANGO_EXTRA_ALLOWED_HOSTS"]))
+
+
+def test_django_extra_origins_is_not_written(ctx) -> None:
+    assert "DJANGO_EXTRA_ORIGINS" not in ctx.env_add
+
+
+def test_declared_django_extra_origins_still_routes(minimal_project) -> None:
+    """A consumer that pins the key in info.yaml for proxy routing keeps that behaviour."""
+    info = {
+        "site_origin": "https://app-dev.localdev.temp.build",
+        "local_proxy": {},
+        "env": {"DJANGO_EXTRA_ORIGINS": "api.app-dev.localdev.temp.build"},
+    }
+    routes = local_proxy_routes(info, minimal_project, "local", "c")
+    assert "api.app-dev.localdev.temp.build" in {r.host for r in routes}
+
+
+def test_worktree_overlay_keys_and_routes(tmp_path, isolated_tooling, monkeypatch) -> None:
+    from catalpa_tooling.config import load_project_config
+    from catalpa_tooling.worktree_overlay import build_worktree_overlay, write_worktree_overlay
+    from tests.helpers import write_dev_env, write_minimal_tooling_tree
+
+    write_minimal_tooling_tree(tmp_path)
+    write_dev_env(tmp_path)
+    config = load_project_config(tmp_path)
+    write_worktree_overlay(tmp_path, build_worktree_overlay(config, slug="bar", parent_repo_root=tmp_path))
+    monkeypatch.setattr(
+        "catalpa_tooling.ssh_known_hosts.ensure_ssh_known_host_for_docker_host",
+        lambda *a, **k: 0,
+    )
+    loaded = load_managed_deploy_context(config, "dev")
+    assert loaded is not None
+    env = loaded.env_add
+    assert "DJANGO_EXTRA_ORIGINS" not in env
+    origins = _split(env["DJANGO_EXTRA_CSRF_ORIGINS"])
+    assert origins == [
+        "https://admin.minimal-dev-bar.localdev.temp.build",
+        "https://stats.minimal-dev-bar.localdev.temp.build",
+    ]
+    assert _split(env["DJANGO_EXTRA_ALLOWED_HOSTS"]) == _split(env["BERO_EXTRA_ALLOWED_HOSTS"])
+    routes = local_proxy_routes(loaded.info, config, "dev", env["COMPOSE_PROJECT_NAME"], env_add=env)
+    assert sorted(r.host for r in routes) == [
+        "admin.minimal-dev-bar.localdev.temp.build",
+        "minimal-dev-bar.localdev.temp.build",
+        "stats.minimal-dev-bar.localdev.temp.build",
+    ]

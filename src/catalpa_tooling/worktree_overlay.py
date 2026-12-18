@@ -14,6 +14,9 @@ import yaml
 from catalpa_tooling.config import ProjectConfig
 from catalpa_tooling.restic_files import _sanitize_dk_env_for_compose_project_suffix
 from catalpa_tooling.site_origin import (
+    EXTRA_ALLOWED_HOSTS_KEY,
+    EXTRA_CSRF_ORIGINS_KEY,
+    PROXY_EXTRA_HOSTS_KEY,
     hostnames_from_origins,
     normalize_site_origin_entry,
     parse_site_origins_from_info,
@@ -402,7 +405,9 @@ def force_worktree_origin_env(
     extra_hosts = [hostnames_from_origins([o])[0] for o in origins[1:]]
     if extra_hosts:
         env_add["BERO_EXTRA_ALLOWED_HOSTS"] = ", ".join(extra_hosts)
-        env_add["DJANGO_EXTRA_ORIGINS"] = ", ".join(origins[1:])
+        env_add[EXTRA_ALLOWED_HOSTS_KEY] = ", ".join(extra_hosts)
+        env_add[EXTRA_CSRF_ORIGINS_KEY] = ", ".join(origins[1:])
+        env_add[PROXY_EXTRA_HOSTS_KEY] = ", ".join(origins[1:])
 
 
 def worktree_env_mismatch(
