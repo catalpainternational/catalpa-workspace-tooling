@@ -216,9 +216,9 @@ def test_tests_frontend_fails_naming_the_key(
 def test_tests_smoke_fails_naming_the_key(backend_only: ProjectConfig) -> None:
     from catalpa_tooling import smoke_cli
 
-    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests ci"):
+    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests guest"):
         smoke_cli._run_pytest_smoke(backend_only, fe_url="http://x", extra_pytest=[])
-    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests ci"):
+    with pytest.raises(ProjectConfigError, match=r"paths\.frontend.*dk tests guest"):
         smoke_cli._run_frontend_build(backend_only)
 
 

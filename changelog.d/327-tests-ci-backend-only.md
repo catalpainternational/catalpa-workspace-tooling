@@ -1,0 +1,1 @@
+- `dk tests ci` passes for a project with no `paths.frontend`: it skips the frontend type-check/build with one stderr line and its exit code comes from the other steps; `tests guest` and `tests functional` still require `paths.frontend` (#327).

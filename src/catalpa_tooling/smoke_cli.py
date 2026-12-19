@@ -1036,8 +1036,8 @@ def run_smoke(
     """Run CI gate or Playwright checks. Returns process exit code.
 
     CI gate (default): lean ``db`` + web up, empty-DB migrate on ephemeral
-    ``{dbname}_smoke_empty``, ``makemigrations --check``, frontend type-check/build.
-    No local_proxy, HTTP wait, or Playwright.
+    ``{dbname}_smoke_empty``, ``makemigrations --check``, frontend type-check/build (skipped, with one stderr line, when
+    ``paths.frontend`` is not set). No local_proxy, HTTP wait, or Playwright.
 
     Guest (``guest=True``): full stack + proxy; wait for HTTP; guest pytest.
 
@@ -1124,7 +1124,14 @@ def run_smoke(
             print(f"{p}: makemigrations --check failed", file=sys.stderr)
             return 1
 
-        if _run_frontend_build(config, compose_file=compose_file, env_add=env_add) != 0:
+        if not config.has_frontend:
+            # A backend-only project has no frontend to type-check or build (#327); `tests guest`
+            # and `tests functional` still refuse, since Playwright needs one.
+            print(
+                f"{p}: frontend type-check/build skipped: `paths.frontend` is not set in tooling.yaml",
+                file=sys.stderr,
+            )
+        elif _run_frontend_build(config, compose_file=compose_file, env_add=env_add) != 0:
             print(f"{p}: frontend production build failed", file=sys.stderr)
             return 1
 
