@@ -10,7 +10,7 @@ Project-health and Playwright checks for Django + Docker Compose stacks. Tooling
 
 | Command | Role |
 |---------|------|
-| `uv run tests ci` | CI gate: lean **db-only** up, **empty migrate** (ephemeral DB via `compose run`), makemigrations check, frontend type-check/build. **No Playwright.** |
+| `uv run tests ci` | CI gate: lean **db-only** up, **empty migrate** (ephemeral DB via `compose run`), makemigrations check, frontend type-check/build (skipped when `paths.frontend` is not set). **No Playwright.** |
 | `uv run tests guest` | Guest Playwright against a **full** stack + local_proxy (skips CI gate) |
 | `uv run tests functional` | Skip gate; Playwright against an **existing** DB / running stack (`-m elearning` by default) |
 | `uv run tests functional headed` | Same, visible browser with default slow-mo (250 ms) |
@@ -36,7 +36,7 @@ Ordered pipeline (implemented in `smoke_cli.run_smoke`):
 3. Wait for Postgres (`pg_isready`)
 4. **Empty migrate** on ephemeral `{dbname}_smoke_empty` via `docker compose run --rm --no-deps <web> ./manage.py …` (sets `DJANGO_DB` / `POSTGRES_DB`), then `manage check`, then drop — **never touches the primary DB**. Consumers must use `DJANGO_DB` for `DATABASES['default']['NAME']` (not `DJANGO_DB_NAME`).
 5. `makemigrations --check --dry-run` (same `compose run --no-deps`)
-6. **Frontend type-check + production build, once per `paths.frontend` entry** — prefer `docker compose run --no-deps node pnpm run …` when a `node` service exists (image `node_modules`); otherwise host package manager. The `node` service builds the **primary** frontend only (its service name is fixed and wired to one directory), so any further frontend runs on the host. Package manager is resolved per directory. Stops at the first frontend that fails.
+6. **Frontend type-check + production build, once per `paths.frontend` entry** — prefer `docker compose run --no-deps node pnpm run …` when a `node` service exists (image `node_modules`); otherwise host package manager. The `node` service builds the **primary** frontend only (its service name is fixed and wired to one directory), so any further frontend runs on the host. Package manager is resolved per directory. Stops at the first frontend that fails. A project with no `paths.frontend` skips this step with one stderr line (`frontend type-check/build skipped: ...`), and the gate's exit code comes from the steps before it; `tests guest` and `tests functional` still require `paths.frontend`.
 
 ### Guest (`tests guest`)
 
