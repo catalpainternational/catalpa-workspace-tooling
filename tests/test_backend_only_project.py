@@ -45,6 +45,47 @@ def local_defaults():
         yield
 
 
+@pytest.fixture(autouse=True)
+def no_host_effects(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Nothing in this module may touch the host (#327).
+
+    `dk dev` on a developer machine talks to the shared local proxy's admin API
+    (127.0.0.1:2019) and to Docker. A run that reached them once registered a stray route on a
+    real proxy, and on CI it failed because no proxy was there. So: the proxy sync is replaced,
+    every socket connect fails the test, and `subprocess.run` is a recorder that answers success
+    and fails the test on anything that would start a long-lived container or leave the machine
+    (`docker run -d|exec|start|restart|create`, `doctl`, `ssh`; a one-shot `docker run --rm` is
+    only recorded). Returns the recorded argv lists.
+    """
+    import socket
+    import subprocess
+
+    from catalpa_tooling import env_handlers
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, *_a, **_k):
+        argv = [str(c) for c in cmd] if not isinstance(cmd, str) else [cmd]
+        ran.append(argv)
+        verb = argv[1] if argv[0] == "docker" and len(argv) > 1 else ""
+        detached_run = verb == "run" and bool({"-d", "--detach"} & set(argv))
+        if argv[0] in {"doctl", "ssh"} or detached_run or verb in {"exec", "start", "restart", "create"}:
+            pytest.fail(f"host command attempted in a test: {argv}")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def no_connect(*args, **_k):
+        pytest.fail(f"network connect attempted in a test: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **_k: pytest.fail(f"Popen: {a!r}"))
+    monkeypatch.setattr(socket.socket, "connect", no_connect)
+    monkeypatch.setattr(socket, "create_connection", no_connect)
+    monkeypatch.setattr(
+        env_handlers, "sync_local_proxy_for_compose_action", lambda *_a, **_k: 0
+    )
+    return ran
+
+
 @pytest.fixture
 def backend_only(tmp_path: Path) -> ProjectConfig:
     (tmp_path / "pyproject.toml").write_text('name = "bo"\n', encoding="utf-8")
@@ -359,15 +400,17 @@ def test_the_fallback_is_scoped_to_the_compose_command(backend_only: ProjectConf
         ops_or_default(backend_only)
 
 
-def test_only_the_compose_env_command_enters_the_fallback(
+def test_dispatch_defaults_cover_local_stack_commands_and_no_host_op(
     backend_only: ProjectConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pins #327: a bare `dk <env>` (env_command None) and the local-stack commands get the
+    defaults; backup, restore, transfer-style, systemd and zabbix commands keep raising."""
     import argparse
 
     from catalpa_tooling import env_handlers
     from catalpa_tooling.config import ops_or_default
 
-    seen: dict[str, object] = {}
+    seen: dict[object, bool] = {}
 
     def spy(ns, config):
         try:
@@ -378,9 +421,18 @@ def test_only_the_compose_env_command_enters_the_fallback(
         return 0
 
     monkeypatch.setattr(env_handlers, "_handle_env_command", spy)
-    for command in ("compose", "db", "host", "wipe"):
+    commands = [
+        None, "compose", "manage", "ensure_volumes", "trust-caddy-cert",
+        "storage", "docker", "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+    ]
+    for command in commands:
         env_handlers.handle_env_command(argparse.Namespace(env_command=command), backend_only)
-    assert seen == {"compose": True, "db": False, "host": False, "wipe": False}
+    assert {c for c, ok in seen.items() if ok} == {
+        None, "compose", "manage", "ensure_volumes", "trust-caddy-cert",
+    }
+    assert {c for c, ok in seen.items() if not ok} == {
+        "storage", "docker", "restore", "db", "bkp_db", "files", "bkp_files", "zabbix", "dc-backup", "host", "wipe", "pull_media",
+    }
 
 
 # --- CLI level: `dk dev compose config` on a backend-only project (the issue's three errors) ---
@@ -427,3 +479,62 @@ def test_restic_files_helpers_use_ops_defaults(
     assert [t[0] for t in restic_backup_targets("p", config=backend_only)] == [
         "django_media"
     ]
+
+
+# --- #327 follow-up: a bare `dk <env>` goes through the real argument path ---
+
+
+@pytest.fixture
+def backend_only_dev(backend_only: ProjectConfig) -> ProjectConfig:
+    root = backend_only.repo_root
+    (root / "docker" / "envs" / "dev").mkdir(parents=True)
+    (root / "docker" / "images.yaml").write_text("image_registry: ghcr.io/x/bo\n", encoding="utf-8")
+    (root / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n",
+        encoding="utf-8",
+    )
+    return backend_only
+
+
+def _run_dk(monkeypatch: pytest.MonkeyPatch, root: Path, *argv: str) -> int:
+    from catalpa_tooling import dk_cli
+
+    monkeypatch.chdir(root)
+    monkeypatch.setattr("sys.argv", ["dk", *argv])
+    with pytest.raises(SystemExit) as exc:
+        dk_cli._main_impl()
+    return exc.value.code
+
+
+@pytest.mark.parametrize("argv", [("dev",), ("dev", "ps"), ("dev", "logs")])
+def test_bare_dk_env_needs_no_ops(
+    backend_only_dev: ProjectConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: tuple[str, ...],
+) -> None:
+    rc = _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert "no `ops:` section" not in err
+
+
+STORAGE_INFO = (
+    "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n"
+    "storage:\n  volumes:\n    django_media:\n      path: /mnt/media\n"
+    "      digitalocean: {size_gb: 10}\n"
+)
+
+
+@pytest.mark.parametrize("argv", [("dev",), ("dev", "ensure_volumes"), ("dev", "storage", "ensure")])
+def test_env_declaring_storage_volumes_still_needs_ops(
+    backend_only_dev: ProjectConfig, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+) -> None:
+    """`storage.volumes` (DigitalOcean attach/mount) is a host op: with no `ops:` the env refuses,
+    for the bare form, `ensure_volumes` and `storage ensure` alike, and runs nothing."""
+    (backend_only_dev.repo_root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        STORAGE_INFO, encoding="utf-8"
+    )
+    with pytest.raises(ProjectConfigError, match=r"`ops:` section"):
+        _run_dk(monkeypatch, backend_only_dev.repo_root, *argv)

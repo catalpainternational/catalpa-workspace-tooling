@@ -420,10 +420,20 @@ def _run_compose_path(
     return 0
 
 
+# Env commands that run the local stack and no host op: a project without `ops:` gets its
+# defaults for them (#327). `None` is a bare `dk <env>` and its implicit compose verbs. An
+# allow-list, so a new host op never silently inherits the defaults; backup, restore, transfer,
+# systemd and zabbix commands keep raising on a missing `ops:`. Left out: `storage` (attaches and
+# mounts DigitalOcean volumes, a host op), `pull_media`, `wipe`, and `docker`, which no traced
+# local-stack path needs (it also reaches the logging reader on env-context load).
+_LOCAL_STACK_ENV_COMMANDS = frozenset(
+    {None, "compose", "manage", "ensure_volumes", "trust-caddy-cert"}
+)
+
+
 def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     """Run docker compose (or backups) for docker/envs/<env>/info.yaml and credentials."""
-    if getattr(ns, "env_command", None) == "compose":
-        # `dk <env> compose ...` needs no host ops: a project without `ops:` gets its defaults (#327).
+    if getattr(ns, "env_command", None) in _LOCAL_STACK_ENV_COMMANDS:
         from catalpa_tooling.config import local_ops_defaults
 
         with local_ops_defaults():

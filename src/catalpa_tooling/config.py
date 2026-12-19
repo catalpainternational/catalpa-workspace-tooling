@@ -142,8 +142,9 @@ _LOCAL_OPS_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
 def local_ops_defaults() -> Iterator[None]:
     """Within this block, :func:`ops_or_default` falls back to the ``ops: {}`` defaults (#327).
 
-    Entered only by ``dk <env> compose ...`` (``dk dev compose config|up``), which reads volume
-    names and logging defaults but runs no host op. Everywhere else a missing ``ops:`` keeps
+    Entered by the env commands that run the local stack and no host op (``dk <env>``,
+    ``dk <env> compose ...``, ``manage``, ``ensure_volumes``, ...), which read volume names and
+    logging defaults. Everywhere else a missing ``ops:`` keeps
     raising, so backup, restore, transfer, systemd and zabbix commands behave as before.
     """
     token = _LOCAL_OPS_DEFAULTS.set(True)
