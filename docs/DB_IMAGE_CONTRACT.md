@@ -18,13 +18,20 @@ Status: the table below describes what the code does on `main`. The "Versioning 
 | 4 | `/etc/pgbackrest/conf.d` exists; dk's drop-in lands there | `pgbackrest_volume_config.py`; `config.py` (`ops.pgbackrest.pgbackrest_conf`) |
 | 5 | `/etc/postgresql/conf.d` exists **and the server loads it** (`include_dir`); dk's archive drop-in lands there | `pgbackrest_env.py`; `config.py` |
 | 6 | `pgbackrest` and CA certificates are installed. pgBackRest refuses root, so one-offs run as `postgres` | `pgbackrest_db.py`, `pgbackrest_oneoff.py` |
-| 7 | PGDATA is `/var/lib/postgresql/18/docker` (PG18 layout) with the volume mounted at the parent | `config.py` (`DEFAULT_PGBR_PG1_PATH`); `pgbackrest_volume_config.py` (`_PG18_PGDATA_RE`) |
+| 7 | PGDATA matches `ops.pgbackrest.pg1_path`. The default is `/var/lib/postgresql/18/docker` (PG18 layout, volume at the parent `/var/lib/postgresql`). PG17 images keep `/var/lib/postgresql/data` with the volume mounted there, so a PG17 project sets `pg1_path` in `tooling.yaml` | `config.py` (`DEFAULT_PGBR_PG1_PATH`, `pg1_path`); `pgbackrest_volume_config.py` (`_PG18_PGDATA_RE`, `pgdata_volume_mount`) |
 | 8 | A `postgres` user exists, files are chowned `postgres:postgres`, and `pg_ctl` is on `PATH` | `pgbackrest_db.py`; `fcos/backend.py`; `pgbackrest_volume_config.py` |
 | 9 | The superuser password is read from `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password` inside the container | `db_password.py` (`PGPASSWORD_EXPORT`) |
 | 10 | The image is the compose `db` service's image; dk finds it as `{registry}/{components.db}:{tag}` or from the resolved compose | `config.py` (`image_component`); `dk_stack.py`; `managed_deploy_env.py`; `pgbackrest_volume_config.py` (`set_db_image_from_compose`) |
 | 11 | With `native.reset_db.postgis`, dk runs `CREATE EXTENSION postgis` as superuser and re-grants after a restore, so the PostGIS flavour must ship the extension | `config.py`; `pgbackrest_db.py`; `native_cli.py` |
 
 Not part of the contract, and project-side: `pg_hba.conf`, init scripts, `postgresql.conf` tuning.
+
+## Supported majors
+
+PG17 and PG18. An image carries exactly one major, named in its tag and in the label `io.catalpa.db.pg-major`.
+The two layouts differ (row 7), and a data volume cannot move between majors without a dump/restore or
+`pg_upgrade`, so projects upgrade when they choose, not when tooling does. A new major is added by a new
+image tag, not by changing an old one.
 
 ## Base image
 
