@@ -37,7 +37,8 @@ LABEL org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
       org.opencontainers.image.version=${IMAGE_VERSION} \
       io.catalpa.db.contract=1 \
       io.catalpa.db.flavour=plain \
-      io.catalpa.db.pg-major=${WANT_PG_MAJOR}
+      io.catalpa.db.pg-major=${WANT_PG_MAJOR} \
+      io.catalpa.db.init-lib=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates pgbackrest \
@@ -69,6 +70,12 @@ RUN chmod +x /usr/local/bin/postgres-entrypoint.sh
 # the official postgres image) and root: the image has no USER line, the stock entrypoint drops to postgres.
 COPY pgbackrest-secret-conf /usr/local/bin/pgbackrest-secret-conf
 RUN chmod 0755 /usr/local/bin/pgbackrest-secret-conf
+
+# The init library (docs/DB_INIT_LIBRARY.md): functions a project's init script sources, and the same functions
+# on the command line. Root-owned, world-readable; nothing in the image calls them (no default init).
+COPY lib/init.sh /usr/local/lib/catalpa-db/init.sh
+COPY bin/catalpa-db /usr/local/bin/catalpa-db
+RUN chmod 0644 /usr/local/lib/catalpa-db/init.sh && chmod 0755 /usr/local/bin/catalpa-db
 
 ENTRYPOINT ["/usr/local/bin/postgres-entrypoint.sh"]
 # Setting ENTRYPOINT clears the parent CMD; keep the stock postgres server default.
