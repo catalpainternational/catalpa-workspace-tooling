@@ -169,9 +169,11 @@ get their settings from the conf volume (`stanza-create --no-online`, the reposi
 preflight, `restore`); with the volume gone they need another source. The helper is that source, and
 the entrypoint's step 2 is the same code, so there is one place that knows the file format.
 
-**Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. The full list of what dk assumes of the image is in [DB_IMAGE_CONTRACT.md](DB_IMAGE_CONTRACT.md). Reference implementation (POSIX
+**Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. Reference implementation (POSIX
 `sh`, 67 lines, no dependency but `gosu`, which the official `postgres` image ships):
 [`pgbackrest-secret-conf/pgbackrest-secret-conf`](pgbackrest-secret-conf/pgbackrest-secret-conf).
+
+The full list of what dk assumes of the image is in [DB_IMAGE_CONTRACT.md](DB_IMAGE_CONTRACT.md).
 
 ```
 pgbackrest-secret-conf [--key-file PATH] [--secret-file PATH] [--user NAME] [--optional] [--] [CMD [ARG…]]

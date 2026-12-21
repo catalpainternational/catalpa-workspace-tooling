@@ -5,8 +5,9 @@ What `dk` assumes of a project's Postgres (`db`) image. Each project builds its 
 contract every one of them has to meet, and the basis for moving the common parts into one image tooling
 maintains. The detail of the pgBackRest helper is in [PGBACKREST_ENV.md](PGBACKREST_ENV.md).
 
-Status: the table below describes what the code does on `main`. The "Versioning and labels" section is a
-**proposal**; nothing reads those labels yet.
+Status: the table below describes what the code does on `main`. "Supported majors", "Base image", "Image
+defaults" and "Versioning and labels" are decisions or proposals, not built: no image is published by tooling yet
+and nothing reads the labels.
 
 ## What dk needs
 
@@ -20,7 +21,7 @@ Status: the table below describes what the code does on `main`. The "Versioning 
 | 6 | `pgbackrest` and CA certificates are installed. pgBackRest refuses root, so one-offs run as `postgres` | `pgbackrest_db.py`, `pgbackrest_oneoff.py` |
 | 7 | PGDATA matches `ops.pgbackrest.pg1_path`. The default is `/var/lib/postgresql/18/docker` (PG18 layout, volume at the parent `/var/lib/postgresql`). PG17 images keep `/var/lib/postgresql/data` with the volume mounted there, so a PG17 project sets `pg1_path` in `tooling.yaml` | `config.py` (`DEFAULT_PGBR_PG1_PATH`, `pg1_path`); `pgbackrest_volume_config.py` (`_PG18_PGDATA_RE`, `pgdata_volume_mount`) |
 | 8 | A `postgres` user exists, files are chowned `postgres:postgres`, and `pg_ctl` is on `PATH` | `pgbackrest_db.py`; `fcos/backend.py`; `pgbackrest_volume_config.py` |
-| 9 | The superuser password is read from `POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password` inside the container | `db_password.py` (`PGPASSWORD_EXPORT`) |
+| 9 | dk reads the superuser password from the fixed path `/run/secrets/postgres_password` if it is readable and non-empty, else from the `POSTGRES_PASSWORD` environment variable; it fails only if both are empty (unless `POSTGRES_HOST_AUTH_METHOD=trust`). It does not read a `POSTGRES_PASSWORD_FILE` variable. The secrets-as-files route is the file path; a project that still passes only `POSTGRES_PASSWORD` in the environment (swlt today) keeps working | `db_password.py` (`PGPASSWORD_EXPORT`) |
 | 10 | The image is the compose `db` service's image; dk finds it as `{registry}/{components.db}:{tag}` or from the resolved compose | `config.py` (`image_component`); `dk_stack.py`; `managed_deploy_env.py`; `pgbackrest_volume_config.py` (`set_db_image_from_compose`) |
 | 11 | With `native.reset_db.postgis`, dk runs `CREATE EXTENSION postgis` as superuser and re-grants after a restore, so the PostGIS flavour must ship the extension | `config.py`; `pgbackrest_db.py`; `native_cli.py` |
 
@@ -28,7 +29,8 @@ Not part of the contract, and project-side: `pg_hba.conf`, init scripts, `postgr
 
 ## Supported majors
 
-PG17 and PG18. An image carries exactly one major, named in its tag and in the label `io.catalpa.db.pg-major`.
+PG17 and PG18. An image carries exactly one major, named in its tag and in the proposed label
+`io.catalpa.db.pg-major` (see "Versioning and labels"; the label does not exist yet).
 The two layouts differ (row 7), and a data volume cannot move between majors without a dump/restore or
 `pg_upgrade`, so projects upgrade when they choose, not when tooling does. A new major is added by a new
 image tag, not by changing an old one.
@@ -42,10 +44,27 @@ image tag, not by changing an old one.
   ownership differs, and musl vs glibc differ in collation, so an Alpine volume has to be dumped and restored.
   Between Debian releases, glibc collation can differ too, so check indexes after a base change.
 
+## Image defaults (decided 2026-12-21, not built yet)
+
+Peter's decisions for the image tooling will maintain. Nothing ships it yet.
+
+- **User:** the default is root, with no `USER` line; the stock entrypoint drops to `postgres`. A project may keep
+  `user: postgres` in its compose file, but that user cannot run the pgBackRest helper (row 2 needs root), so such a
+  project cannot adopt pgBackRest secrets as files.
+- **pgBackRest secret files:** an explicit opt-in, `CATALPA_PGBACKREST_SECRET_FILES=1`. The image also honours
+  `BERO_PGBACKREST_SECRET_FILES` as a deprecated alias, with a warning, for one contract version.
+- **Base:** one base, Debian trixie. A `-bookworm` tag is kept only if swlt or birth_registration volumes need it.
+  Still unverified: arm64 PostGIS on trixie, and whether bookworm tags exist for new Postgres minors.
+- **Init library (planned):** `/usr/local/lib/catalpa-db/init.sh`. A project's init stays a thin script that calls it.
+  The image ships no default `01-init.sh`, only a notice when `/docker-entrypoint-initdb.d` has no `*.sh`; the
+  library never touches `template1`, and a login role with no password source is refused.
+
+Until the library ships, the "Not part of the contract" line above (init scripts are project-side) stays true.
+
 ## Versioning and labels (proposal)
 
 - OCI labels on the image: `io.catalpa.db.contract` (integer, `1` today), `io.catalpa.db.flavour`
-  (`plain` or `postgis`), `org.opencontainers.image.version`.
+  (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `org.opencontainers.image.version`.
 - dk would read the label with `docker image inspect` (no container needed). Label absent: warn and fall back to
   the `--version` probe, so legacy images keep working. Label older than dk requires: refuse.
 - Bump the contract integer on any change that breaks a row of the table above.
