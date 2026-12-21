@@ -6,13 +6,15 @@
 #  - It runs psql over the unix socket as ${POSTGRES_USER:-postgres}, as whatever OS user runs it (postgres at
 #    init time; root or postgres under `docker exec`).
 #  - No value is pasted into SQL. Names reach SQL as psql variables (:"x" identifier, :'x' literal), so a quote or
-#    a space in a name is quoted correctly. A password never touches a shell variable, argv or the environment:
-#    file -> `cat` -> psql's own memory (\set) -> the socket.
+#    a space in a name is quoted correctly. No shell variable keeps a password, and it is never in argv or an
+#    exported variable: file -> `cat` -> psql's own memory (\set) -> the socket.
 #  - On failure it prints `catalpa-db: <function>: <what>` to stderr and EXITS (not returns) with 64 usage,
-#    65 secret problem, 66 database problem. Never call a function inside $(...) or `if`, where the exit would
-#    only end the subshell or be swallowed. (Same 64/65 meaning as pgbackrest-secret-conf; 66 there is "could not
-#    write the output", here "the database refused or does not have it".)
-#  - Nothing here touches template1, and there is no way to make a superuser.
+#    65 secret problem, 66 database problem; this also ends the calling script when the call is inside `if` or
+#    `||` (a function cannot be "tried"). Do not call one inside $(...): the exit would only end the subshell.
+#    The one function meant for `if` is table_exists, which RETURNS 1 for "no" and exits only on a real error.
+#    (Same 64/65 meaning as pgbackrest-secret-conf; 66 there is "could not write the output", here "the database
+#    refused or does not have it".)
+#  - Nothing here touches template1, has a flag for SUPERUSER, or lets a role join a superuser role.
 # The library sets no shell options: the calling script sets its own.
 CATALPA_DB_INIT_LIB=1
 
@@ -22,17 +24,24 @@ _catalpa_die() { # _catalpa_die CODE FUNCTION MESSAGE
 }
 
 # Run psql on database $1 (rest: psql args). SQL arrives on stdin. A session preamble keeps statements out of
-# the server log whatever the server's logging settings are (a superuser may set these per session). The stock
+# the server log (statement, duration, sampled logging) and out of pg_stat_statements, whatever the server's
+# settings are (a superuser may set these per session; the last one works whether or not the extension is loaded). The stock
 # entrypoint exports the superuser password (PGPASSWORD, POSTGRES_PASSWORD) to init scripts; psql and the
 # commands it runs get neither.
 _catalpa_psql() {
-	local db=$1
+	local db=$1 dbarg
 	shift
+	# a name with `=` (or that looks like a URI) would be read by psql as a connection string: always pass the
+	# database as a quoted dbname=... connection string instead
+	dbarg=${db//\\/\\\\}
+	dbarg="dbname='${dbarg//\'/\\\'}'"
 	{
-		printf '%s\n' "SET log_min_error_statement = panic;" "SET log_statement = 'none';" "SET log_min_duration_statement = -1;"
+		printf '%s\n' "SET log_min_error_statement = panic;" "SET log_statement = 'none';" "SET log_min_duration_statement = -1;" \
+			"SET log_min_duration_sample = -1;" "SET log_statement_sample_rate = 0;" "SET log_transaction_sample_rate = 0;" \
+			"SET pg_stat_statements.track_utility = off;"
 		cat
 	} | env -u PGPASSWORD -u POSTGRES_PASSWORD -u PGHOST -u PGHOSTADDR -u PGSERVICE -u PGPASSFILE \
-		psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U "${POSTGRES_USER:-postgres}" -d "$db" "$@"
+		psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U "${POSTGRES_USER:-postgres}" -d "$dbarg" "$@"
 }
 
 # Scalar/boolean query: _catalpa_q DB [psql -v args...] with SQL on stdin; prints the single value.
@@ -46,7 +55,9 @@ _catalpa_q() {
 _catalpa_check_name() {
 	local fn=$1 what=$2 name=$3 kind=${4:-}
 	[[ -n "$name" ]] || _catalpa_die 64 "$fn" "empty $what name"
-	[[ ${#name} -le 63 ]] || _catalpa_die 64 "$fn" "$what name is longer than 63 bytes (Postgres would silently truncate it): $name"
+	local bytes
+	bytes=$(printf '%s' "$name" | LC_ALL=C wc -c)
+	[[ $((bytes)) -le 63 ]] || _catalpa_die 64 "$fn" "$what name is longer than 63 bytes (Postgres would silently truncate it): $name"
 	if [[ "$kind" == role && "$name" == pg_* ]]; then
 		_catalpa_die 64 "$fn" "role name must not start with pg_ (reserved by Postgres): $name"
 	fi
@@ -71,27 +82,35 @@ _catalpa_validate_secret() { # kind arg fn label
 		what="secret file $arg for $label"
 		[[ "$arg" =~ ^[A-Za-z0-9_./-]+$ ]] || _catalpa_die 64 "$fn" "secret file path may hold only letters, digits and _ . / - : $arg"
 		if [[ ! -e "$arg" ]]; then _catalpa_die 65 "$fn" "$what does not exist"; fi
+		if [[ ! -f "$arg" ]]; then _catalpa_die 65 "$fn" "$what is not a regular file (a pipe, /dev/stdin or process substitution would be read up by the check and then be empty); symlinks to files are fine"; fi
 		if [[ ! -r "$arg" ]]; then
 			_catalpa_die 65 "$fn" "$what is not readable by $(id -un) (uid $(id -u)): a root-only 0400 secret is unreadable here; make it readable by the user the init runs as (postgres)"
 		fi
 	else
 		what="environment variable $arg for $label"
 		[[ "$arg" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || _catalpa_die 64 "$fn" "not a variable name: $arg"
+		case "$arg" in
+		PGPASSWORD | POSTGRES_PASSWORD | PGHOST | PGHOSTADDR | PGSERVICE | PGPASSFILE)
+			_catalpa_die 64 "$fn" "$arg cannot be a --password-env source: the library removes it from psql's environment (it is the superuser's or a connection setting), so the password would be read as empty. Use a secret file, or a differently named variable."
+			;;
+		esac
 		if [[ -z "${!arg+x}" ]]; then _catalpa_die 65 "$fn" "$what is not set"; fi
 	fi
-	# pipefail off here: early-exiting readers would turn a good check into a SIGPIPE failure
+	# pipefail off in the subshell: early-exiting readers would turn a good check into a SIGPIPE failure. The
+	# subshell's status is taken with `|| rc=$?`: a bare `( ... )` ends a caller that runs under set -e.
+	local rc=0
 	(
 		set +o pipefail
 		n=$(_catalpa_secret_stream "$kind" "$arg" | tr -d '[:space:]' | wc -c)
 		[[ "$n" -gt 0 ]] || exit 10
 		n=$(_catalpa_secret_stream "$kind" "$arg" | tr -cd '\r' | wc -c)
 		[[ "$n" -eq 0 ]] || exit 11
-		bom=$(_catalpa_secret_stream "$kind" "$arg" | head -c3 | od -An -tx1 | tr -d ' \n')
-		[[ "$bom" != efbbbf ]] || exit 12
+		n=$(_catalpa_secret_stream "$kind" "$arg" | head -c3 | od -An -tx1 | tr -d ' \n' | grep -c '^efbbbf$')
+		[[ "$n" -eq 0 ]] || exit 12
 		n=$(_catalpa_secret_stream "$kind" "$arg" | grep -c '')
 		[[ "$n" -le 1 ]] || exit 13
-	)
-	case $? in
+	) || rc=$?
+	case $rc in
 	0) return 0 ;;
 	10) _catalpa_die 65 "$fn" "$what holds no value (empty or only whitespace)" ;;
 	11) _catalpa_die 65 "$fn" "$what contains a carriage return (CR): write the secret without Windows line endings" ;;
@@ -135,8 +154,15 @@ catalpa_create_role() {
 	fi
 	local m
 	for m in ${members[@]+"${members[@]}"}; do _catalpa_check_name "$fn" role "$m"; done
-	# validate the secret BEFORE touching the database: a bad file must leave no role behind
+	# validate everything that can be validated BEFORE creating anything: a bad file or a bad --member-of must
+	# leave no role behind (least of all a passwordless LOGIN role)
 	if [[ $nsrc -eq 1 ]]; then _catalpa_validate_secret "$kind" "$arg" "$fn" "role $name"; fi
+	local super
+	for m in ${members[@]+"${members[@]}"}; do
+		super=$(echo "SELECT rolsuper FROM pg_roles WHERE rolname = :'m';" | _catalpa_q postgres -v "m=$m") || _catalpa_die 66 "$fn" "could not query the database"
+		[[ -n "$super" ]] || _catalpa_die 66 "$fn" "--member-of: role does not exist: $m (nothing was created)"
+		[[ "$super" != t ]] || _catalpa_die 64 "$fn" "--member-of: $m is a superuser role: membership would let $name SET ROLE to it (nothing was created)"
+	done
 	if [[ "$kind" == env ]]; then
 		echo "catalpa-db: warning: $arg is an environment variable; it stays visible in /proc/<pid>/environ of the container. Move it to a secret file (--secret-file)." >&2
 	fi
@@ -163,6 +189,9 @@ _catalpa_set_pw_lines() { # kind arg
 	file) printf '%s\n' "\\set pw \`cat -- '$2'\`" ;;
 	env) printf '%s\n' "\\set pw \`printenv -- $2\`" ;;
 	esac
+	# backstop: never send an empty value as a password (an empty string CLEARS it)
+	printf '%s\n' "SELECT (:'pw' = '') AS catalpa_empty \\gset" '\if :catalpa_empty' \
+		"DO \$\$ BEGIN RAISE EXCEPTION 'catalpa-db: empty password value: refusing to clear the password of the role'; END \$\$;" '\endif'
 	printf '%s\n' "ALTER ROLE :\"n\" PASSWORD :'pw';"
 }
 
@@ -237,6 +266,8 @@ catalpa_grant_app_all() {
 	_catalpa_psql "$db" -v "db=$db" -v "r=$role" <<'SQL' || _catalpa_die 66 "$fn" "could not grant on $db to $role"
 GRANT ALL PRIVILEGES ON DATABASE :"db" TO :"r";
 GRANT ALL ON SCHEMA public TO :"r";
+GRANT ALL ON ALL TABLES IN SCHEMA public TO :"r";
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO :"r";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO :"r";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO :"r";
 SQL

@@ -479,8 +479,8 @@ docker exec -u postgres "$cs" psql -X -At -U postgres -c 'create extension pg_st
 docker exec -u postgres "$cs" catalpa-db create-role r17b --login --secret-file /pss/sent >/dev/null 2>&1
 docker exec -u postgres "$cs" catalpa-db set-password r17b --secret-file /pss/sent >/dev/null 2>&1
 pss_count() { docker exec -u postgres "$cs" psql -X -At -U postgres -c "select count(*) from pg_stat_statements where query like '%${1}%'" 2>&1; }
-docker exec -u postgres "$cs" psql -X -At -U postgres -c "select '$sent17b'" >/dev/null 2>&1
-if [[ $(pss_count "$sent17b") -ge 1 ]]; then ok "PLANTED: pg_stat_statements shows a statement carrying the sentinel"; else bad "PLANTED: pg_stat_statements saw nothing (check is blind)"; fi
+docker exec -u postgres "$cs" psql -X -At -U postgres -c "select 1 /* $sent17b */" >/dev/null 2>&1
+if [[ $(pss_count "$sent17b") -ge 1 ]]; then ok "PLANTED: pg_stat_statements shows a statement carrying the sentinel (in a comment: constants are normalised away)"; else bad "PLANTED: pg_stat_statements saw nothing (check is blind)"; fi
 expect "the library's ALTER ROLE ... PASSWORD is not in pg_stat_statements" "$(pss_count 'ALTER ROLE')" 0
 docker rm -f -v "$cs" >/dev/null 2>&1
 
