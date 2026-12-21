@@ -5,11 +5,11 @@ What `dk` assumes of a project's Postgres (`db`) image. Each project builds its 
 contract every one of them has to meet, and the basis for moving the common parts into one image tooling
 maintains. The detail of the pgBackRest helper is in [PGBACKREST_ENV.md](PGBACKREST_ENV.md).
 
-Source: the image is built from [`images/db/`](../images/db/README.md) (plain flavour, PG17 and PG18, not published yet).
+Source: the image is built from [`images/db/`](../images/db/README.md) (plain flavour, PG17 and PG18). It is not published yet and no project uses it yet.
 
-Status: the table below describes what the code does on `main`. "Supported majors", "Base image", "Image
-defaults" and "Versioning and labels" are decisions or proposals, not built: no image is published by tooling yet
-and nothing reads the labels.
+Status: the table below describes what the code does on `main`. "Image defaults" describes what `images/db/` does
+today (built and tested, not published). "Supported majors" and "Base image" are decisions, and "Versioning and
+labels" is a proposal: the labels are set by the Dockerfile but nothing reads them yet.
 
 ## What dk needs
 
@@ -27,7 +27,11 @@ and nothing reads the labels.
 | 10 | The image is the compose `db` service's image; dk finds it as `{registry}/{components.db}:{tag}` or from the resolved compose | `config.py` (`image_component`); `dk_stack.py`; `managed_deploy_env.py`; `pgbackrest_volume_config.py` (`set_db_image_from_compose`) |
 | 11 | With `native.reset_db.postgis`, dk runs `CREATE EXTENSION postgis` as superuser and re-grants after a restore, so the PostGIS flavour must ship the extension | `config.py`; `pgbackrest_db.py`; `native_cli.py` |
 
-Not part of the contract, and project-side: `pg_hba.conf`, init scripts, `postgresql.conf` tuning.
+Not part of the contract, and project-side: init scripts and `postgresql.conf` tuning (drop-ins in
+`/etc/postgresql/conf.d`). `pg_hba.conf` is the image's: it ships `images/db/pg_hba.conf` (socket and loopback trust
+for every user, SCRAM for everything else) and copies it over `$PGDATA/pg_hba.conf` at every start of an existing
+cluster, so a project cannot customise it without changing the image. The first start of a new cluster uses the
+stock entrypoint's file.
 
 ## Supported majors
 
@@ -46,13 +50,15 @@ image tag, not by changing an old one.
   ownership differs, and musl vs glibc differ in collation, so an Alpine volume has to be dumped and restored.
   Between Debian releases, glibc collation can differ too, so check indexes after a base change.
 
-## Image defaults (decided 2026-12-21, not built yet)
+## Image defaults (decided 2026-12-21, built in `images/db/`, not published)
 
-Peter's decisions for the image tooling will maintain. Nothing ships it yet.
+Peter's decisions for the image tooling maintains. `images/db/` implements them; nothing publishes it yet.
 
-- **User:** the default is root, with no `USER` line; the stock entrypoint drops to `postgres`. A project may keep
-  `user: postgres` in its compose file, but that user cannot run the pgBackRest helper (row 2 needs root), so such a
-  project cannot adopt pgBackRest secrets as files.
+- **User:** the default is root, with no `USER` line; the stock entrypoint drops to `postgres`. The image also
+  starts and runs with `user: postgres` (the config directories are owned by `postgres`), but that user cannot run
+  the pgBackRest helper (row 2 needs root): with `CATALPA_PGBACKREST_SECRET_FILES=1` and `PGBACKREST_STANZA` set
+  the entrypoint refuses to start and says so. A project that keeps `user: postgres` cannot adopt pgBackRest
+  secrets as files.
 - **pgBackRest secret files:** an explicit opt-in, `CATALPA_PGBACKREST_SECRET_FILES=1`. The image also honours
   `BERO_PGBACKREST_SECRET_FILES` as a deprecated alias, with a warning, for one contract version.
 - **Base:** one base, Debian trixie. A `-bookworm` tag is kept only if swlt or birth_registration volumes need it.

@@ -203,8 +203,8 @@ dk detects the helper with `--version` and, if the image has none, stops with a 
 page. dk uses it only for a project that opted in (its compose declares the two secrets); other projects
 keep the conf-volume path until slice 2b removes it.
 
-**Tested** (2026-12-03, `postgres:18`, `dash`, `gosu`; pgBackRest 2.60.1 from the PGDG packages):
-[`images/db/tests/helper-test.sh`](../images/db/tests/helper-test.sh) runs 32 cases in the real image (27 from the first run, 5 added 2026-12-03 after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
+**Tested** (first on 2026-12-03 with `postgres:18`, `dash`, `gosu` and pgBackRest 2.60.1 from the PGDG packages; since then it runs inside the image built from `images/db`, from `images/db/tests/test-image.sh`, which asserts 32 cases):
+[`images/db/tests/helper-test.sh`](../images/db/tests/helper-test.sh) runs in the real image (5 of its cases were added after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
 the file's mode, owner and exact contents for keys containing `+ / = #` and a secret with no trailing
 newline; the exec'd command runs as the requested user and inherits no secret in its environment or
 arguments; a second call replaces the value; a missing, empty, newline-only, spaces-only, unreadable or multi-line secret fails with the
