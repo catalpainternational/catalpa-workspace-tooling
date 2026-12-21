@@ -28,10 +28,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ['17', '18']
         include:
-          - { arch: amd64, runner: ubuntu-latest }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { pg: '17', arch: amd64, runner: ubuntu-latest }
+          - { pg: '18', arch: amd64, runner: ubuntu-latest }
+          - { pg: '17', arch: arm64, runner: ubuntu-24.04-arm }
+          - { pg: '18', arch: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4
       - name: Test the image (native ${{ matrix.arch }}, no emulation)
