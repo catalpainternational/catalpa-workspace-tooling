@@ -5,6 +5,8 @@ What `dk` assumes of a project's Postgres (`db`) image. Each project builds its 
 contract every one of them has to meet, and the basis for moving the common parts into one image tooling
 maintains. The detail of the pgBackRest helper is in [PGBACKREST_ENV.md](PGBACKREST_ENV.md).
 
+Source: the image is built from [`images/db/`](../images/db/README.md) (plain flavour, PG17 and PG18, not published yet).
+
 Status: the table below describes what the code does on `main`. "Supported majors", "Base image", "Image
 defaults" and "Versioning and labels" are decisions or proposals, not built: no image is published by tooling yet
 and nothing reads the labels.
@@ -14,7 +16,7 @@ and nothing reads the labels.
 | # | Assumption | Where it is in the code |
 |---|---|---|
 | 1 | `/usr/local/bin/pgbackrest-secret-conf` exists and `--version` prints `1` | `pgbackrest_oneoff.py` (`HELPER_PATH`, `HELPER_VERSION`, `version_argv`, `classify_version_check`); probes in `pgbackrest_volume_config.py` and `fcos/backend.py` |
-| 2 | The helper takes `--key-file --secret-file --user --optional --`, exits 64/65/66 on its documented errors, writes `/etc/pgbackrest/conf.d/10-secret.conf` at 0600, and is run as root (it drops to `postgres` with `gosu`) | `docs/PGBACKREST_ENV.md` "contract v1"; reference copy in `docs/pgbackrest-secret-conf/` |
+| 2 | The helper takes `--key-file --secret-file --user --optional --`, exits 64/65/66 on its documented errors, writes `/etc/pgbackrest/conf.d/10-secret.conf` at 0600, and is run as root (it drops to `postgres` with `gosu`) | `docs/PGBACKREST_ENV.md` "contract v1"; reference copy in `images/db/pgbackrest-secret-conf` |
 | 3 | Default secret paths are `/run/secrets/pgbackrest_s3_key` and `/run/secrets/pgbackrest_s3_key_secret`; dk passes other paths as flags | `pgbackrest_oneoff.py` (`DEFAULT_KEY_FILE`, `DEFAULT_SECRET_FILE`) |
 | 4 | `/etc/pgbackrest/conf.d` exists; dk's drop-in lands there | `pgbackrest_volume_config.py`; `config.py` (`ops.pgbackrest.pgbackrest_conf`) |
 | 5 | `/etc/postgresql/conf.d` exists **and the server loads it** (`include_dir`); dk's archive drop-in lands there | `pgbackrest_env.py`; `config.py` |
@@ -71,5 +73,5 @@ Until the library ships, the "Not part of the contract" line above (init scripts
 
 ## Changing the contract
 
-Change the table and the code together, and keep the reference helper in `docs/pgbackrest-secret-conf/` in step
+Change the table and the code together, and keep the helper in `images/db/pgbackrest-secret-conf` in step
 with `/usr/local/bin/pgbackrest-secret-conf` in any image that ships a copy.

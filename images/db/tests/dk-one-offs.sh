@@ -1,16 +1,16 @@
 #!/bin/sh
-# Runs the one-off argv dk builds for an opted-in project (#149 slice 2a) against a local stub image
-# that has the helper. Not run in CI (needs Docker and network for the image build). From the repo root:
-#   sh docs/pgbackrest-secret-conf/test-dk-one-offs.sh
+# Runs the one-off argv dk builds for an opted-in project (#149 slice 2a) against the real db image
+# (images/db), built locally. Not run in CI (needs Docker and network for the image build). From the repo root:
+#   sh images/db/tests/dk-one-offs.sh
 # Everything it creates (image, compose project, volumes, temp dir) is removed on exit.
 #
 # What it shows: dk's helper-wrapped `compose run` one-off reads the two secret files (here mounted at a
 # NON-default target, so --secret-file is exercised), writes a 0600 conf owned by postgres, has no
 # secret in its environment, and pgBackRest gets past `requires option: repo1-s3-key` to a connection
-# error. What it cannot show: a real S3 repository, the real Bero db image, a successful stanza-create.
+# error. What it cannot show: a real S3 repository, a successful stanza-create.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
+root=$(cd "$here/../../.." && pwd)
 id=$$
 image=dk-stub-db-$id
 project=dkstub$id
@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker build -q -t "$image" -f "$here/Dockerfile.stub" "$here" >/dev/null
+docker build -q -t "$image" "$here/.." >/dev/null
 
 cat >"$work/compose.yaml" <<YAML
 services:
