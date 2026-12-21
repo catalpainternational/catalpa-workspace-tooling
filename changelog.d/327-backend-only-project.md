@@ -1,1 +1,0 @@
-- `dk dev compose config` works on a backend-only project: `paths.frontend` and `stack.healthcheck` are optional (the frontend commands, and `tests guest` / `functional` for the healthcheck, fail naming the key) and the local compose path uses the `ops` defaults when `ops:` is absent; backup, transfer, systemd and zabbix commands still require `ops:` (#327).
