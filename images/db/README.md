@@ -49,7 +49,7 @@ PG_MAJOR=17 bash images/db/tests/test-image.sh     # PG 17
 Docker and network only (`docker build`/`docker run`, no compose, no S3). It builds the image, runs the helper's
 32-case suite inside it (`tests/helper-test.sh`, asserted at 32), and checks the build refusals (wrong digest for the major, no digest), the tools the contract needs, non-root start, and the password-file guard and its leak scan, the
 marker and its deprecated alias, the refusals, the no-init notice and the data layout. Everything it creates is
-removed on exit. It is not part of `uv run pytest`, and not in CI yet.
+removed on exit. It is not part of `uv run pytest`. CI (`.github/workflows/db-image.yml`) runs it for PG 17 and 18 on native amd64 and arm64 runners, plus `tests/leak-check.sh` (the leaky 18.4 base must fail case 9 and nothing else), only when `images/db/**` (not `*.md`) or the workflow changes. It is not a required check.
 
 `tests/helper-with-pgbackrest.sh` and `tests/dk-one-offs.sh` are the older helper demos, moved here and pointed at
 this image; see the headers for how to run them.

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Local test of the catalpa db image (images/db): contract v1 helper, the password-file guard and its leak
 # check, the pgBackRest secret-files step and its marker (new name and deprecated alias), the "no init scripts"
-# notice, and the data layout of the chosen Postgres major. Needs Docker and network for the build. Not run in
-# CI (PR 3 adds that). From the repo root:
+# notice, and the data layout of the chosen Postgres major. Needs Docker and network for the build. CI runs it
+# (.github/workflows/db-image.yml, only when images/db changes). From the repo root:
 #   bash images/db/tests/test-image.sh                 # PG 18 on the pinned digest
 #   PG_MAJOR=17 bash images/db/tests/test-image.sh     # PG 17
 #   BASE_DIGEST=$(. images/db/bases.env; echo $LEAKY_DIGEST_18) bash images/db/tests/test-image.sh
 #                                                       # case 9 must go RED: a leaky base
+#   bash images/db/tests/leak-check.sh                  # the same, asserting that ONLY case 9 fails (CI job)
 # Uses `docker build` and `docker run` only (no compose); dummy values only, no S3 account. Everything it creates
 # (containers, volumes, image, temp dir) is removed on exit. Runs on the host's native platform; set
 # DOCKER_DEFAULT_PLATFORM=linux/amd64 to test the amd64 image (slow under emulation).
