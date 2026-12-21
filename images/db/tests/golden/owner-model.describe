@@ -1,0 +1,21 @@
+== roles
+dj super=false login=true createdb=false createrole=false inherit=true replication=false member_of=
+mb super=false login=true createdb=false createrole=false inherit=true replication=false member_of=
+postgres super=true login=true createdb=true createrole=true inherit=true replication=true member_of=
+== databases
+djdb owner=dj encoding=UTF8 collate=en_US.utf8 ctype=en_US.utf8 acl=dj=CTc/dj,mb=c/dj,=Tc/dj
+mbdb owner=mb encoding=UTF8 collate=en_US.utf8 ctype=en_US.utf8 acl=dj=c/mb,mb=CTc/mb,=Tc/mb
+postgres owner=postgres encoding=UTF8 collate=en_US.utf8 ctype=en_US.utf8 acl=
+== database djdb
+default_acl for=dj schema=public type=r acl=mb=r/dj
+extension pg_trgm owner=postgres
+extension plpgsql owner=postgres
+extension tablefunc owner=postgres
+schema public owner=pg_database_owner acl=mb=U/pg_database_owner,pg_database_owner=UC/pg_database_owner,=U/pg_database_owner
+== database mbdb
+default_acl for=mb schema=public type=r acl=dj=r/mb
+extension plpgsql owner=postgres
+schema public owner=pg_database_owner acl=dj=U/pg_database_owner,pg_database_owner=UC/pg_database_owner,=U/pg_database_owner
+== database postgres
+extension plpgsql owner=postgres
+schema public owner=pg_database_owner acl=pg_database_owner=UC/pg_database_owner,=U/pg_database_owner

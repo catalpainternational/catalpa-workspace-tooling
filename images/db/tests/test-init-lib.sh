@@ -52,20 +52,20 @@ printf '%s' "superpw-${id}" >"$work/su/postgres_password"
 chmod 0644 "$work/su/postgres_password"
 cat >"$work/probe/sampler.sh" <<'SAMPLER'
 #!/bin/sh
-# sampler.sh SENTFILE OUT STOPFILE: until STOPFILE exists, read every readable /proc/<pid>/environ and
-# /proc/<pid>/cmdline and count those that contain the sentinel in SENTFILE. Writes "envs envleaks cmds cmdleaks".
+# sampler.sh SENTFILE OUT STOPFILE (run as root: it must see the environment of root-run calls too): until STOPFILE
+# exists, repeatedly grep every /proc/<pid>/environ and /proc/<pid>/cmdline for the sentinel in SENTFILE.
+# Writes "environs-seen environ-hits cmdlines-seen cmdline-hits".
 sent=$1; out=$2; stop=$3
 re=0; le=0; rc=0; lc=0
 while [ ! -e "$stop" ]; do
-	for f in /proc/[0-9]*/environ; do
-		[ -r "$f" ] || continue
-		re=$((re+1))
-		if tr '\0' '\n' <"$f" 2>/dev/null | grep -q -F -f "$sent"; then le=$((le+1)); fi
-	done
-	for f in /proc/[0-9]*/cmdline; do
-		[ -r "$f" ] || continue
-		rc=$((rc+1))
-		if tr '\0' '\n' <"$f" 2>/dev/null | grep -q -F -f "$sent"; then lc=$((lc+1)); fi
+	set -- /proc/[0-9]*/environ; re=$((re+$#))
+	set -- /proc/[0-9]*/cmdline; rc=$((rc+$#))
+	# one grep over everything (fast, so a short-lived process is still caught): files that contain the sentinel
+	for hit in $(grep -a -l -s -F -f "$sent" /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null); do
+		case "$hit" in
+		*/environ) le=$((le+1)) ;;
+		*/cmdline) lc=$((lc+1)) ;;
+		esac
 	done
 done
 echo "$re $le $rc $lc" >"$out"
@@ -300,6 +300,12 @@ lib create-role r5 --secret-file /tmp/s5 >/dev/null 2>&1
 lib create-database d7 o7 >/dev/null 2>&1
 d2=$(lib describe 2>&1)
 expect "describe is identical before and after a re-run" "$d1" "$d2"
+run lib describe
+expect "describe exits 0" "$rc" 0
+expect_has "describe goes into a database (extensions of d8)" "extension pg_trgm owner=postgres" "$d1"
+expect_has "describe shows default ACLs (d12)" "default_acl for=postgres schema=public type=r" "$d1"
+expect_has "describe shows a relation's ACL (d10)" "relation public.t_before kind=r owner=o10" "$d1"
+expect_not "describe prints no error" "ERROR" "$d1"
 expect_has "describe lists a role" "r5" "$d1"
 expect_has "describe lists a database owner" "d7" "$d1"
 expect_not "describe carries no password hash" "SCRAM-SHA-256" "$d1"
@@ -308,20 +314,26 @@ expect_not "describe carries no password" "second-$id" "$d1"
 echo "== 15/16: no secret in any process environment or argv, during and after calls"
 sent15="SENTINEL15pw${id}zz"
 put /tmp/sent15 "$sent15"
-sample() { # sample PLANT: sampler runs while 15 create_role + set_password calls run (as postgres and as root)
+# Two samplers, one per OS user: a process environment is only readable by the same user (the container has no
+# CAP_SYS_PTRACE), so a root sampler would be blind to the calls made as postgres and the other way round.
+sample() { # sample PLANT(none|env|argv): samplers run while 15 create_role + set_password calls run (as postgres and as root)
 	local plant=$1 i
-	docker exec "$C" rm -f /tmp/stop /tmp/sample.out
-	docker exec -d -u postgres "$C" sh /probe/sampler.sh /tmp/sent15 /tmp/sample.out /tmp/stop
-	if [[ $plant == env ]]; then docker exec -d -e "PLANTED=$sent15" "$C" sleep 25; fi
-	if [[ $plant == argv ]]; then docker exec -d "$C" sleep 25 "$sent15"; fi
+	docker exec "$C" rm -f /tmp/stop /tmp/sample.root /tmp/sample.pg
+	docker exec -d "$C" sh /probe/sampler.sh /tmp/sent15 /tmp/sample.root /tmp/stop
+	docker exec -d -u postgres "$C" sh /probe/sampler.sh /tmp/sent15 /tmp/sample.pg /tmp/stop
+	if [[ $plant == env ]]; then
+		docker exec -d -e "PLANTED=$sent15" "$C" sleep 25
+		docker exec -d -u postgres -e "PLANTED=$sent15" "$C" sleep 25
+	fi
+	if [[ $plant == argv ]]; then docker exec -d "$C" sh -c 'sleep 25' "$sent15"; fi
 	sleep 1
 	for i in $(seq 1 15); do
 		lib create-role r15 --login --secret-file /tmp/sent15 >/dev/null 2>&1
 		libroot set-password r15 --secret-file /tmp/sent15 >/dev/null 2>&1
 	done
 	docker exec "$C" touch /tmp/stop
-	for i in $(seq 1 30); do docker exec "$C" test -s /tmp/sample.out && break; sleep 1; done
-	docker exec "$C" cat /tmp/sample.out
+	for i in $(seq 1 30); do docker exec "$C" test -s /tmp/sample.root && docker exec "$C" test -s /tmp/sample.pg && break; sleep 1; done
+	docker exec "$C" sh -c 'cat /tmp/sample.root /tmp/sample.pg' | awk '{a+=$1; b+=$2; c+=$3; d+=$4} END {print a, b, c, d}'
 }
 read -r re le rcm lc < <(sample none)
 if [[ ${re:-0} -ge 50 ]]; then ok "sampler read $re process environments (>=50)"; else bad "sampler read too few environments ($re)"; fi
@@ -342,6 +354,8 @@ cat >"$work/init15b/01.sh" <<'EOS'
 set -euo pipefail
 . /usr/local/lib/catalpa-db/init.sh
 if [ "${USE_LIB:-}" = 1 ]; then catalpa_create_role renv --login --password-env ENVPW 2>/dev/null; fi
+env | cut -d= -f1 | sort >/tmp/script-env-names
+echo '\! env' | catalpa_psql postgres | cut -d= -f1 | sort >/tmp/psql-env-names
 EOS
 chmod 0755 "$work/init15b/01.sh"
 envcount() { docker exec -u postgres "$1" sh -c '
@@ -359,6 +373,12 @@ nA=$(envcount "$cA"); nB=$(envcount "$cB")
 if [[ ${nB:-0} -ge 1 ]]; then ok "baseline: the variable is in $nB environments by the test's own doing"; else bad "baseline found no copy (scan broken)"; fi
 expect "with the library call at init: same number of copies" "$nA" "$nB"
 expect "the role made with --password-env exists" "$(docker exec -u postgres "$cA" psql -X -At -U postgres -c "select count(*) from pg_roles where rolname='renv'")" 1
+# the stock entrypoint hands the superuser password to init scripts; psql (and what it runs) must not get it
+expect_has "baseline: the init script's own environment has POSTGRES_PASSWORD (stock entrypoint)" "POSTGRES_PASSWORD" "$(docker exec "$cA" cat /tmp/script-env-names)"
+expect_has "baseline: ... and PGPASSWORD" "PGPASSWORD" "$(docker exec "$cA" cat /tmp/script-env-names)"
+if [[ $(docker exec "$cA" sh -c 'wc -l </tmp/psql-env-names') -ge 3 ]]; then ok "psql's own environment was captured"; else bad "psql's environment capture is empty"; fi
+expect_not "psql run by the library has no POSTGRES_PASSWORD" "POSTGRES_PASSWORD" "$(docker exec "$cA" cat /tmp/psql-env-names)"
+expect_not "psql run by the library has no PGPASSWORD" "PGPASSWORD" "$(docker exec "$cA" cat /tmp/psql-env-names)"
 docker rm -f -v "$cA" "$cB" >/dev/null 2>&1
 
 echo "== 17: no secret in the server log or container output"
@@ -381,7 +401,8 @@ sq "alter database postgres set default_transaction_read_only = on" >/dev/null
 run lib set-password r17 --secret-file /tmp/sent17
 expect "failure path: set_password fails with 66" "$rc" 66
 expect_not "failure path: the secret is not in the command's output" "$sent17" "$out"
-docker exec -u postgres "$C" psql -X -At -U postgres -d postgres -c "set default_transaction_read_only = off; alter database postgres reset default_transaction_read_only" >/dev/null 2>&1
+docker exec -u postgres "$C" psql -X -At -U postgres -d postgres -c "set default_transaction_read_only = off" -c "alter database postgres reset default_transaction_read_only" >/dev/null 2>&1
+expect "the read-only setting is gone again" "$(sq 'show default_transaction_read_only')" off
 expect "failure path: the secret is not in docker logs" "$(docker logs "$C" 2>&1 | grep -c -F "$sent17")" 0
 if [[ $(docker logs "$C" 2>&1 | grep -c 'read-only transaction') -ge 1 ]]; then ok "failure path really hit the server (read-only error in the log)"; else bad "failure path never reached the server"; fi
 expect_has "failure path really hit the server (error reached the output)" "read-only" "$out"

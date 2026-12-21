@@ -1,0 +1,14 @@
+== roles
+app super=false login=true createdb=false createrole=false inherit=true replication=false member_of=
+postgres super=true login=true createdb=true createrole=true inherit=true replication=true member_of=
+== databases
+appdb owner=app encoding=UTF8 collate=en_US.utf8 ctype=en_US.utf8 acl=app=CTc/app,=Tc/app
+postgres owner=postgres encoding=UTF8 collate=en_US.utf8 ctype=en_US.utf8 acl=
+== database appdb
+default_acl for=postgres schema=public type=S acl=app=rwU/postgres
+default_acl for=postgres schema=public type=r acl=app=arwdDxtm/postgres
+extension plpgsql owner=postgres
+schema public owner=pg_database_owner acl=app=UC/pg_database_owner,pg_database_owner=UC/pg_database_owner,=U/pg_database_owner
+== database postgres
+extension plpgsql owner=postgres
+schema public owner=pg_database_owner acl=pg_database_owner=UC/pg_database_owner,=U/pg_database_owner

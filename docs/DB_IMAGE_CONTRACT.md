@@ -63,16 +63,19 @@ Peter's decisions for the image tooling maintains. `images/db/` implements them;
   `BERO_PGBACKREST_SECRET_FILES` as a deprecated alias, with a warning, for one contract version.
 - **Base:** one base, Debian trixie. A `-bookworm` tag is kept only if swlt or birth_registration volumes need it.
   Still unverified: arm64 PostGIS on trixie, and whether bookworm tags exist for new Postgres minors.
-- **Init library (planned):** `/usr/local/lib/catalpa-db/init.sh`. A project's init stays a thin script that calls it.
-  The image ships no default `01-init.sh`, only a notice when `/docker-entrypoint-initdb.d` has no `*.sh`; the
-  library never touches `template1`, and a login role with no password source is refused.
+- **Init library (built, version 1):** the image ships `/usr/local/lib/catalpa-db/init.sh` (and the same functions as
+  `/usr/local/bin/catalpa-db`); a project's init may rely on it, and the label `io.catalpa.db.init-lib=1` says so. A
+  project's init stays a thin script that calls it ([DB_INIT_LIBRARY.md](DB_INIT_LIBRARY.md)). The image ships no
+  default `01-init.sh`, only a notice when `/docker-entrypoint-initdb.d` has no init script; the library never
+  touches `template1`, and a login role with no password source is refused. Nothing in dk calls it yet.
 
-Until the library ships, the "Not part of the contract" line above (init scripts are project-side) stays true.
+The "Not part of the contract" line above stays true: init scripts are project-side; the library is a tool they may use.
 
 ## Versioning and labels (proposal)
 
 - OCI labels on the image: `io.catalpa.db.contract` (integer, `1` today), `io.catalpa.db.flavour`
-  (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `org.opencontainers.image.version`.
+  (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `io.catalpa.db.init-lib` (library version, `1`),
+  `org.opencontainers.image.version`.
 - dk would read the label with `docker image inspect` (no container needed). Label absent: warn and fall back to
   the `--version` probe, so legacy images keep working. Label older than dk requires: refuse.
 - Bump the contract integer on any change that breaks a row of the table above.
