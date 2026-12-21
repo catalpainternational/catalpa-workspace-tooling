@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the one-off argv dk builds for an opted-in project (#149 slice 2a) against the real db image
-# (images/db), built locally. Not run in CI (needs Docker and network for the image build). From the repo root:
+# (images/db), built locally. Not run in CI (it needs a compose project, which db-image.yml does not run). From the repo root:
 #   sh images/db/tests/dk-one-offs.sh
 # Everything it creates (image, compose project, volumes, temp dir) is removed on exit.
 #
