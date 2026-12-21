@@ -137,3 +137,86 @@ def test_guest_and_functional_keep_the_strict_error(tmp_path: Path, mode: str) -
         pytest.raises(ProjectConfigError, match=r"`paths\.frontend`"),
     ):
         run_smoke(config, no_up=True, **{mode: True})
+
+
+# --- The `tests` entry point itself (#327): a real backend-only project has no `ops:` either ---
+
+
+def _backend_only_with_dev_env(root: Path) -> ProjectConfig:
+    config = _load(root, frontend=False)
+    (root / "docker" / "envs" / "dev").mkdir(parents=True)
+    (root / "docker" / "images.yaml").write_text("image_registry: ghcr.io/x/bo\n", encoding="utf-8")
+    (root / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (root / "docker" / "envs" / "dev" / "info.yaml").write_text(
+        "compose_file: compose.yml\ncredentials_decrypt_optional: true\nenv: {postgres_password: dev}\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def _run_tests_cli(monkeypatch: pytest.MonkeyPatch, root: Path, *argv: str) -> int:
+    from catalpa_tooling import test_cli
+
+    monkeypatch.chdir(root)
+    monkeypatch.setattr("sys.argv", ["tests", *argv])
+    with pytest.raises(SystemExit) as exc:
+        test_cli._test_main()
+    return exc.value.code
+
+
+def test_tests_ci_through_the_entry_point_needs_no_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], no_host_effects
+) -> None:
+    _backend_only_with_dev_env(tmp_path)
+    # The deploy context and the lean stack start run for real (that is where `ops` is read); only
+    # the steps that need a live Postgres are faked.
+    with (
+        patch("catalpa_tooling.smoke_cli._wait_for_db", return_value=True),
+        patch("catalpa_tooling.smoke_cli._fresh_db_smoke", return_value=0),
+        patch("catalpa_tooling.smoke_cli._run_compose_manage", return_value=0),
+    ):
+        rc = _run_tests_cli(monkeypatch, tmp_path, "ci")
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert "no `ops:` section" not in err
+    assert err.splitlines().count(SKIP_LINE.replace("smoke:", "ci:", 1)) == 1  # `tests ci` logs as `ci:`
+    assert any(c[:2] == ["docker", "compose"] and "up" in c for c in no_host_effects)  # stack start, faked
+
+
+@pytest.mark.parametrize("mode", ["guest", "functional"])
+def test_tests_guest_and_functional_through_the_entry_point_get_past_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """They need `paths.frontend` (the strict error), not `ops:`: that is the error a
+    backend-only project should see."""
+    _backend_only_with_dev_env(tmp_path)
+    with (
+        patch("catalpa_tooling.smoke_cli._wait_for_web_service", return_value=True),
+        patch("catalpa_tooling.smoke_cli._wait_for_frontend_url", return_value=True),
+        pytest.raises(ProjectConfigError, match=r"`paths\.frontend`"),
+    ):
+        _run_tests_cli(monkeypatch, tmp_path, mode, "--no-up")
+
+
+@pytest.mark.parametrize("command", ["backend", "workspace"])
+def test_other_tests_commands_do_not_get_ops_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from catalpa_tooling import test_cli
+    from catalpa_tooling.config import ops_or_default
+
+    config = _backend_only_with_dev_env(tmp_path)
+    seen: list[bool] = []
+
+    def spy(*_a, **_k):
+        try:
+            ops_or_default(config)
+            seen.append(True)
+        except ProjectConfigError:
+            seen.append(False)
+        return 0
+
+    monkeypatch.setattr(test_cli, "_run_pytest", spy)
+    monkeypatch.setattr(test_cli, "_run_workspace_tests", spy)
+    assert _run_tests_cli(monkeypatch, tmp_path, command) == 0
+    assert seen == [False]
