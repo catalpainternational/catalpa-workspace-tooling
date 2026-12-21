@@ -96,5 +96,5 @@ docker volume ls -q | grep localdb | xargs docker volume rm
 docker image rm dkmicro-db:stub
 ```
 
-Then delete the bucket and its key. Without any bucket, `sh docs/pgbackrest-secret-conf/test-dk-read-recovery.sh` (dk's whole read-mode restore, replay included, against a POSIX repository in real Docker) and `sh docs/pgbackrest-secret-conf/test-dk-one-offs.sh` (from the repo
+Then delete the bucket and its key. Without any bucket, `sh docs/pgbackrest-secret-conf/test-dk-read-recovery.sh` (dk's whole read-mode restore, replay included, against a POSIX repository in real Docker) and `sh images/db/tests/dk-one-offs.sh` (from the repo
 root) runs dk's own argv builders against a throwaway project and shows both modes reach pgBackRest.

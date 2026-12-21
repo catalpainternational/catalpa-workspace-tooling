@@ -171,7 +171,7 @@ the entrypoint's step 2 is the same code, so there is one place that knows the f
 
 **Where.** `/usr/local/bin/pgbackrest-secret-conf` in the `db` image. Reference implementation (POSIX
 `sh`, 67 lines, no dependency but `gosu`, which the official `postgres` image ships):
-[`pgbackrest-secret-conf/pgbackrest-secret-conf`](pgbackrest-secret-conf/pgbackrest-secret-conf).
+[`images/db/pgbackrest-secret-conf`](../images/db/pgbackrest-secret-conf) (it moved there from `docs/` with PR 2 of #391; see [DB_IMAGE_CONTRACT.md](DB_IMAGE_CONTRACT.md)).
 
 The full list of what dk assumes of the image is in [DB_IMAGE_CONTRACT.md](DB_IMAGE_CONTRACT.md).
 
@@ -203,21 +203,20 @@ dk detects the helper with `--version` and, if the image has none, stops with a 
 page. dk uses it only for a project that opted in (its compose declares the two secrets); other projects
 keep the conf-volume path until slice 2b removes it.
 
-**Tested** (2026-12-03, `postgres:18`, `dash`, `gosu`; pgBackRest 2.60.1 from the PGDG packages):
-[`pgbackrest-secret-conf/test.sh`](pgbackrest-secret-conf/test.sh) runs 32 cases in the real image (27 from the first run, 5 added 2026-12-03 after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
+**Tested** (first on 2026-12-03 with `postgres:18`, `dash`, `gosu` and pgBackRest 2.60.1 from the PGDG packages; since then it runs inside the image built from `images/db`, from `images/db/tests/test-image.sh`, which asserts 32 cases):
+[`images/db/tests/helper-test.sh`](../images/db/tests/helper-test.sh) runs in the real image (5 of its cases were added after an independent review of the Bero image found that a secret file holding only a newline passed the non-empty test and wrote an empty option):
 the file's mode, owner and exact contents for keys containing `+ / = #` and a secret with no trailing
 newline; the exec'd command runs as the requested user and inherits no secret in its environment or
 arguments; a second call replaces the value; a missing, empty, newline-only, spaces-only, unreadable or multi-line secret fails with the
 right exit code, writes nothing and prints no value; `--optional` with none and with only one file;
 custom paths; the command's exit status passes through.
-[`pgbackrest-secret-conf/test-with-pgbackrest.sh`](pgbackrest-secret-conf/test-with-pgbackrest.sh) shows
+[`images/db/tests/helper-with-pgbackrest.sh`](../images/db/tests/helper-with-pgbackrest.sh) shows
 pgBackRest itself accepts the file: without it `pgbackrest info` stops with `requires option:
 repo1-s3-key`; with the helper's file it gets past that to a connection error, and `pgbackrest help`
 shows the option as `<redacted>`. Run them with
-`docker run --rm -v "$PWD/docs/pgbackrest-secret-conf":/t:ro postgres:18 sh /t/test.sh`.
-[`pgbackrest-secret-conf/test-dk-one-offs.sh`](pgbackrest-secret-conf/test-dk-one-offs.sh) (slice 2a, not run in
-CI) builds a stub image from [`Dockerfile.stub`](pgbackrest-secret-conf/Dockerfile.stub) (`postgres:18`, the PGDG
-`pgbackrest`, the reference helper) and runs dk's own one-off builder against a throwaway compose project that
+`bash images/db/tests/test-image.sh`, which builds the db image and runs the helper suite in it (see [images/db/README.md](../images/db/README.md)).
+[`images/db/tests/dk-one-offs.sh`](../images/db/tests/dk-one-offs.sh) (slice 2a, not run in
+CI) builds the db image (`images/db`; it was a stub image from `Dockerfile.stub`) and runs dk's own one-off builder against a throwaway compose project that
 mounts the secrets at a non-default target: the one-off runs as `postgres`, the conf is `600 postgres`, no
 secret-looking variable is in its environment, and `pgbackrest info` gets past `requires option: repo1-s3-key`
 to a connection error (that run's `info` JSON is the fixture of the unit tests).

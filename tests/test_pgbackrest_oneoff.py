@@ -275,7 +275,7 @@ def test_probe_uses_the_helper_and_parses_real_info_json() -> None:
 
 def test_probe_reads_an_error_status_as_not_healthy() -> None:
     # Real pgBackRest 2.60.1 output through the helper (stdout, exit 0), as printed by
-    # docs/pgbackrest-secret-conf/test-dk-one-offs.sh and copied here by hand: a repository it
+    # images/db/tests/dk-one-offs.sh and copied here by hand: a repository it
     # cannot reach is a stanza with status.code 99 (#289).
     real = (FIXTURES / "pgbackrest_info_unreachable_repo.json").read_text()
     rec = Recorder(lambda argv: (0, "1\n", "") if argv[-1] == "--version" else (0, real, ""))
