@@ -54,21 +54,22 @@ cat >"$work/probe/sampler.sh" <<'SAMPLER'
 #!/bin/sh
 # sampler.sh SENTFILE OUT STOPFILE (run as root: it must see the environment of root-run calls too): until STOPFILE
 # exists, repeatedly grep every /proc/<pid>/environ and /proc/<pid>/cmdline for the sentinel in SENTFILE.
-# Writes "environs-seen environ-hits cmdlines-seen cmdline-hits".
+# Writes "readable-environs environ-hits samples cmdline-hits max-copies" (max-copies: the most variables
+# holding the sentinel in any ONE process environment; 1 is the container's own variable, 2 is a second copy).
 sent=$1; out=$2; stop=$3
-re=0; le=0; rc=0; lc=0
+le=0; lc=0; mx=0; n=0
 while [ ! -e "$stop" ]; do
-	set -- /proc/[0-9]*/environ; re=$((re+$#))
-	set -- /proc/[0-9]*/cmdline; rc=$((rc+$#))
-	# one grep over everything (fast, so a short-lived process is still caught): files that contain the sentinel
-	for hit in $(grep -a -l -s -F -f "$sent" /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null); do
-		case "$hit" in
-		*/environ) le=$((le+1)) ;;
-		*/cmdline) lc=$((lc+1)) ;;
-		esac
+	n=$((n+1))
+	# environ: NUL-separated records, so -z -c counts the VARIABLES in each process that contain the sentinel
+	for line in $(grep -a -z -c -s -F -f "$sent" /proc/[0-9]*/environ 2>/dev/null); do
+		cnt=${line##*:}
+		[ "$cnt" -gt 0 ] && le=$((le+1))
+		[ "$cnt" -gt "$mx" ] && mx=$cnt
 	done
+	for hit in $(grep -a -l -s -F -f "$sent" /proc/[0-9]*/cmdline 2>/dev/null); do lc=$((lc+1)); done
 done
-echo "$re $le $rc $lc" >"$out"
+rd=0; for f in /proc/[0-9]*/environ; do [ -r "$f" ] && rd=$((rd+1)); done
+echo "$rd $le $n $lc $mx" >"$out"
 SAMPLER
 chmod 0755 "$work/probe/sampler.sh"
 
@@ -243,6 +244,7 @@ echo "== 12: grant_app_all"
 run lib create-role a12 --login --no-password
 run lib create-role o12 --login --no-password
 run lib create-database d12 o12
+sq "create table t12pre(id serial primary key, v text); insert into t12pre(v) values ('pre')" d12 >/dev/null
 for n in 1 2; do
 	run lib grant-app-all d12 a12
 	expect "grant_app_all run $n: ok" "$rc" 0
@@ -250,6 +252,9 @@ done
 a12() { docker exec -u postgres "$C" psql -X -At -U a12 -d d12 -c "$1" 2>&1; }
 expect "the app role creates a table in public" "$(a12 'create table made_by_app(i int); select 1')" "CREATE TABLE
 1"
+expect "a table postgres made BEFORE the call: app reads it" "$(a12 'select v from t12pre')" pre
+expect "... and writes it, using its existing sequence" "$(a12 "insert into t12pre(v) values ('p2') returning id")" "2
+INSERT 0 1"
 sq "create table t12(id serial primary key, v text); insert into t12(v) values ('x')" d12 >/dev/null
 expect "table created later by postgres: app reads it" "$(a12 'select v from t12')" x
 expect "... and writes it, using the sequence" "$(a12 "insert into t12(v) values ('y') returning id")" "2
@@ -314,64 +319,97 @@ expect_not "describe carries no password" "second-$id" "$d1"
 echo "== 15/16: no secret in any process environment or argv, during and after calls"
 sent15="SENTINEL15pw${id}zz"
 put /tmp/sent15 "$sent15"
+printf '%s' "envsecret-${id}" | docker exec -i "$C" sh -c 'cat >/tmp/sentenv && chmod 644 /tmp/sentenv'
 # Two samplers, one per OS user: a process environment is only readable by the same user (the container has no
-# CAP_SYS_PTRACE), so a root sampler would be blind to the calls made as postgres and the other way round.
-sample() { # sample PLANT(none|env|argv): samplers run while 15 create_role + set_password calls run (as postgres and as root)
-	local plant=$1 i
+# CAP_SYS_PTRACE), so a root sampler is blind to calls made as postgres and the other way round. Results are
+# kept per sampler (rdR leR smR lcR mxR for root; rdP ... for postgres) so one blind sampler cannot pass for two.
+sample() { # sample SENTFILE CALLS(file|env) PLANT(none|env|argv|copy)
+	local sentfile=$1 calls=$2 plant=$3 i val
 	docker exec "$C" rm -f /tmp/stop /tmp/sample.root /tmp/sample.pg
-	docker exec -d "$C" sh /probe/sampler.sh /tmp/sent15 /tmp/sample.root /tmp/stop
-	docker exec -d -u postgres "$C" sh /probe/sampler.sh /tmp/sent15 /tmp/sample.pg /tmp/stop
-	if [[ $plant == env ]]; then
-		docker exec -d -e "PLANTED=$sent15" "$C" sleep 25
-		docker exec -d -u postgres -e "PLANTED=$sent15" "$C" sleep 25
-	fi
-	if [[ $plant == argv ]]; then docker exec -d "$C" sh -c 'sleep 25' "$sent15"; fi
+	docker exec -d "$C" sh /probe/sampler.sh "$sentfile" /tmp/sample.root /tmp/stop
+	docker exec -d -u postgres "$C" sh /probe/sampler.sh "$sentfile" /tmp/sample.pg /tmp/stop
+	val=$(docker exec "$C" cat "$sentfile")
+	case $plant in
+	env) docker exec -d -e "PLANTED=$val" "$C" sleep 25; docker exec -d -u postgres -e "PLANTED=$val" "$C" sleep 25 ;;
+	copy) docker exec -d -e "LEAKED_COPY=$val" "$C" sleep 25; docker exec -d -u postgres -e "LEAKED_COPY=$val" "$C" sleep 25 ;;
+	argv) docker exec -d "$C" sh -c 'sleep 25' "$val" ;;
+	esac
 	sleep 1
 	for i in $(seq 1 15); do
-		lib create-role r15 --login --secret-file /tmp/sent15 >/dev/null 2>&1
-		libroot set-password r15 --secret-file /tmp/sent15 >/dev/null 2>&1
+		if [[ $calls == file ]]; then
+			lib create-role r15 --login --secret-file /tmp/sent15 >/dev/null 2>&1
+			libroot set-password r15 --secret-file /tmp/sent15 >/dev/null 2>&1
+		else
+			lib create-role r15e --login --password-env ENVPW >/dev/null 2>&1
+			libroot set-password r15e --password-env ENVPW >/dev/null 2>&1
+		fi
 	done
 	docker exec "$C" touch /tmp/stop
 	for i in $(seq 1 30); do docker exec "$C" test -s /tmp/sample.root && docker exec "$C" test -s /tmp/sample.pg && break; sleep 1; done
-	docker exec "$C" sh -c 'cat /tmp/sample.root /tmp/sample.pg' | awk '{a+=$1; b+=$2; c+=$3; d+=$4} END {print a, b, c, d}'
+	read -r rdR leR smR lcR mxR < <(docker exec "$C" cat /tmp/sample.root)
+	read -r rdP leP smP lcP mxP < <(docker exec "$C" cat /tmp/sample.pg)
 }
-read -r re le rcm lc < <(sample none)
-if [[ ${re:-0} -ge 50 ]]; then ok "sampler read $re process environments (>=50)"; else bad "sampler read too few environments ($re)"; fi
-if [[ ${rcm:-0} -ge 50 ]]; then ok "sampler read $rcm command lines (>=50)"; else bad "sampler read too few command lines ($rcm)"; fi
-expect "the secret is in no process environment while the library runs" "${le:-?}" 0
-expect "the secret is in no process argv while the library runs" "${lc:-?}" 0
+sample /tmp/sent15 file none
+if [[ ${rdR:-0} -ge 3 ]]; then ok "root sampler could read $rdR process environments, $smR samples"; else bad "root sampler could read only ${rdR:-?} environments"; fi
+if [[ ${rdP:-0} -ge 3 ]]; then ok "postgres sampler could read $rdP process environments, $smP samples"; else bad "postgres sampler could read only ${rdP:-?} environments"; fi
+expect "the secret is in no process environment while the library runs (root sampler)" "${leR:-?}" 0
+expect "the secret is in no process environment while the library runs (postgres sampler)" "${leP:-?}" 0
+expect "the secret is in no process argv while the library runs" "$(( ${lcR:-1} + ${lcP:-1} ))" 0
 expect "login with that secret works (the calls did their job)" "$(login_ok r15 "$sent15")" yes
-# the scanners must be able to fail: a planted sentinel has to be seen
-read -r re le rcm lc < <(sample env)
-if [[ ${le:-0} -ge 1 ]]; then ok "PLANTED in an environment: the environ check sees it ($le hits)"; else bad "PLANTED in an environment: the environ check saw nothing"; fi
-read -r re le rcm lc < <(sample argv)
-if [[ ${lc:-0} -ge 1 ]]; then ok "PLANTED in argv: the argv check sees it ($lc hits)"; else bad "PLANTED in argv: the argv check saw nothing"; fi
+# the scanners must be able to fail: a planted sentinel has to be seen, by EACH sampler
+sample /tmp/sent15 file env
+if [[ ${leR:-0} -ge 1 ]]; then ok "PLANTED in an environment: the root sampler sees it ($leR hits)"; else bad "PLANTED in an environment: the root sampler saw nothing"; fi
+if [[ ${leP:-0} -ge 1 ]]; then ok "PLANTED in an environment: the postgres sampler sees it ($leP hits)"; else bad "PLANTED in an environment: the postgres sampler saw nothing"; fi
+sample /tmp/sent15 file argv
+if [[ ${lcR:-0} -ge 1 ]]; then ok "PLANTED in argv: the root sampler sees it ($lcR hits)"; else bad "PLANTED in argv: the root sampler saw nothing"; fi
+if [[ ${lcP:-0} -ge 1 ]]; then ok "PLANTED in argv: the postgres sampler sees it ($lcP hits)"; else bad "PLANTED in argv: the postgres sampler saw nothing"; fi
+echo "== 15c: --password-env: the variable is the project's own; the library adds no second copy and no argv"
+sample /tmp/sentenv env none
+if [[ ${mxR:-0} -ge 1 ]]; then ok "root sampler saw the container's own copy (max $mxR in one process)"; else bad "root sampler never saw the variable (max ${mxR:-?})"; fi
+if [[ ${mxP:-0} -ge 1 ]]; then ok "postgres sampler saw the container's own copy (max $mxP in one process)"; else bad "postgres sampler never saw the variable (max ${mxP:-?})"; fi
+expect "no process holds the variable twice (root sampler)" "$([[ ${mxR:-0} -le 1 ]] && echo yes)" yes
+expect "no process holds the variable twice (postgres sampler)" "$([[ ${mxP:-0} -le 1 ]] && echo yes)" yes
+expect "the value is in no argv" "$(( ${lcR:-1} + ${lcP:-1} ))" 0
+expect "the role made with --password-env logs in" "$(login_ok r15e "envsecret-${id}")" yes
+sample /tmp/sentenv env copy
+if [[ ${mxR:-0} -ge 2 ]]; then ok "PLANTED second copy: the root sampler sees it (max $mxR)"; else bad "PLANTED second copy: the root sampler saw max ${mxR:-?}"; fi
+if [[ ${mxP:-0} -ge 2 ]]; then ok "PLANTED second copy: the postgres sampler sees it (max $mxP)"; else bad "PLANTED second copy: the postgres sampler saw max ${mxP:-?}"; fi
 
-echo "== 15b: --password-env adds no second copy of the variable"
+echo "== 15b: the same at init time (the library called from an init script, sampled from inside it)"
 mkdir -p "$work/init15b"
 cat >"$work/init15b/01.sh" <<'EOS'
 #!/usr/bin/env bash
 set -euo pipefail
 . /usr/local/lib/catalpa-db/init.sh
-if [ "${USE_LIB:-}" = 1 ]; then catalpa_create_role renv --login --password-env ENVPW 2>/dev/null; fi
+printf '%s' "$ENVPW" >/tmp/sentenv
+sh /probe/sampler.sh /tmp/sentenv /tmp/sample.out /tmp/stopi &
+sp=$!
+sleep 1
+if [ "${USE_LIB:-}" = 1 ]; then
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do catalpa_create_role renv --login --password-env ENVPW 2>/dev/null; done
+fi
+if [ "${PLANT:-}" = 1 ]; then env LEAKED_COPY="$ENVPW" sleep 3; fi
+sleep 1
+touch /tmp/stopi
+wait "$sp"
 env | cut -d= -f1 | sort >/tmp/script-env-names
 echo '\! env' | catalpa_psql postgres | cut -d= -f1 | sort >/tmp/psql-env-names
 EOS
 chmod 0755 "$work/init15b/01.sh"
-envcount() { docker exec -u postgres "$1" sh -c '
-	n=0
-	for f in /proc/[0-9]*/environ; do
-		[ -r "$f" ] || continue
-		if tr "\0" "\n" <"$f" 2>/dev/null | grep -q -F "$ENVPW"; then n=$((n+1)); fi
-	done
-	echo $n' 2>/dev/null; }
-cA=$(start 15a -v "$work/su:/run/secrets:ro" -v "$work/init15b:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password -e "ENVPW=envsecret-${id}" -e USE_LIB=1)
-cB=$(start 15b -v "$work/su:/run/secrets:ro" -v "$work/init15b:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password -e "ENVPW=envsecret-${id}")
-ready "$cA" || bad "start with library"
-ready "$cB" || bad "start without library"
-nA=$(envcount "$cA"); nB=$(envcount "$cB")
-if [[ ${nB:-0} -ge 1 ]]; then ok "baseline: the variable is in $nB environments by the test's own doing"; else bad "baseline found no copy (scan broken)"; fi
-expect "with the library call at init: same number of copies" "$nA" "$nB"
+init15() { # init15 NAME [extra -e ...]: container with the init script; waits until ready
+	local c
+	c=$(start "15$1" -v "$work/su:/run/secrets:ro" -v "$work/probe:/probe:ro" -v "$work/init15b:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password -e "ENVPW=envsecret-${id}" "${@:2}")
+	ready "$c" || bad "init container $1 starts"
+	I15=$c
+}
+init15 a -e USE_LIB=1; cA=$I15
+init15 b; cB=$I15
+init15 p -e USE_LIB=1 -e PLANT=1; cP=$I15
+mx_of() { docker exec "$1" cut -d' ' -f5 /tmp/sample.out; }
+nA=$(mx_of "$cA"); nB=$(mx_of "$cB"); nP=$(mx_of "$cP")
+if [[ ${nB:-0} -ge 1 ]]; then ok "baseline: the variable is in the environments by the test's own doing (max $nB per process)"; else bad "baseline found no copy (scan broken)"; fi
+expect "with 15 library calls at init: no process holds a second copy" "$nA" "$nB"
+if [[ ${nP:-0} -ge 2 ]]; then ok "PLANTED second copy at init: seen (max $nP)"; else bad "PLANTED second copy at init: saw max ${nP:-?}"; fi
 expect "the role made with --password-env exists" "$(docker exec -u postgres "$cA" psql -X -At -U postgres -c "select count(*) from pg_roles where rolname='renv'")" 1
 # the stock entrypoint hands the superuser password to init scripts; psql (and what it runs) must not get it
 expect_has "baseline: the init script's own environment has POSTGRES_PASSWORD (stock entrypoint)" "POSTGRES_PASSWORD" "$(docker exec "$cA" cat /tmp/script-env-names)"
@@ -379,14 +417,17 @@ expect_has "baseline: ... and PGPASSWORD" "PGPASSWORD" "$(docker exec "$cA" cat 
 if [[ $(docker exec "$cA" sh -c 'wc -l </tmp/psql-env-names') -ge 3 ]]; then ok "psql's own environment was captured"; else bad "psql's environment capture is empty"; fi
 expect_not "psql run by the library has no POSTGRES_PASSWORD" "POSTGRES_PASSWORD" "$(docker exec "$cA" cat /tmp/psql-env-names)"
 expect_not "psql run by the library has no PGPASSWORD" "PGPASSWORD" "$(docker exec "$cA" cat /tmp/psql-env-names)"
-docker rm -f -v "$cA" "$cB" >/dev/null 2>&1
+docker rm -f -v "$cA" "$cB" "$cP" >/dev/null 2>&1
 
 echo "== 17: no secret in the server log or container output"
 sent17="SENTINEL17pw${id}zz"
 put /tmp/sent17 "$sent17"
 put /tmp/conf-log "log_statement = 'all'
 log_min_duration_statement = 0
-log_min_error_statement = error"
+log_min_error_statement = error
+log_min_duration_sample = 0
+log_statement_sample_rate = 1
+log_transaction_sample_rate = 1"
 docker exec "$C" sh -c 'cp /tmp/conf-log /etc/postgresql/conf.d/99-log.conf && chown postgres /etc/postgresql/conf.d/99-log.conf'
 sq "select pg_reload_conf()" >/dev/null
 sleep 1
@@ -396,6 +437,22 @@ expect_has "baseline: a plain statement shows up in the log" "marker-17-visible"
 lib create-role r17 --login --secret-file /tmp/sent17 >/dev/null 2>&1
 lib set-password r17 --secret-file /tmp/sent17 >/dev/null 2>&1
 expect "success path: the secret is not in docker logs" "$(docker logs "$C" 2>&1 | grep -c -F "$sent17")" 0
+lib create-role r17e --login --password-env ENVPW >/dev/null 2>&1
+expect "--password-env path: the value is not in docker logs" "$(docker logs "$C" 2>&1 | grep -c -F "envsecret-${id}")" 0
+# sampled statement logging alone (statement/duration logging off server-wide, sampling at 100%)
+put /tmp/conf-log2 "log_statement = 'none'
+log_min_duration_statement = -1
+log_min_duration_sample = 0
+log_statement_sample_rate = 1
+log_transaction_sample_rate = 1"
+docker exec "$C" sh -c 'cp /tmp/conf-log2 /etc/postgresql/conf.d/99-log.conf'
+sq "select pg_reload_conf()" >/dev/null; sleep 1
+sq "select 'marker-17-sampled'" >/dev/null
+expect_has "baseline: sampled logging shows a plain statement" "marker-17-sampled" "$(docker logs "$C" 2>&1)"
+lib set-password r17 --secret-file /tmp/sent17 >/dev/null 2>&1
+expect "sampled logging: the secret is not in docker logs" "$(docker logs "$C" 2>&1 | grep -c -F "$sent17")" 0
+docker exec "$C" sh -c 'cp /tmp/conf-log /etc/postgresql/conf.d/99-log.conf'
+sq "select pg_reload_conf()" >/dev/null; sleep 1
 # a failing statement: every statement is refused by the server, the password statement included
 sq "alter database postgres set default_transaction_read_only = on" >/dev/null
 run lib set-password r17 --secret-file /tmp/sent17
@@ -412,6 +469,21 @@ if [[ $(docker logs "$C" 2>&1 | grep -c -F "$sent17") -ge 1 ]]; then ok "PLANTED
 docker exec "$C" rm -f /etc/postgresql/conf.d/99-log.conf
 sq "select pg_reload_conf()" >/dev/null
 
+echo "== 17b: pg_stat_statements does not keep the password statement"
+sent17b="SENTINEL17bpw${id}zz"
+mkdir -p "$work/pss" && printf '%s' "$sent17b" >"$work/pss/sent" && chmod 0644 "$work/pss/sent"
+cs=${prefix}-pss
+docker run -d --name "$cs" -v "$work/su:/run/secrets:ro" -v "$work/pss:/pss:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password "$image" postgres -c shared_preload_libraries=pg_stat_statements >/dev/null 2>&1
+ready "$cs" || bad "pg_stat_statements container starts"
+docker exec -u postgres "$cs" psql -X -At -U postgres -c 'create extension pg_stat_statements' >/dev/null 2>&1
+docker exec -u postgres "$cs" catalpa-db create-role r17b --login --secret-file /pss/sent >/dev/null 2>&1
+docker exec -u postgres "$cs" catalpa-db set-password r17b --secret-file /pss/sent >/dev/null 2>&1
+pss_count() { docker exec -u postgres "$cs" psql -X -At -U postgres -c "select count(*) from pg_stat_statements where query like '%${1}%'" 2>&1; }
+docker exec -u postgres "$cs" psql -X -At -U postgres -c "select '$sent17b'" >/dev/null 2>&1
+if [[ $(pss_count "$sent17b") -ge 1 ]]; then ok "PLANTED: pg_stat_statements shows a statement carrying the sentinel"; else bad "PLANTED: pg_stat_statements saw nothing (check is blind)"; fi
+expect "the library's ALTER ROLE ... PASSWORD is not in pg_stat_statements" "$(pss_count 'ALTER ROLE')" 0
+docker rm -f -v "$cs" >/dev/null 2>&1
+
 echo "== 18: the three example init scripts on an empty volume, describe against golden files"
 secrets_for() { # secrets_for DIR: password files for the examples
 	mkdir -p "$1"
@@ -427,7 +499,7 @@ run_example() { # run_example NAME FILE [extra -e args...]
 	c=$(start "ex-$name" -v "$work/ex:/run/secrets:ro" -v "$d:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
 		-e DJANGO_DB_USER=dj -e DJANGO_DB=djdb -e METABASE_DB_USER=mb -e METABASE_DB=mbdb "$@")
 	ready "$c" || { bad "example $name starts"; docker logs "$c" 2>&1 | tail -5 | sed 's/^/      /'; }
-	echo "$c"
+	RX=$c
 }
 golden() { # golden NAME CONTAINER
 	local want="$here/golden/$1.describe" got
@@ -435,12 +507,12 @@ golden() { # golden NAME CONTAINER
 	if [[ -n $UPDATE_GOLDEN ]]; then printf '%s\n' "$got" >"$want"; ok "$1: golden file written"; return; fi
 	if [[ "$got" == "$(cat "$want")" ]]; then ok "$1: describe matches the golden file"; else bad "$1: describe differs from tests/golden/$1.describe"; diff <(echo "$got") "$want" | head -20 | sed 's/^/      /'; fi
 }
-cx=$(run_example owner owner-model.sh); golden owner-model "$cx"
+run_example owner owner-model.sh; cx=$RX; golden owner-model "$cx"
 expect "owner-model: Django role logs in with its secret" "$(docker exec -e PGPASSWORD=pw-django_db_password-fixed "$cx" psql -X -At -h "$(docker exec "$cx" hostname -i | awk '{print $1}')" -U dj -d djdb -c 'select 1' 2>/dev/null)" 1
 docker rm -f -v "$cx" >/dev/null 2>&1
-cx=$(run_example grant "grant-all.sh" -e DJANGO_APP_DB_USER=app -e DJANGO_APP_DB=appdb -e DJANGO_APP_DB_PASSWORD=apppw-fixed); golden grant-all "$cx"
+run_example grant "grant-all.sh" -e DJANGO_APP_DB_USER=app -e DJANGO_APP_DB=appdb -e DJANGO_APP_DB_PASSWORD=apppw-fixed; cx=$RX; golden grant-all "$cx"
 docker rm -f -v "$cx" >/dev/null 2>&1
-cx=$(run_example cross cross-db.sh); golden cross-db "$cx"
+run_example cross cross-db.sh; cx=$RX; golden cross-db "$cx"
 docker rm -f -v "$cx" >/dev/null 2>&1
 
 echo "== 19: an init-time failure aborts the init and the container"
@@ -454,14 +526,26 @@ set -euo pipefail
 . /usr/local/lib/catalpa-db/init.sh
 catalpa_create_role ok19 --login --secret-file /run/secrets/good
 catalpa_create_role bad19 --login --secret-file /run/secrets/missing
-touch /tmp/init-continued
+echo CATALPA-TEST-INIT-CONTINUED
 EOS
 chmod 0755 "$work/init19/01.sh"
 c=$(start 19 -v "$work/s19:/run/secrets:ro" -v "$work/init19:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
 ec=$(exited "$c")
 expect "the container exits non-zero" "$([[ $ec != 0 && $ec != running ]] && echo yes)" yes
 expect_has "the log names the failing function and file" "catalpa-db: create_role" "$(docker logs "$c" 2>&1)"
-expect_not "the script did not continue past the failure" "init-continued" "$(docker logs "$c" 2>&1)"
+expect_not "the script did not continue past the failure" "CATALPA-TEST-INIT-CONTINUED" "$(docker logs "$c" 2>&1)"
+# a restart does NOT redo or flag the failed init: the cluster is initialised, comes up, and lacks the role
+docker start "$c" >/dev/null 2>&1
+ready "$c" || bad "restart after a failed init comes up"
+expect_has "restart: the stock entrypoint skips initialisation" "Skipping initialization" "$(docker logs "$c" 2>&1)"
+expect "restart: the role after the failure is missing (remove the volume and start again)" "$(docker exec -u postgres "$c" psql -X -At -U postgres -c "select count(*) from pg_roles where rolname='bad19'" 2>&1)" 0
+docker rm -f -v "$c" >/dev/null 2>&1
+# baseline: the same script without the failing call does print the marker (so the check above can see it)
+mkdir -p "$work/init19ok"
+grep -v bad19 "$work/init19/01.sh" >"$work/init19ok/01.sh"; chmod 0755 "$work/init19ok/01.sh"
+c=$(start 19ok -v "$work/s19:/run/secrets:ro" -v "$work/init19ok:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
+ready "$c" || bad "baseline init starts"
+expect_has "baseline: without the failing call the script continues and the marker is in the log" "CATALPA-TEST-INIT-CONTINUED" "$(docker logs "$c" 2>&1)"
 docker rm -f -v "$c" >/dev/null 2>&1
 
 echo "== 20: the same calls as root (docker exec default) and in a --user postgres container"
@@ -482,6 +566,61 @@ run libroot create-database rootdb rootcall
 expect "create_database via docker exec as root" "$rc" 0
 run libroot grant-readonly rootdb --owner rootcall --to r10
 expect "grant_readonly via docker exec as root" "$rc" 0
+
+echo "== 21: from a sourced script under set -euo pipefail, a bad secret exits 65 with a message (not silently with 10-13)"
+for f in s2cr s2bom s2nl s2empty s2ws s2multi; do
+	run docker exec -u postgres "$C" bash -c 'set -euo pipefail; . /usr/local/lib/catalpa-db/init.sh; catalpa_create_role "$1" --login --secret-file "$2"; echo AFTER-THE-CALL' _ "e21_$f" "/tmp/$f"
+	expect "$f under set -e: exit 65" "$rc" 65
+	expect_has "$f under set -e: a message names the function" "catalpa-db: create_role" "$out"
+	expect_not "$f under set -e: the script stopped" "AFTER-THE-CALL" "$out"
+done
+run docker exec -u postgres "$C" bash -c 'set -euo pipefail; . /usr/local/lib/catalpa-db/init.sh; catalpa_check_secret_file /tmp/s2cr lbl'
+expect "check_secret_file under set -e: exit 65" "$rc" 65
+
+echo "== 21b: --password-env names the library strips from psql are refused (they would CLEAR the password)"
+put /tmp/s21 "orig21-$id"
+lib create-role r21 --login --secret-file /tmp/s21 >/dev/null 2>&1
+for v in POSTGRES_PASSWORD PGPASSWORD PGHOST; do
+	run docker exec -u postgres -e "$v=zzz-21" "$C" catalpa-db set-password r21 --password-env "$v"
+	expect "set_password --password-env $v: exit 64" "$rc" 64
+	run docker exec -u postgres -e "$v=zzz-21" "$C" catalpa-db create-role r21 --login --password-env "$v"
+	expect "create_role --password-env $v: exit 64" "$rc" 64
+	expect "the old password still works after $v" "$(login_ok r21 "orig21-$id")" yes
+done
+
+echo "== 21c: a secret file must be a regular file (a pipe would be consumed by the check, then read empty)"
+run bash -c "printf 'pipe-secret' | docker exec -i -u postgres '$C' catalpa-db set-password r21 --secret-file /dev/stdin"
+expect "/dev/stdin: exit 65" "$rc" 65
+expect_has "/dev/stdin: says it is not a regular file" "not a regular file" "$out"
+run bash -c "printf 'pipe-secret' | docker exec -i -u postgres '$C' catalpa-db create-role r21 --login --secret-file /dev/fd/0"
+expect "/dev/fd/0: exit 65" "$rc" 65
+expect "the old password still works after the pipe attempts" "$(login_ok r21 "orig21-$id")" yes
+docker exec "$C" ln -sf /tmp/s21 /tmp/s21link
+run lib create-role r21 --login --secret-file /tmp/s21link
+expect "a symlink to a regular file works (like /run/secrets)" "$rc" 0
+
+echo "== 21d: backstop: an empty value is never sent as a password"
+run docker exec -u postgres "$C" bash -c '. /usr/local/lib/catalpa-db/init.sh; _catalpa_validate_secret() { :; }; catalpa_set_password r21 --password-env SURELY_UNSET_VAR'
+if [[ $rc -ne 0 ]]; then ok "set_password with validation bypassed and an empty value fails (exit $rc)"; else bad "empty value accepted"; fi
+expect_has "the backstop says why" "empty password" "$out"
+expect "the old password still works" "$(login_ok r21 "orig21-$id")" yes
+
+echo "== 21e: names"
+run lib create-role "$(printf 'é%.0s' $(seq 1 40))" --login --no-password
+expect "40 x é (80 bytes) is refused: names count bytes" "$rc" 64
+run lib create-role ok21 --login --no-password --member-of postgres
+expect "--member-of a superuser role: exit 64" "$rc" 64
+expect "... and no role was left behind" "$(role_exists ok21)" 0
+run lib create-role ok21b --login --no-password --member-of no_such_role_21
+expect "--member-of a missing role: exit 66" "$rc" 66
+expect "... and no passwordless LOGIN role was left behind" "$(role_exists ok21b)" 0
+run lib create-database 'we=ird' o7
+expect "a database named with '=': ok (passed as a quoted dbname)" "$rc" 0
+expect "describe still works with such a database present" "$(lib describe >/dev/null 2>&1; echo $?)" 0
+expect_has "... and lists it" "we=ird" "$(lib describe 2>&1)"
+run lib create-database 'postgresql://x' o7
+expect "a database named like a URI: ok" "$rc" 0
+expect "describe works with that too" "$(lib describe >/dev/null 2>&1; echo $?)" 0
 
 echo
 echo "passed: $pass  failed: $fail"
