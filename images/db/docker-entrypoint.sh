@@ -14,6 +14,10 @@ _reconcile_pg18_data_layout() {
 	local pgdata="${_pgdata}"
 	# PG 17 keeps the cluster in …/data itself: there is no versioned layout to move into.
 	[[ "${_pg_major}" -ge 18 ]] || return 0
+	# PGDATA at or inside the legacy path (e.g. PGDATA=/var/lib/postgresql/data/pgdata, the PG 17 style): the
+	# cluster is where its project put it, there is nothing to move, and the steps below would treat its parent
+	# as a stale tree and delete it.
+	[[ "${pgdata}/" != "${_legacy}/"* ]] || return 0
 
 	# pgBackRest / older stacks restored to …/data — move into the PG 18 layout.
 	if [[ -s "${_legacy}/PG_VERSION" ]] && [[ ! -s "${pgdata}/PG_VERSION" ]]; then
@@ -109,15 +113,16 @@ if [[ ! -f "$_managed_pgbr" ]]; then
 fi
 
 # pgBackRest from the environment (catalpa-workspace-tooling #149, docs/PGBACKREST_ENV.md).
-# Does NOTHING (no helper call, no drop-in, no message) unless the literal marker
-# CATALPA_PGBACKREST_SECRET_FILES=1 is set. The project's compose file sets it for db; it keeps the image inert
+# Does NOTHING (no helper call, no drop-in) unless the literal marker
+# CATALPA_PGBACKREST_SECRET_FILES=1 is set (silent when it is unset or 0; a warning for any other value). The project's compose file sets it for db; it keeps the image inert
 # when it is started some other way (by hand, an older compose file) with a stanza in its environment.
 # BERO_PGBACKREST_SECRET_FILES=1 is accepted as a DEPRECATED alias (with a warning) for one contract version
-# and is removed in contract 2. The marker
+# and is removed in contract 2; when CATALPA_ is set (non-empty) it decides and the alias is ignored. The marker
 # is not in the PGBACKREST_ namespace (pgBackRest warns about unknown PGBACKREST_* variables), and
 # PGBACKREST_STANZA alone is not enough to start writing config.
 #   marker unset                    -> strict no-op (the image behaves as before)
-#   marker set, no PGBACKREST_STANZA -> no archiving, no conf, no error (an env without backups)
+#   marker set, no PGBACKREST_STANZA -> no archiving, no conf, no error, one notice line (an env without backups)
+#   marker set + stanza, not root    -> refuses to start (the helper needs root)
 #   marker set + stanza             -> both secret files must exist and be non-empty, else the
 #                                      container refuses to start (a database that archives into
 #                                      a failing command fills the disk with WAL while looking healthy)
@@ -129,16 +134,39 @@ fi
 # 30-pgbackrest-archive.conf on purpose: on quadlet hosts that is a bind mount of a host file and must
 # not be written through. Both set the same command, and the later name wins.
 _pgbackrest_from_env() {
-  if [[ "${CATALPA_PGBACKREST_SECRET_FILES:-}" != "1" ]]; then
-    [[ "${BERO_PGBACKREST_SECRET_FILES:-}" == "1" ]] || return 0
+  # Which variable decides: CATALPA_ if it is set (non-empty), else the BERO_ alias. Only the literal 1 enables;
+  # 0 is off and silent; anything else is off and says so (true/yes would otherwise be a silent no-op).
+  local marker="" value=""
+  if [[ -n "${CATALPA_PGBACKREST_SECRET_FILES:-}" ]]; then
+    marker=CATALPA_PGBACKREST_SECRET_FILES value="${CATALPA_PGBACKREST_SECRET_FILES}"
+  elif [[ -n "${BERO_PGBACKREST_SECRET_FILES:-}" ]]; then
+    marker=BERO_PGBACKREST_SECRET_FILES value="${BERO_PGBACKREST_SECRET_FILES}"
+  else
+    return 0
+  fi
+  if [[ "$value" != "1" ]]; then
+    [[ "$value" == "0" ]] || echo "postgres-entrypoint: warning: ${marker}=${value} is ignored: only the literal 1 enables the pgBackRest secret-files step (0 disables it)." >&2
+    return 0
+  fi
+  if [[ "$marker" == BERO_PGBACKREST_SECRET_FILES ]]; then
     echo "postgres-entrypoint: warning: BERO_PGBACKREST_SECRET_FILES=1 is a deprecated alias and will stop working in db image contract 2: set CATALPA_PGBACKREST_SECRET_FILES=1 instead." >&2
   fi
-  [[ -n "${PGBACKREST_STANZA:-}" ]] || return 0
+  if [[ -z "${PGBACKREST_STANZA:-}" ]]; then
+    echo "postgres-entrypoint: notice: ${marker}=1 but PGBACKREST_STANZA is not set: no backups are configured (no archiving, no pgBackRest conf written)." >&2
+    return 0
+  fi
+  # The helper needs root (it writes a 0600 file and drops to postgres with gosu). A container started as
+  # another user (compose `user: postgres`) cannot run it: say so rather than fail on a permission error.
+  if [[ "$(id -u)" != 0 ]]; then
+    echo "postgres-entrypoint: refusing to start: ${marker}=1 and PGBACKREST_STANZA is set, but this container runs as uid $(id -u) and the secret-files step needs root (the helper pgbackrest-secret-conf writes the 0600 conf and drops to postgres with gosu)." >&2
+    echo "postgres-entrypoint: run db as root (remove \`user:\` from the compose service; the stock entrypoint drops to postgres), or unset ${marker} and PGBACKREST_STANZA to run without backups." >&2
+    exit 1
+  fi
   local key_file="/run/secrets/pgbackrest_s3_key" secret_file="/run/secrets/pgbackrest_s3_key_secret"
   local f
   for f in "$key_file" "$secret_file"; do
     if [[ ! -s "$f" ]]; then
-      echo "postgres-entrypoint: refusing to start: CATALPA_PGBACKREST_SECRET_FILES=1 and PGBACKREST_STANZA is set, but secret file $f is missing or empty." >&2
+      echo "postgres-entrypoint: refusing to start: ${marker}=1 and PGBACKREST_STANZA is set, but secret file $f is missing or empty." >&2
       echo "postgres-entrypoint: the compose secrets pgbackrest_s3_key and pgbackrest_s3_key_secret (sources PGBR_S3_WRITE_KEY / PGBR_S3_WRITE_SECRET) must both carry a value, or PGBACKREST_STANZA must be unset (no backups)." >&2
       exit 1
     fi
@@ -158,7 +186,7 @@ _pgbackrest_from_env() {
   /usr/local/bin/pgbackrest-secret-conf --user postgres
   mkdir -p /etc/postgresql/conf.d
   printf '%s\n' \
-    '# Written by postgres-entrypoint.sh at container start (CATALPA_PGBACKREST_SECRET_FILES=1, PGBACKREST_STANZA set).' \
+    "# Written by postgres-entrypoint.sh at container start (${marker}=1, PGBACKREST_STANZA set)." \
     '# archive_command inherits the container environment: stanza and repository are PGBACKREST_*.' \
     'wal_level = replica' \
     'archive_mode = on' \
@@ -195,12 +223,14 @@ _check_postgres_password_file() {
 _check_postgres_password_file "$@"
 
 # First init with no init scripts: say so once (the cluster then holds only the superuser). The image ships
-# no default init; a project adds its own *.sh under /docker-entrypoint-initdb.d.
+# no default init; a project adds its own under /docker-entrypoint-initdb.d. The stock entrypoint runs
+# *.sh, *.sql, *.sql.gz, *.sql.xz and *.sql.zst, so any of them counts.
 _notice_no_init_scripts() {
   [[ "${1:-}" == 'postgres' ]] || return 0
   [[ ! -s "${_pgdata}/PG_VERSION" ]] || return 0
   compgen -G '/docker-entrypoint-initdb.d/*.sh' >/dev/null && return 0
-  echo "postgres-entrypoint: notice: /docker-entrypoint-initdb.d has no *.sh: the new cluster will hold only the superuser. A project adds its own init scripts there." >&2
+  compgen -G '/docker-entrypoint-initdb.d/*.sql*' >/dev/null && return 0
+  echo "postgres-entrypoint: notice: /docker-entrypoint-initdb.d has no init scripts (*.sh, *.sql, *.sql.gz): the new cluster will hold only the superuser. A project adds its own init scripts there." >&2
 }
 _notice_no_init_scripts "$@"
 

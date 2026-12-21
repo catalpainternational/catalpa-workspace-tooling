@@ -22,7 +22,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker build -q -t "$image" "$here/.." >/dev/null
+# shellcheck disable=SC1091
+. "$here/../bases.env"
+docker build -q -t "$image" --build-arg PG_MAJOR=18 --build-arg "BASE_DIGEST=$BASE_DIGEST_18" "$here/.." >/dev/null
 
 cat >"$work/compose.yaml" <<YAML
 services:

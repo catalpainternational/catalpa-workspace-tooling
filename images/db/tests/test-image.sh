@@ -113,10 +113,35 @@ expect_has "label io.catalpa.db.flavour=plain" '"io.catalpa.db.flavour":"plain"'
 expect_has "label io.catalpa.db.pg-major=$PG_MAJOR" "\"io.catalpa.db.pg-major\":\"$PG_MAJOR\"" "$labels"
 expect_has "label org.opencontainers.image.version" 'org.opencontainers.image.version' "$labels"
 
+echo "== tools the contract needs (rows 1, 6, 8)"
+for t in gosu pg_ctl pgbackrest psql pg_isready; do
+	expect "$t is on PATH" "$(docker run --rm --entrypoint sh "$image" -c "command -v $t >/dev/null && echo yes")" yes
+done
+expect "CA bundle is installed" "$(docker run --rm --entrypoint test "$image" -s /etc/ssl/certs/ca-certificates.crt && echo yes)" yes
+expect "postgres user exists, uid 999" "$(docker run --rm --entrypoint id "$image" -u postgres)" 999
+
+echo "== build refuses a base that is not the asked-for major, and a missing digest"
+other=18; [[ $PG_MAJOR == 18 ]] && other=17
+var="BASE_DIGEST_${other}"
+if docker build --progress=plain -t "${prefix}-mismatch:t" --build-arg "PG_MAJOR=$other" --build-arg "BASE_DIGEST=$BASE_DIGEST" "$src" >"$work/mismatch.log" 2>&1; then
+	bad "PG_MAJOR=$other with the PG $PG_MAJOR digest must fail the build"
+	docker image rm -f "${prefix}-mismatch:t" >/dev/null 2>&1
+else
+	ok "PG_MAJOR=$other with the PG $PG_MAJOR digest fails the build"
+	expect_has "the failure names both majors" "PG_MAJOR=$other was asked for, but BASE_DIGEST is a PG $PG_MAJOR image" "$(cat "$work/mismatch.log")"
+fi
+if docker build -q -t "${prefix}-nodigest:t" --build-arg "PG_MAJOR=$PG_MAJOR" "$src" >"$work/nodigest.log" 2>&1; then
+	bad "no BASE_DIGEST must fail the build"
+	docker image rm -f "${prefix}-nodigest:t" >/dev/null 2>&1
+else
+	ok "no BASE_DIGEST fails the build"
+fi
+
 echo "== helper (contract v1)"
 expect "helper reports contract version 1" "$(docker run --rm --entrypoint /usr/local/bin/pgbackrest-secret-conf "$image" --version)" 1
 if docker run --rm --entrypoint sh -v "$here:/t:ro" "$image" /t/helper-test.sh >"$work/helper.log" 2>&1; then
-	ok "the helper's own suite passes in the real image ($(grep -c '^PASS' "$work/helper.log") cases)"
+	ok "the helper's own suite passes in the real image"
+	expect "the helper's suite ran 32 cases" "$(grep -c '^PASS' "$work/helper.log")" 32
 else
 	bad "the helper's own suite passes in the real image"
 	grep '^FAIL' "$work/helper.log" | sed 's/^/      /'
@@ -126,11 +151,7 @@ echo "== case 1: no init scripts, no backups: starts, prints the notice once"
 c=$(start 1 -v "$work/secrets:/run/secrets:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
 if ready "$c"; then ok "starts"; else bad "starts"; fi
 logs=$(docker logs "$c" 2>&1)
-expect_has "notice: no init scripts" "has no *.sh" "$logs"
-docker restart "$c" >/dev/null 2>&1
-ready "$c" || true
-expect "the notice is printed at first init only" "$(docker logs "$c" 2>&1 | grep -c 'has no \*.sh')" 1
-expect_has "pg_hba.conf of the image is the one in PGDATA" "scram-sha-256" "$(docker exec "$c" cat "$(docker exec "$c" sh -c 'echo $PGDATA')/pg_hba.conf")"
+expect_has "notice: no init scripts" "has no init scripts" "$logs"
 echo "== case 9: password file, fresh cluster: the password is in no process environment"
 envl=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")
 expect_has "POSTGRES_PASSWORD_FILE points at the secret" "POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password" "$envl"
@@ -139,6 +160,11 @@ expect_not "password not in docker inspect" "$PW" "$(docker inspect "$c")"
 read -r nread leak < <(proc_scan "$c" "$PW")
 if [[ ${nread:-0} -ge 3 ]]; then ok "read $nread process environments as postgres"; else bad "read $nread process environments as postgres (too few)"; fi
 expect "password in no process environment" "${leak:-?}" 0
+# restart: the notice is for the first init only
+docker restart "$c" >/dev/null 2>&1
+ready "$c" || true
+expect "the notice is printed at first init only" "$(docker logs "$c" 2>&1 | grep -c 'has no init scripts')" 1
+expect_has "pg_hba.conf of the image is the one in PGDATA" "scram-sha-256" "$(docker exec "$c" cat "$(docker exec "$c" sh -c 'echo $PGDATA')/pg_hba.conf")"
 docker rm -f -v "$c" >/dev/null 2>&1
 
 echo "== case 2: marker unset, stanza and keys present: strict no-op"
@@ -165,7 +191,8 @@ c=$(start 4b -v "$work/secrets:/run/secrets:ro" -e POSTGRES_PASSWORD_FILE=/run/s
 if ready "$c"; then ok "starts"; else bad "starts"; fi
 expect "10-secret.conf written" "$(docker exec "$c" stat -c '%a %U' /etc/pgbackrest/conf.d/10-secret.conf)" "600 postgres"
 expect_has "warning names the deprecated alias and the new name" "deprecated alias" "$(docker logs "$c" 2>&1)"
-expect_has "warning says what to set" "CATALPA_PGBACKREST_SECRET_FILES=1" "$(docker logs "$c" 2>&1)"
+expect_has "warning says what to set" "set CATALPA_PGBACKREST_SECRET_FILES=1 instead" "$(docker logs "$c" 2>&1)"
+expect_has "drop-in header names the variable actually set" "(BERO_PGBACKREST_SECRET_FILES=1," "$(docker exec "$c" cat /etc/postgresql/conf.d/60-pgbackrest-archive-env.conf)"
 docker rm -f -v "$c" >/dev/null 2>&1
 
 echo "== case 5: marker + stanza, no secret files: refuses to start"
@@ -192,6 +219,61 @@ echo "== case 12: POSTGRES_PASSWORD set next to the file: refuses, naming the ca
 c=$(start 12 -v "$work/secrets:/run/secrets:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password -e POSTGRES_PASSWORD=x)
 expect "exits non-zero" "$([[ $(exited "$c") != 0 && $(exited "$c") != running ]] && echo yes)" yes
 expect_has "names the cause" "remove POSTGRES_PASSWORD from the db environment" "$(docker logs "$c" 2>&1)"
+docker rm -f -v "$c" >/dev/null 2>&1
+
+echo "== case 5b: the alias alone, no secret files: the refusal names the variable that is set"
+log=$(docker run --rm -v "$work/nosecrets:/run/secrets:ro" -e PGBACKREST_STANZA=s -e BERO_PGBACKREST_SECRET_FILES=1 "$image" true 2>&1)
+expect_has "names BERO_PGBACKREST_SECRET_FILES=1 in the refusal" "refusing to start: BERO_PGBACKREST_SECRET_FILES=1 and PGBACKREST_STANZA is set" "$log"
+expect_not "does not claim CATALPA_ is set" "refusing to start: CATALPA_PGBACKREST_SECRET_FILES=1" "$log"
+
+echo "== case 6: marker values (fast: runs the entrypoint with 'ls', no server)"
+lsconf() { docker run --rm -v "$work/secrets:/run/secrets:ro" -e PGBACKREST_STANZA=s "$@" "$image" sh -c 'ls /etc/pgbackrest/conf.d' 2>&1; }
+log=$(lsconf -e CATALPA_PGBACKREST_SECRET_FILES=0 -e BERO_PGBACKREST_SECRET_FILES=1)
+expect_not "CATALPA=0 wins over BERO=1: no secret conf" "10-secret" "$log"
+expect_not "CATALPA=0 wins over BERO=1: no warning" "warning" "$log"
+log=$(lsconf -e CATALPA_PGBACKREST_SECRET_FILES= -e BERO_PGBACKREST_SECRET_FILES=1)
+expect_has "CATALPA empty, BERO=1: the alias is used" "10-secret" "$log"
+expect_has "CATALPA empty, BERO=1: deprecation warning" "deprecated alias" "$log"
+log=$(lsconf -e CATALPA_PGBACKREST_SECRET_FILES=1 -e BERO_PGBACKREST_SECRET_FILES=1)
+expect_has "both =1: enabled" "10-secret" "$log"
+expect_not "both =1: no deprecation warning" "deprecated" "$log"
+log=$(lsconf -e CATALPA_PGBACKREST_SECRET_FILES=true)
+expect_not "CATALPA=true: not enabled" "10-secret" "$log"
+expect_has "CATALPA=true: says only 1 enables" "only the literal 1 enables" "$log"
+log=$(lsconf -e CATALPA_PGBACKREST_SECRET_FILES=0)
+expect_not "CATALPA=0: not enabled" "10-secret" "$log"
+expect_not "CATALPA=0: silent" "postgres-entrypoint" "$log"
+log=$(docker run --rm -v "$work/secrets:/run/secrets:ro" -e BERO_PGBACKREST_SECRET_FILES=1 "$image" sh -c 'ls /etc/pgbackrest/conf.d' 2>&1)
+expect_has "marker set, no stanza: says so" "PGBACKREST_STANZA is not set" "$log"
+expect_not "marker set, no stanza: no secret conf" "10-secret" "$log"
+
+echo "== case 8: non-root (--user postgres): starts, accepts a connection, has its conf; the marker is refused"
+vol8="${prefix}-v8"
+docker volume create "$vol8" >/dev/null
+if [[ $PG_MAJOR -ge 18 ]]; then mnt8=/var/lib/postgresql; else mnt8=/var/lib/postgresql/data; fi
+c=$(start 8 --user postgres -v "$vol8:$mnt8" -v "$work/secrets:/run/secrets:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
+if ready "$c"; then ok "starts as postgres"; else bad "starts as postgres"; docker logs "$c" 2>&1 | tail -4 | sed 's/^/      /'; fi
+expect "the server runs as uid 999" "$(docker exec "$c" id -u)" 999
+expect "accepts a connection" "$(docker exec "$c" psql -U postgres -h 127.0.0.1 -Atc 'select 1' 2>/dev/null)" 1
+expect "postgresql.conf written" "$(docker exec "$c" test -s /etc/postgresql/postgresql.conf && echo yes)" yes
+expect "pgbackrest.conf present" "$(docker exec "$c" test -s /etc/pgbackrest/pgbackrest.conf && echo yes)" yes
+expect "conf.d stub written" "$(docker exec "$c" test -s /etc/pgbackrest/conf.d/50-managed.conf && echo yes)" yes
+docker restart "$c" >/dev/null 2>&1
+if ready "$c"; then ok "restarts as postgres"; else bad "restarts as postgres"; fi
+docker rm -f -v "$c" >/dev/null 2>&1
+log=$(docker run --rm --user postgres -v "$work/secrets:/run/secrets:ro" -e PGBACKREST_STANZA=s -e CATALPA_PGBACKREST_SECRET_FILES=1 "$image" true 2>&1)
+expect_has "marker + stanza as non-root: refuses and says the helper needs root" "needs root" "$log"
+expect_not "marker + stanza as non-root: no secret conf written" "10-secret" "$(docker run --rm --user postgres -v "$work/secrets:/run/secrets:ro" -e PGBACKREST_STANZA=s -e CATALPA_PGBACKREST_SECRET_FILES=1 "$image" sh -c 'ls /etc/pgbackrest/conf.d' 2>&1)"
+docker run --rm --user postgres -v "$work/secrets:/run/secrets:ro" -e PGBACKREST_STANZA=s -e CATALPA_PGBACKREST_SECRET_FILES=1 "$image" true >/dev/null 2>&1
+expect "marker + stanza as non-root: exits non-zero" "$([[ $? != 0 ]] && echo yes)" yes
+log=$(docker run --rm --user postgres -v "$work/secrets:/run/secrets:ro" -e CATALPA_PGBACKREST_SECRET_FILES=1 "$image" true 2>&1)
+expect_not "marker without stanza as non-root: not refused (no backups configured)" "needs root" "$log"
+
+echo "== case 3: an init *.sql file counts as an init script: no notice"
+mkdir -p "$work/initsql" && printf 'select 1;\n' >"$work/initsql/10-a.sql"
+c=$(start 3 -v "$work/secrets:/run/secrets:ro" -v "$work/initsql:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
+ready "$c" || bad "starts"
+expect_not "no notice when a .sql is present" "has no init scripts" "$(docker logs "$c" 2>&1)"
 docker rm -f -v "$c" >/dev/null 2>&1
 
 echo "== case 13: data layout of PG $PG_MAJOR, and a restart keeps the data"
@@ -228,6 +310,35 @@ if [[ $PG_MAJOR -ge 18 ]]; then
 	docker rm -f -v "$c14" >/dev/null 2>&1
 fi
 docker rm -f -v "$c" >/dev/null 2>&1
+
+if [[ $PG_MAJOR -ge 18 ]]; then
+	echo "== case 15: PGDATA=/var/lib/postgresql/data/pgdata (inside the legacy path), populated volume: a restart keeps the cluster"
+	vol15="${prefix}-v15"
+	docker volume create "$vol15" >/dev/null
+	c15=$(start 15 -v "$vol15:/var/lib/postgresql" -v "$work/secrets:/run/secrets:ro" -e PGDATA=/var/lib/postgresql/data/pgdata -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
+	ready "$c15" || bad "starts"
+	docker exec -u postgres "$c15" psql -U postgres -qAtc 'create table keep(i int); insert into keep values (42)' >/dev/null 2>&1
+	docker restart "$c15" >/dev/null 2>&1
+	ready "$c15" || bad "restarts"
+	expect "the cluster and its data survive the restart" "$(docker exec -u postgres "$c15" psql -U postgres -Atc 'select i from keep' 2>/dev/null)" 42
+	expect "the parent of PGDATA is still there" "$(docker exec "$c15" test -s /var/lib/postgresql/data/pgdata/PG_VERSION && echo yes)" yes
+	docker rm -f -v "$c15" >/dev/null 2>&1
+else
+	echo "== case 13b: PG 17: the PG 18 layout reconcile is a no-op on a populated volume"
+	vol13b="${prefix}-v13b"
+	docker volume create "$vol13b" >/dev/null
+	# PGDATA is .../data; a decoy PG_VERSION and a stray file at the volume root are exactly what the PG 18
+	# reconcile would delete (it would take the cluster with them)
+	c=$(start 13b -v "$vol13b:/var/lib/postgresql" -v "$work/secrets:/run/secrets:ro" -e PGDATA=/var/lib/postgresql/data -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
+	ready "$c" || bad "starts"
+	docker exec "$c" sh -c 'echo 17 >/var/lib/postgresql/PG_VERSION; echo x >/var/lib/postgresql/stray'
+	docker exec -u postgres "$c" psql -U postgres -qAtc 'create table keep(i int); insert into keep values (7)' >/dev/null 2>&1
+	docker restart "$c" >/dev/null 2>&1
+	ready "$c" || bad "restarts"
+	expect "stray file at the volume root untouched" "$(docker exec "$c" test -s /var/lib/postgresql/stray && echo yes)" yes
+	expect "data untouched" "$(docker exec -u postgres "$c" psql -U postgres -Atc 'select i from keep' 2>/dev/null)" 7
+	docker rm -f -v "$c" >/dev/null 2>&1
+fi
 
 echo
 echo "passed: $pass  failed: $fail"
