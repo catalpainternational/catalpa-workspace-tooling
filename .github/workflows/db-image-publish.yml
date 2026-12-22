@@ -90,16 +90,15 @@ jobs:
           echo "index=$(python3 images/db/release/oci_digests.py "$t" index)" >> "$GITHUB_OUTPUT"
           echo "image=$(python3 images/db/release/oci_digests.py "$t" image)" >> "$GITHUB_OUTPUT"
           echo "config=$(python3 images/db/release/oci_digests.py "$t" config)" >> "$GITHUB_OUTPUT"
-      - name: Load the archive; the loaded image is the archive's image
+      - name: Load the archive into the docker daemon; the loaded image is the archive's image
         run: |
-          out=$(docker load -i "${{ runner.temp }}/image.tar")
-          echo "$out"
-          id=$(docker image ls --no-trunc --format '{{.ID}}' | grep -F "${{ steps.dig.outputs.config }}" | head -1 || true)
-          if [ -z "$id" ]; then
-            id=$(sed -n 's/^Loaded image ID: //p' <<<"$out" | head -1)
-          fi
-          [ "$id" = "${{ steps.dig.outputs.config }}" ] || { echo "loaded image id [$id] is not the archive's config digest ${{ steps.dig.outputs.config }}"; exit 1; }
-          docker tag "$id" catalpa-postgres:under-test
+          # docker load cannot read a buildx OCI archive that carries attestations; skopeo reads it, picks the platform image
+          # (skipping the attestation manifests) and writes it to the daemon, where the image ID is the config digest.
+          sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
+          skopeo copy "oci-archive:${{ runner.temp }}/image.tar" docker-daemon:catalpa-postgres:under-test
+          id=$(docker image inspect --format '{{.Id}}' catalpa-postgres:under-test)
+          echo "loaded image id $id; archive config digest ${{ steps.dig.outputs.config }}"
+          [ "$id" = "${{ steps.dig.outputs.config }}" ] || { echo "loaded image id is not the archive's config digest"; exit 1; }
       - name: Facts read from the built image (nothing is hand-written)
         id: facts
         run: |
