@@ -8,6 +8,7 @@
 #   BASE_DIGEST=$(. images/db/bases.env; echo $LEAKY_DIGEST_18) bash images/db/tests/test-image.sh
 #                                                       # case 9 must go RED: a leaky base
 #   bash images/db/tests/leak-check.sh                  # the same, asserting that ONLY case 9 fails (CI job)
+# TEST_IMAGE=<ref> tests an existing image instead of building one (the release workflow tests the image it pushes).
 # Uses `docker build` and `docker run` only (no compose); dummy values only, no S3 account. Everything it creates
 # (containers, volumes, image, temp dir) is removed on exit. Runs on the host's native platform; set
 # DOCKER_DEFAULT_PLATFORM=linux/amd64 to test the amd64 image (slow under emulation).
@@ -29,6 +30,8 @@ fi
 id=$$
 prefix="catalpadbt${id}"
 image="${prefix}:t"
+# TEST_IMAGE=<ref>: test that exact, already built image (the release workflow's) instead of building one here.
+if [[ -n ${TEST_IMAGE:-} ]]; then image=$TEST_IMAGE; built_here=0; else built_here=1; fi
 work=$(mktemp -d)
 pass=0
 fail=0
@@ -36,7 +39,7 @@ fail=0
 cleanup() {
 	docker ps -aq --filter "name=${prefix}-" | xargs -r docker rm -f -v >/dev/null 2>&1 || true
 	docker volume ls -q --filter "name=${prefix}-" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
-	docker image rm -f "$image" >/dev/null 2>&1 || true
+	[[ $built_here -eq 0 ]] || docker image rm -f "$image" >/dev/null 2>&1 || true
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -100,11 +103,15 @@ proc_scan() {
 		echo "$r $l"' sh "$2"
 }
 
-echo "== build the image (PG $PG_MAJOR, base $BASE_DIGEST)"
-docker build -q -t "$image" --build-arg "PG_MAJOR=$PG_MAJOR" --build-arg "BASE_DIGEST=$BASE_DIGEST" "$src" >/dev/null || {
-	echo "build failed"
-	exit 2
-}
+echo "== the image (PG $PG_MAJOR, base $BASE_DIGEST)"
+if [[ $built_here -eq 1 ]]; then
+	docker build -q -t "$image" --build-arg "PG_MAJOR=$PG_MAJOR" --build-arg "BASE_DIGEST=$BASE_DIGEST" "$src" >/dev/null || {
+		echo "build failed"
+		exit 2
+	}
+else
+	echo "  (testing the given image $image)"
+fi
 expect "server major matches PG_MAJOR" "$(docker run --rm --entrypoint sh "$image" -c 'postgres --version' | sed -E 's/.* ([0-9]+)\.[0-9]+.*/\1/')" "$PG_MAJOR"
 expect "base is Debian trixie" "$(docker run --rm --entrypoint sh "$image" -c '. /etc/os-release; echo $VERSION_CODENAME')" trixie
 expect "no USER line: the image runs as root" "$(docker run --rm --entrypoint id "$image" -u)" 0

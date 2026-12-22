@@ -7,6 +7,7 @@
 #   PG_MAJOR=17 bash images/db/tests/test-init-lib.sh     # PG 17
 #   UPDATE_GOLDEN=1 bash images/db/tests/test-init-lib.sh # rewrite tests/golden/*.describe (review the diff!)
 # Cases 15-17 each include a PLANTED sentinel run that has to be seen: it proves the check can fail.
+# TEST_IMAGE=<ref> tests an existing image instead of building one (the release workflow tests the image it pushes).
 # Uses `docker build` and `docker run` only (no compose); dummy values only. Everything it creates is removed on exit.
 # Dummy secrets only; a sentinel is a recognisable string the checks look for.
 set -uo pipefail
@@ -26,6 +27,8 @@ UPDATE_GOLDEN=${UPDATE_GOLDEN:-}
 id=$$
 prefix="catalpainit${id}"
 image="${prefix}:t"
+# TEST_IMAGE=<ref>: test that exact, already built image (the release workflow's) instead of building one here.
+if [[ -n ${TEST_IMAGE:-} ]]; then image=$TEST_IMAGE; built_here=0; else built_here=1; fi
 work=$(mktemp -d)
 pass=0
 fail=0
@@ -33,7 +36,7 @@ fail=0
 cleanup() {
 	docker ps -aq --filter "name=${prefix}-" | xargs -r docker rm -f -v >/dev/null 2>&1 || true
 	docker volume ls -q --filter "name=${prefix}-" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
-	docker image rm -f "$image" >/dev/null 2>&1 || true
+	[[ $built_here -eq 0 ]] || docker image rm -f "$image" >/dev/null 2>&1 || true
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -45,7 +48,7 @@ expect_has() { if grep -q -F -e "$2" <<<"$3"; then ok "$1"; else bad "$1 (missin
 expect_not() { if grep -q -F -e "$2" <<<"$3"; then bad "$1 (found [$2])"; else ok "$1"; fi; }
 
 echo "== build the image (PG $PG_MAJOR)"
-docker build -q -t "$image" --build-arg "PG_MAJOR=$PG_MAJOR" --build-arg "BASE_DIGEST=$BASE_DIGEST" "$src" >/dev/null || { echo "build failed"; exit 2; }
+if [[ $built_here -eq 1 ]]; then docker build -q -t "$image" --build-arg "PG_MAJOR=$PG_MAJOR" --build-arg "BASE_DIGEST=$BASE_DIGEST" "$src" >/dev/null || { echo "build failed"; exit 2; }; fi
 
 mkdir -p "$work/su" "$work/probe"
 printf '%s' "superpw-${id}" >"$work/su/postgres_password"

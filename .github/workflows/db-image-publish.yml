@@ -1,0 +1,248 @@
+name: DB image publish
+
+# Publishes the catalpa db image (images/db, #391) to ghcr.io/catalpainternational/catalpa-postgres.
+#
+#   - A push of a tag db-image-v<MAJOR>.<MINOR>.<PATCH>[-prerelease] is the ONLY thing that can push an image. The
+#     tag must be on main (checked first, before anything is built). Peter cuts it by hand (docs/RELEASING.md); the
+#     v* release workflow does not match it. The on-main check is a guard against mistakes, NOT a security control:
+#     see "Who can publish" in docs/RELEASING.md for the repository settings that make it one.
+#   - A pull request that touches this workflow or the release scripts runs the same jobs as a REHEARSAL: everything
+#     except the push to GHCR, which goes to a throwaway registry service instead (the same script, the same
+#     checks). A pull request, a fork's included, gets `contents: read` and no `packages: write`.
+#   - Nothing is pushed unless the whole test suite (db-image.yml: both test scripts for PG 17/18 on amd64/arm64 and
+#     the leak check) passed AND the very image that is pushed passed both test scripts again (TEST_IMAGE).
+#
+# Jobs: tests -> build (native amd64 and arm64, no QEMU: build, load, test the loaded image, keep the OCI archive)
+#       -> rehearse (pull requests) | publish (tag push; the only job with packages: write).
+on:
+  push:
+    tags: ['db-image-v*']
+  pull_request:
+    # Anything the release builds, tests or runs: a change there must fail on its pull request, not on a real tag.
+    paths:
+      - '.github/workflows/db-image-publish.yml'
+      - '.github/workflows/db-image.yml'
+      - 'images/db/**'
+      - '!images/db/**/*.md'
+
+permissions:
+  contents: read
+
+env:
+  DEST_REPO: ghcr.io/catalpainternational/catalpa-postgres
+
+jobs:
+  guard:
+    name: tag is valid and on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The tag name is valid
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'db-image-v0.0.0' }}
+        run: |
+          tag=$TAG
+          bash images/db/release/db-image-tags.sh compute --git-tag "$tag" --pg-version 18.0 --flavour plain --contract 1 --major 18 >/dev/null
+      - name: The tagged commit is on main (tag push)
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main: releases are cut from main"; exit 1; }
+
+  tests:
+    name: tests (db-image.yml)
+    needs: guard
+    uses: ./.github/workflows/db-image.yml
+
+  build:
+    name: build + test PG${{ matrix.pg }} ${{ matrix.arch }}
+    needs: tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { pg: '17', arch: amd64, runner: ubuntu-latest }
+          - { pg: '18', arch: amd64, runner: ubuntu-latest }
+          - { pg: '17', arch: arm64, runner: ubuntu-24.04-arm }
+          - { pg: '18', arch: arm64, runner: ubuntu-24.04-arm }
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'db-image-v0.0.0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: rel
+        run: |
+          echo "release=${RELEASE_TAG#db-image-v}" >> "$GITHUB_OUTPUT"
+          . images/db/bases.env
+          var="BASE_DIGEST_${{ matrix.pg }}"
+          echo "base=${!var}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (OCI archive with SBOM and provenance, native ${{ matrix.arch }})
+        uses: docker/build-push-action@v6
+        with:
+          context: images/db
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            PG_MAJOR=${{ matrix.pg }}
+            BASE_DIGEST=${{ steps.rel.outputs.base }}
+            IMAGE_VERSION=${{ steps.rel.outputs.release }}
+            GITHUB_REPOSITORY=${{ github.repository }}
+            VCS_REF=${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+      - name: Digests of what was built
+        id: dig
+        run: |
+          t="${{ runner.temp }}/image.tar"
+          echo "index=$(python3 images/db/release/oci_digests.py "$t" index)" >> "$GITHUB_OUTPUT"
+          echo "image=$(python3 images/db/release/oci_digests.py "$t" image)" >> "$GITHUB_OUTPUT"
+      - name: Pull the archive's image back by digest; that is the image under test
+        run: |
+          # docker load cannot read a buildx OCI archive with attestations, and skopeo's docker-daemon route rewrites the
+          # config (a different image ID). So: copy the archive into a throwaway local registry with digests preserved,
+          # check the index digest there equals the archive's, and pull the platform image BY ITS MANIFEST DIGEST. A pull by
+          # digest returns exactly those bytes, so the tested image is the archive's image.
+          sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
+          skopeo copy --all --preserve-digests --dest-tls-verify=false "oci-archive:${{ runner.temp }}/image.tar" docker://localhost:5000/dbtest:archive
+          got=$(docker buildx imagetools inspect localhost:5000/dbtest:archive --format '{{.Manifest.Digest}}')
+          echo "index digest in the local registry $got; archive ${{ steps.dig.outputs.index }}"
+          [ "$got" = "${{ steps.dig.outputs.index }}" ] || { echo "digest changed on the way"; exit 1; }
+          docker pull "localhost:5000/dbtest@${{ steps.dig.outputs.image }}"
+          docker tag "localhost:5000/dbtest@${{ steps.dig.outputs.image }}" catalpa-postgres:under-test
+          docker image inspect --format 'under test: {{.Id}} {{index .RepoDigests 0}}' catalpa-postgres:under-test
+      - name: Facts read from the built image (nothing is hand-written)
+        id: facts
+        run: |
+          img=catalpa-postgres:under-test
+          ver=$(docker run --rm --entrypoint postgres "$img" --version | sed -E 's/^postgres \(PostgreSQL\) ([0-9]+\.[0-9]+).*/\1/')
+          lab() { docker image inspect -f "{{index .Config.Labels \"$1\"}}" "$img"; }
+          {
+            echo "PG_VERSION=$ver"
+            echo "PG_MAJOR=$(lab io.catalpa.db.pg-major)"
+            echo "CONTRACT=$(lab io.catalpa.db.contract)"
+            echo "FLAVOUR=$(lab io.catalpa.db.flavour)"
+            echo "IMAGE_DIGEST=${{ steps.dig.outputs.image }}"
+            echo "INDEX_DIGEST=${{ steps.dig.outputs.index }}"
+          } | tee "${{ runner.temp }}/facts.env"
+          [ "$(lab org.opencontainers.image.version)" = "${{ steps.rel.outputs.release }}" ] || { echo "version label is wrong"; exit 1; }
+          [ "$(lab org.opencontainers.image.revision)" = "${{ github.sha }}" ] || { echo "revision label is wrong"; exit 1; }
+          [ "$(lab org.opencontainers.image.source)" = "https://github.com/${{ github.repository }}" ] || { echo "source label is wrong"; exit 1; }
+          [ "$(lab io.catalpa.db.pg-major)" = "${{ matrix.pg }}" ] || { echo "pg-major label is wrong"; exit 1; }
+          [ "${ver%%.*}" = "${{ matrix.pg }}" ] || { echo "built Postgres $ver is not major ${{ matrix.pg }}"; exit 1; }
+      - name: Test the image that will be pushed (test-image.sh)
+        run: TEST_IMAGE=catalpa-postgres:under-test PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-image.sh
+      - name: Test the image that will be pushed (test-init-lib.sh)
+        run: TEST_IMAGE=catalpa-postgres:under-test PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-init-lib.sh
+      - name: Keep the archive and the facts for the push job
+        run: |
+          d="${{ runner.temp }}/out/db-image-${{ matrix.pg }}-${{ matrix.arch }}"
+          mkdir -p "$d"
+          mv "${{ runner.temp }}/image.tar" "$d/image.tar"
+          cp "${{ runner.temp }}/facts.env" "$d/facts.env"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-image-${{ matrix.pg }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/db-image-${{ matrix.pg }}-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: error
+
+  release-scripts:
+    name: release scripts (tags, guard, OCI digests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash images/db/tests/test-release-tags.sh
+
+  rehearse:
+    name: rehearsal PG${{ matrix.pg }} (local registry, no push to ghcr)
+    if: github.event_name == 'pull_request'
+    needs: [build, release-scripts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['17', '18']
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: db-image-${{ matrix.pg }}-*
+          path: ${{ runner.temp }}/artifacts
+      - uses: docker/setup-buildx-action@v3
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
+      - name: Rehearse the publish (real publish-image.sh, local registry; partial failure, re-run, older release, tampered image, registry error)
+        env:
+          PG: ${{ matrix.pg }}
+          ARTIFACTS: ${{ runner.temp }}/artifacts
+          REG: localhost:5000
+        run: bash images/db/release/rehearse.sh
+
+  publish:
+    name: publish PG${{ matrix.pg }} to ghcr.io
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'db-image-v')
+    needs: [build, release-scripts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One publish at a time across all tags (two releases pushed minutes apart must not interleave on the moving tag).
+    # GitHub keeps at most ONE waiting run per group: if a third is queued, the older waiting one is cancelled; re-run it.
+    concurrency:
+      group: db-image-publish
+      cancel-in-progress: false
+    # An environment lets Peter require a reviewer / restrict deployment tags before this job can run (docs/RELEASING.md,
+    # "Who can publish"). It is created empty on first use; the job runs unreviewed until those settings are made.
+    environment: db-image-publish
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['17', '18']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The tag is on main (again, in case the first job was bypassed)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main"; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: db-image-${{ matrix.pg }}-*
+          path: ${{ runner.temp }}/artifacts
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        env:
+          PG: ${{ matrix.pg }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          ARTIFACTS: ${{ runner.temp }}/artifacts
+        run: bash images/db/release/publish-image.sh

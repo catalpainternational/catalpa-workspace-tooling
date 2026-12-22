@@ -16,6 +16,7 @@ on:
       - '!images/db/**/*.md'
       - '.github/workflows/db-image.yml'
   workflow_dispatch:
+  workflow_call: # the publish workflow runs these tests first (db-image-publish.yml)
 
 permissions:
   contents: read
