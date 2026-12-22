@@ -35,7 +35,7 @@ jobs:
           - { pg: '17', arch: arm64, runner: ubuntu-24.04-arm }
           - { pg: '18', arch: arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the image (native ${{ matrix.arch }}, no emulation)
         run: PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-image.sh
       - name: Test the init library (native ${{ matrix.arch }})
@@ -46,5 +46,5 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash images/db/tests/leak-check.sh
