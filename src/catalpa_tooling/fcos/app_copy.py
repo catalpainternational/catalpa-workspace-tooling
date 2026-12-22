@@ -222,9 +222,13 @@ def check_declaration(app: AppCopy, declared: dict, secrets: list[tuple[str, str
             address = urlparse(value).hostname if "://" in value else value.split(":")[0]
             if address != name:
                 raise AppCopyError(f"the dotenv's {key} is {value!r}, but host.yaml sends the copy {name!r}")
+    return with_health(app, declared)
+
+
+def with_health(app: AppCopy, declared: dict) -> AppCopy:
     health = app.health or str(declared.get("health") or "/healthz")
     if not _HEALTH.fullmatch(health):
-        raise AppCopyError(f"{where}: health must be a path such as /healthz")
+        raise AppCopyError(f"{app.units}/app.toml: health must be a path such as /healthz")
     return replace(app, health=health)
 
 
@@ -384,6 +388,16 @@ def failed_command(app: AppCopy) -> str:
     )
 
 
+def refresh_command(app: AppCopy) -> str:
+    """The app's own ``bin/refresh-data <copy>``, from the tree last sent: it stops the copy and
+    decides what is replaced and what is kept."""
+    script = f"{app.data_dir}/src/{app.units}/bin/refresh-data"
+    return (
+        f'[ -x "{script}" ] || {{ echo "this copy\'s app has no bin/refresh-data" >&2; exit 2; }}; '
+        f'"{script}" {app.copy}'
+    )
+
+
 def ps_command(app: AppCopy) -> str:
     fmt = shlex.quote("table {{.Names}}\t{{.Status}}\t{{.Image}}")
     return (
@@ -484,6 +498,40 @@ def deploy(
     host.ssh(login, install_command(app))
     say("secrets")
     push_secrets(host, login, secrets)
+    return start_and_wait(
+        host, login, app, account_port=account_port, name=name, wait_s=wait_s, poll_s=poll_s, sleep=sleep
+    )
+
+
+def refresh_data(
+    host: Host, login: str, app: AppCopy, *, account_port: int, name: str, **wait: Any
+) -> int:
+    """Replace the copy's data with a fresh copy of its source, then start it and wait for its
+    health page, as a deploy ends. Code, units and secrets stay as they are."""
+    text = host.ssh(login, f"cat {app.data_dir}/src/{app.units}/app.toml 2>/dev/null || true").stdout.decode()
+    try:
+        app = with_health(app, tomllib.loads(text))
+    except tomllib.TOMLDecodeError as exc:
+        raise AppCopyError(f"{app.units}/app.toml on {host.address}: {exc}") from None
+    print(f"{login}: refreshing the data of {app.target} (the copy is stopped meanwhile)", file=sys.stderr)
+    done = host.stream(login, refresh_command(app))
+    if done != 0:
+        raise HostError(f"refresh-data failed ({done}); the copy may be stopped: `dk <env> ps` shows its state")
+    return start_and_wait(host, login, app, account_port=account_port, name=name, **wait)
+
+
+def start_and_wait(
+    host: Host,
+    login: str,
+    app: AppCopy,
+    *,
+    account_port: int,
+    name: str,
+    wait_s: int = 3600,
+    poll_s: int = 20,
+    sleep: Callable[[float], Any] = time.sleep,
+) -> int:
+    say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
     say(f"(re)starting {app.target} (a first start builds images and restores the database)")
     started = host.ssh(login, start_command(app), check=not app.follow_images)
     if started.returncode != 0:

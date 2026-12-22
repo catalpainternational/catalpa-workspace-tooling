@@ -32,6 +32,7 @@ SPECIAL_ENV_COMMANDS: frozenset[str] = frozenset(
         "apply",
         # A copy of an app that ships its own units (info.yaml app_copy:).
         "deploy",
+        "refresh-data",
     }
 )
 

@@ -91,6 +91,8 @@ on the server, so use a token that can only read packages.
 - `dk <env> deploy` sends the commit, installs the units, sends the secrets, then starts or
   restarts the copy and waits for its health page. A failed unit fails the deploy, unless
   `may_fail` lists it.
+- `dk <env> refresh-data` runs the app's own `bin/refresh-data`, which stops the copy and takes a
+  fresh copy of its source's data, then starts it and waits for its health page.
 - `dk <env> ps` shows the commit, the units and the containers; `dk <env> logs [-f] [backend …]`
   shows their logs.
 - A first deploy, and one that changes the port, also needs a login as `core`: two files that

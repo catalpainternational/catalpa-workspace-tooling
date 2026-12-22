@@ -772,7 +772,7 @@ def main_shared_host(argv: list[str]) -> int:
 # --- a copy of an app that ships its own units (info.yaml app_copy:) ----------------------
 
 #: ``dk <env> <verb>`` that only a copy of an app has.
-APP_COPY_VERBS = ("deploy",)
+APP_COPY_VERBS = ("deploy", "refresh-data")
 
 
 def add_app_copy_verbs(sub: argparse._SubParsersAction) -> None:
@@ -780,6 +780,15 @@ def add_app_copy_verbs(sub: argparse._SubParsersAction) -> None:
     d.add_argument(
         "--wait", type=int, default=60, metavar="MINUTES", help="How long to wait for its health page (default 60).",
     )  # fmt: skip
+    f = sub.add_parser(
+        "refresh-data",
+        help="An app_copy env: replace its data with a fresh copy of its source, with the app's own "
+        "refresh-data, then start it.",
+    )
+    f.add_argument(
+        "--wait", type=int, default=60, metavar="MINUTES", help="How long to wait for its health page (default 60).",
+    )  # fmt: skip
+    _flag(f, "--yes", "-y", help="Don't ask.")
 
 
 def route_app_copy(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int | None:
@@ -799,9 +808,9 @@ def route_app_copy(ns: argparse.Namespace, config: ProjectConfig, env_name: str)
         cmd, argv = (argv[0], argv[1:]) if argv else (None, [])
     if cmd in ("info", "secrets") and getattr(ns, "secrets_command", None) != "push":
         return None  # info.yaml and credentials.yaml themselves: the same on every env
-    if cmd not in ("deploy", "ps", "logs"):
+    if cmd not in ("deploy", "refresh-data", "ps", "logs"):
         print(
-            f"dk {env_name}: an app_copy env runs `dk {env_name} deploy`, `ps` and `logs [unit…]` "
+            f"dk {env_name}: an app_copy env runs `dk {env_name} deploy`, `refresh-data`, `ps` and `logs [unit…]` "
             "(deploy sends the secrets too).",
             file=sys.stderr,
         )
@@ -847,6 +856,8 @@ def _app_copy_command(
             command = ""
         elif cmd == "ps":
             command, follow = ac.ps_command(app), False
+        elif cmd == "refresh-data":
+            command, follow = ac.refresh_command(app), False
         else:
             command, follow = ac.logs_command(app, argv, prog=label)
         if command and dry_run:
@@ -854,13 +865,24 @@ def _app_copy_command(
             return 0
         if ensure_known_host(target.address, port=target.port, recovery_env_name=env_name) != 0:
             return 1
+        wait_s = max(0, int(getattr(ns, "wait", 60))) * 60
+        if cmd == "refresh-data":
+            from catalpa_tooling.cli_confirm import confirm_yes_default_no
+
+            if not getattr(ns, "yes", False) and not confirm_yes_default_no(
+                f"Replace the data of {app.set} copy {app.copy} on {target.address} (it stops meanwhile)? [y/N]: "
+            ):
+                return 1
+            return ac.refresh_data(
+                target, account.name, app, account_port=account.port(), name=account.names[0], wait_s=wait_s
+            )
         if command:
             return target.stream(account.name, command, tty=follow and sys.stdin.isatty() and sys.stdout.isatty())
         return ac.deploy(
             target, account.name, app,
             account_uid=account.uid, account_port=account.port(), name=account.names[0],
             tree=ac.archive(config.repo_root, commit), commit=commit,
-            secrets=secrets, registries=registries, wait_s=max(0, int(getattr(ns, "wait", 60))) * 60,
+            secrets=secrets, registries=registries, wait_s=wait_s,
         )  # fmt: skip
     except (ac.AppCopyError, HostConfigError, h.HostError) as exc:
         print(f"{label}: {exc}", file=sys.stderr)

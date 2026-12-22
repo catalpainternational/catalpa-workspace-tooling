@@ -68,6 +68,7 @@ class Recorder:
                  podman: str = "6.2.1", exits: dict[str, tuple[int, bytes]] | None = None):
         self.exits = exits or {}
         self.synced, self.podman = synced, podman
+        self.app_toml = b""
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.healthy_after, self.failed, self.pushed = healthy_after, failed, pushed
         self.asks = 0
@@ -78,6 +79,8 @@ class Recorder:
         out = b""
         if "podman secret create" in command and self.pushed:
             out = b"".join(b"pushed " + line.split(b" ")[0] + b"\n" for line in (input or b"").splitlines())
+        elif command.startswith("cat ") and "app.toml" in command:
+            out = self.app_toml
         elif "podman version" in command:
             out = self.podman.encode()
         elif "sha256sum" in command:
@@ -481,3 +484,46 @@ def test_a_test_registry_without_logins_needs_none(project):
     project.server.healthy_after = 0
     assert project.run("deploy") == 0
     assert not any("podman login" in c for _l, c, _i in project.server.calls)
+
+
+# --- refresh-data ---------------------------------------------------------------------------------
+
+
+def test_refresh_data_runs_the_apps_script_then_starts_and_waits(project):
+    project.server.healthy_after = 0
+    assert project.run("refresh-data", yes=True, wait=0) == 0
+    commands = [c for _l, c, _i in project.server.calls]
+    marks = ["bin/refresh-data\" staging", "start partisipa@staging.target", "curl"]
+    at = [next(i for i, c in enumerate(commands) if m in c) for m in marks]
+    assert at == sorted(at) and {login for login, _c, _i in project.server.calls} == {"pstaging"}
+
+
+def test_a_failed_refresh_leaves_the_copy_stopped(project, capsys):
+    project.server.exits = {"bin/refresh-data": (2, b"")}
+    assert project.run("refresh-data", yes=True) == 1
+    assert not any("start partisipa@" in c for _l, c, _i in project.server.calls)
+    assert "refresh-data failed (2)" in capsys.readouterr().err
+
+
+def test_refresh_data_asks_first(project, monkeypatch):
+    monkeypatch.setattr("catalpa_tooling.cli_confirm.confirm_yes_default_no", lambda _q: False)
+    assert project.run("refresh-data") == 1
+    assert project.server.calls == []
+    assert project.run("refresh-data", dry_run=True) == 0
+    assert project.server.calls == []
+
+
+def test_refresh_data_is_only_for_a_copy(project, capsys):
+    info = yaml.safe_load(project.info.read_text())
+    del info["app_copy"]
+    project.info.write_text(yaml.safe_dump(info))
+    assert project.run("refresh-data") == 2
+    assert "app_copy" in capsys.readouterr().err
+    assert project.run("render") is None  # an env of another kind has the other commands
+
+
+def test_the_health_page_after_a_refresh_is_the_deployed_apps(project):
+    project.server.healthy_after = 0
+    project.server.app_toml = b'health = "/up"'
+    assert project.run("refresh-data", yes=True) == 0
+    assert any("curl" in c and c.endswith("20010/up || true") for _l, c, _i in project.server.calls)
