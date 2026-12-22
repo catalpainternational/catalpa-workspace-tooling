@@ -12,14 +12,18 @@ from dataclasses import replace
 
 from catalpa_tooling.fcos.app_copy import (
     AppCopyError,
+    build_command,
     check_declaration,
     deploy,
     dk_files,
     drop_account_files_command,
     flags_command,
+    forget_command,
+    keep_command,
     in_sync_command,
     logs_command,
     parse_app_copy,
+    put_back_command,
     receive_tree_command,
     root_files_script,
     secret_values,
@@ -69,6 +73,8 @@ class Recorder:
         self.exits = exits or {}
         self.synced, self.podman = synced, podman
         self.app_toml = b""
+        self.installed = b""
+        self.restarts, self.restarted = 0, True  # restarted: whether a start really happens
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.healthy_after, self.failed, self.pushed = healthy_after, failed, pushed
         self.asks = 0
@@ -81,6 +87,8 @@ class Recorder:
             out = b"".join(b"pushed " + line.split(b" ")[0] + b"\n" for line in (input or b"").splitlines())
         elif command.startswith("cat ") and "app.toml" in command:
             out = self.app_toml
+        elif "install-units" in command:
+            out = self.installed
         elif "podman version" in command:
             out = self.podman.encode()
         elif "sha256sum" in command:
@@ -90,8 +98,14 @@ class Recorder:
             out = b"200" if self.asks > self.healthy_after else b"502"
         elif "--failed" in command:
             out = self.failed.encode()
+        elif "systemctl --user show" in command:
+            out = f"ActiveState=active\nActiveEnterTimestampMonotonic={self.restarts}\n".encode()
+        if "start partisipa@staging.target" in command and self.restarted:
+            self.restarts += 1
         for part, (code, err) in self.exits.items():
             if part in command:
+                if isinstance(err, BaseException):
+                    raise err
                 return subprocess.CompletedProcess(argv, code, b"", err)
         return subprocess.CompletedProcess(argv, 0, out, b"")
 
@@ -169,10 +183,11 @@ def test_the_tree_goes_over_stdin_and_the_commit_is_recorded():
     assert f"echo {COMMIT} > $HOME/.local/share/partisipa/copies/staging/commit" in cmd
 
 
-def test_order_is_publish_tree_flags_install_secrets_start():
+def test_order_is_publish_tree_flags_install_build_secrets_start():
     rec = Recorder()
     _deploy(rec)
     marks = ["podman version", "sudo sh -s", "tar -x", "touch staging", "install-units --no-edge",
+             "bin/build-image\" staging",
              "podman secret create", "start partisipa@staging.target"]  # fmt: skip
     firsts = [next(i for i, (_l, c, _in) in enumerate(rec.calls) if m in c) for m in marks]
     assert firsts == sorted(firsts)
@@ -232,11 +247,40 @@ def test_a_refused_registry_login_stops_before_the_copy_changes_and_hides_the_to
     assert not any("tar -x" in c or "sudo" in c for _l, c, _i in rec.calls)
 
 
+def test_followed_images_that_cannot_be_pulled_stop_the_deploy_before_it_changes_anything():
+    rec = Recorder(exits={"podman pull": (1, b"authentication required")})
+    with pytest.raises(HostError, match="authentication required"):
+        _deploy(rec, FOLLOW, registries={"ghcr.io": ("bot", "t0ken")})
+    commands = [c for _l, c, _i in rec.calls]
+    (pull,) = [c for c in commands if "podman pull" in c]
+    assert "app/backend:staging" in pull and "app/frontend:staging" in pull
+    assert any("podman login" in c for c in commands[: commands.index(pull)])
+    assert not any("tar -x" in c or "sudo" in c for c in commands)
+    # Nothing to pull for a copy that follows no tag.
+    _deploy(rec := Recorder(), INFO)
+    assert not any("podman pull" in c for _l, c, _i in rec.calls)
+
+
 def test_a_start_cut_off_by_the_copy_moving_itself_is_waited_out():
-    cut = {"start partisipa@": (1, b"Job canceled.")}
+    cut = {"start partisipa@": (1, b"Job for partisipa@staging.target canceled.")}
     assert _deploy(Recorder(exits=cut), FOLLOW) == 0
     with pytest.raises(HostError, match="canceled"):
         _deploy(Recorder(exits=cut), INFO)
+
+
+@pytest.mark.parametrize("code, err", [(255, b"Connection reset by peer"), (1, b"Unit not found")])
+def test_a_restart_that_never_happened_is_not_a_success(code, err):
+    rec = Recorder(healthy_after=0, exits={"start partisipa@": (code, err)})
+    rec.restarted = False  # the old copy goes on answering 200
+    with pytest.raises(HostError):
+        _deploy(rec, FOLLOW)
+
+
+def test_the_old_copys_page_does_not_count(capsys):
+    rec = Recorder(healthy_after=0, exits={"start partisipa@": (1, b"Job for partisipa@staging.target canceled.")})
+    rec.restarted = False
+    assert _deploy(rec, FOLLOW, wait_s=40) == 1
+    assert "hasn't restarted" in capsys.readouterr().err
 
 
 def test_a_failed_look_for_new_images_does_not_fail_the_deploy():
@@ -484,6 +528,171 @@ def test_a_test_registry_without_logins_needs_none(project):
     project.server.healthy_after = 0
     assert project.run("deploy") == 0
     assert not any("podman login" in c for _l, c, _i in project.server.calls)
+    # A login that is given is used all the same: a test registry may want one.
+    project.creds.update(registry_user="bot", registry_token="t0ken")
+    assert project.run("deploy") == 0
+    assert any("podman login" in c and "registry.example:5000" in c for _l, c, _i in project.server.calls)
+
+
+# --- a redeploy builds before it restarts -----------------------------------------------------------
+
+
+def test_ctrl_c_during_the_build_is_undone_too():
+    rec = Recorder(exits={"bin/build-image": (0, KeyboardInterrupt())})
+    with pytest.raises(KeyboardInterrupt):
+        _deploy(rec)
+    commands = [c for _l, c, _i in rec.calls]
+    assert put_back_command(parse_app_copy(INFO)) in commands and commands[-1].startswith("rmdir ")
+
+
+def test_a_put_back_that_cannot_run_says_to_deploy_again():
+    rec = Recorder(exits={"bin/build-image": (255, b""), "before/src; rm -rf": (255, b"")})
+    with pytest.raises(HostError, match="could not be put back.*deploy again"):
+        _deploy(rec)
+
+
+def test_secrets_that_fail_are_undone_as_far_as_they_can_be(capsys):
+    with pytest.raises(HostError, match="settings are back, .*deploy again; some secrets may already be the new ones"):
+        _deploy(rec := Recorder(pushed=False))
+    assert put_back_command(parse_app_copy(INFO)) in [c for _l, c, _i in rec.calls]
+    assert not any("start partisipa@staging.target" in c for _l, c, _i in rec.calls)
+
+
+def test_the_copy_does_not_move_itself_during_a_deploy():
+    rec = Recorder(exits={"bin/build-image": (1, b"")})
+    with pytest.raises(HostError):
+        _deploy(rec, FOLLOW)
+    commands = [c for _l, c, _i in rec.calls]
+    stop = next(i for i, c in enumerate(commands) if "stop partisipa-follow@staging.timer partisipa-follow@staging.service" in c)
+    keep = commands.index(keep_command(parse_app_copy(FOLLOW)))
+    back = commands.index(put_back_command(parse_app_copy(FOLLOW)))
+    again = next(i for i, c in enumerate(commands) if "start partisipa-follow@staging.timer" in c)
+    assert stop < keep < back < again
+
+
+def test_a_second_deploy_at_once_is_refused_and_leaves_the_firsts_lock():
+    rec = Recorder(exits={"/lock": (1, b"File exists")})
+    with pytest.raises(HostError, match="another deploy.*rmdir"):
+        _deploy(rec)
+    assert not any("tar -x" in c or c.startswith("rmdir") for _l, c, _i in rec.calls)
+
+
+def test_the_lock_goes_when_the_deploy_ends():
+    rec = Recorder()
+    _deploy(rec)
+    assert sum(c.startswith("rmdir ") for _l, c, _i in rec.calls) == 1
+
+
+def test_what_install_units_said_is_shown(capsys):
+    rec = Recorder()
+    rec.installed = b"podman 6.2.1\nkept the installed units (version 15)\n"
+    _deploy(rec)
+    assert "kept the installed units (version 15)" in capsys.readouterr().err
+
+
+def test_an_unfinished_deploys_copy_of_what_runs_is_kept(tmp_path, monkeypatch):
+    data = tmp_path / "home/.local/share/partisipa/copies/staging"
+    (data / "src").mkdir(parents=True)
+    (data / "src/a").write_text("running")
+    (data / "commit").write_text("1")
+    app = parse_app_copy(INFO)
+    _run_in(tmp_path, lambda: keep_command(app), monkeypatch)
+    (data / "src/a").write_text("never started")  # cut off here; the next deploy begins
+    _run_in(tmp_path, lambda: keep_command(app), monkeypatch)
+    _run_in(tmp_path, lambda: put_back_command(app), monkeypatch)
+    assert (data / "src/a").read_text() == "running"
+
+
+@pytest.mark.parametrize("step", ["tar -x", "install-units", "bin/build-image"])
+def test_a_failure_before_the_restart_leaves_the_running_copy_and_its_secrets_alone(step):
+    rec = Recorder(exits={step: (1, b"")})
+    with pytest.raises(HostError, match="settings are back"):
+        _deploy(rec)
+    commands = [c for _l, c, _i in rec.calls]
+    assert put_back_command(parse_app_copy(INFO)) in commands
+    assert not any("podman secret create" in c or "start partisipa@" in c for c in commands)
+
+
+def _tree(tmp_path) -> dict[str, str]:
+    home = tmp_path / "home"
+    return {str(p.relative_to(home)): p.read_text() for p in home.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("followed", [True, False])
+def test_a_deploy_that_stops_before_the_restart_is_undone_exactly(tmp_path, monkeypatch, followed):
+    import io
+    import tarfile
+
+    data = tmp_path / "home/.local/share/partisipa/copies/staging"
+    flags = tmp_path / "home/.config/partisipa/copies/staging"
+    (data / "src").mkdir(parents=True)
+    flags.mkdir(parents=True)
+    (data / "src/old.py").write_text("old")
+    (data / "commit").write_text("b" * 40 + "\n")
+    (flags / "db-restored").write_text("kept")
+    (flags / "staging").write_text("")  # restore-from-production is new in this deploy
+    if followed:
+        (flags / "backend-image").write_text("x@sha256:1")
+        (flags / "follow-images").write_text("backend x:staging")
+    before = _tree(tmp_path)
+
+    app = parse_app_copy(FOLLOW)
+    _run_in(tmp_path, lambda: keep_command(app), monkeypatch)
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w") as t:
+        t.addfile(tarfile.TarInfo("new.py"), io.BytesIO())
+    subprocess.run(["sh", "-c", receive_tree_command(app, COMMIT)], input=tar.getvalue(), check=True,
+                   env={**os.environ, "HOME": str(tmp_path / "home")})  # fmt: skip
+    _run_in(tmp_path, lambda: flags_command(app), monkeypatch)
+    assert (data / "src/new.py").exists() and not (data / "src/old.py").exists()
+    _run_in(tmp_path, lambda: put_back_command(app), monkeypatch)
+    assert _tree(tmp_path) == before
+
+
+def test_a_deploy_that_sent_everything_forgets_what_it_set_aside(tmp_path, monkeypatch):
+    app = parse_app_copy(INFO)
+    rec = Recorder()
+    _deploy(rec)
+    commands = [c for _l, c, _i in rec.calls]
+    pushed = next(i for i, c in enumerate(commands) if "podman secret create" in c)
+    restarted = next(i for i, c in enumerate(commands) if "start partisipa@staging.target" in c)
+    assert pushed < commands.index(forget_command(app)) < restarted
+    _run_in(tmp_path, lambda: keep_command(app), monkeypatch)
+    assert list(tmp_path.rglob("before"))
+    _run_in(tmp_path, lambda: forget_command(app), monkeypatch)
+    assert not list(tmp_path.rglob("before*"))
+
+
+def test_forgetting_cut_off_halfway_leaves_nothing_to_put_back(tmp_path, monkeypatch):
+    app = parse_app_copy(INFO)
+    _run_in(tmp_path, lambda: keep_command(app), monkeypatch)
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "rm").write_text('#!/bin/sh\n[ ! -e "$2" ]\n')  # the connection goes as it starts to delete
+    (stub / "rm").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}:{os.environ['PATH']}")
+    _run_in(tmp_path, lambda: forget_command(app) + " || true", monkeypatch)
+    assert not list(tmp_path.rglob("before"))
+
+
+def test_a_first_deploy_has_nothing_to_set_aside(tmp_path, monkeypatch):
+    _run_in(tmp_path, lambda: keep_command(parse_app_copy(INFO)), monkeypatch)
+
+
+@pytest.mark.parametrize("active, script, builds", [(True, True, True), (False, True, False), (True, False, False)])
+def test_only_a_running_copy_with_the_script_is_built_first(tmp_path, monkeypatch, active, script, builds):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "systemctl").write_text(f"#!/bin/sh\nexit {0 if active else 3}\n")
+    (stub / "systemctl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}:{os.environ['PATH']}")
+    if script:
+        built = tmp_path / "home/.config/partisipa/bin/build-image"
+        built.parent.mkdir(parents=True)
+        built.write_text("#!/bin/sh\necho built $1\n")
+        built.chmod(0o755)
+    out = _run_in(tmp_path, lambda: build_command(parse_app_copy(INFO)), monkeypatch)
+    assert out == ("built staging" if builds else "")
 
 
 # --- refresh-data ---------------------------------------------------------------------------------

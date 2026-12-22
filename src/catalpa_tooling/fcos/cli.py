@@ -891,14 +891,18 @@ def _app_copy_command(
 
 def _follow_logins(app, creds: dict, *, open_registries: tuple[str, ...]) -> dict[str, tuple[str, str]]:
     """{registry: (user, token)} for the images the copy follows. Docker Hub's public images and
-    a test registry host.yaml lists under insecure_registries need none."""
+    a test registry host.yaml lists under insecure_registries need none, but a login that is
+    given is used there too."""
     from catalpa_tooling.fcos.app_copy import AppCopyError
     from catalpa_tooling.project_credentials import registry_login
 
-    need = [r for r in app.follow_registries if r != "docker.io" and r not in open_registries]
+    private = [r for r in app.follow_registries if r != "docker.io"]
+    need = [r for r in private if r not in open_registries]
+    login = registry_login(creds)
+    if not need and login is not None:
+        need = private
     if not need:
         return {}
-    login = registry_login(creds)
     if login is None:
         raise AppCopyError(
             f"follow_images pulls from {', '.join(need)}: credentials.yaml needs registry_user and "

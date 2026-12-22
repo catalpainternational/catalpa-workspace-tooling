@@ -89,14 +89,19 @@ The secrets are `app_copy:` in credentials.yaml, a value per role in the app's `
 on the server, so use a token that can only read packages.
 
 - `dk <env> deploy` sends the commit, installs the units, sends the secrets, then starts or
-  restarts the copy and waits for its health page. A failed unit fails the deploy, unless
-  `may_fail` lists it.
+  restarts the copy and waits for its health page. A running copy keeps serving while its new
+  images are built. If anything stops the deploy before the restart, nothing is restarted and the
+  earlier source and settings are put back, but not the app's units or an image already built:
+  deploy again. A failed unit fails the deploy, unless `may_fail` lists it.
+- Taking a flag out of `flags` doesn't take it off the server: remove its file from
+  `~/.config/<set>/copies/<copy>/` in the account, then deploy.
 - `dk <env> refresh-data` runs the app's own `bin/refresh-data`, which stops the copy and takes a
   fresh copy of its source's data, then starts it and waits for its health page.
 - `dk <env> ps` shows the commit, the units and the containers; `dk <env> logs [-f] [backend …]`
   shows their logs.
 - A first deploy, and one that changes the port, also needs a login as `core`: two files that
   decide where the copy is published are root's.
+- dk reads `ref` from your checkout and doesn't fetch: run `git fetch` first when it names a branch.
 - A deploy holds the copy at `ref` until the followed tag next moves. A copy that has never
   followed moves to the tag's images within minutes of its first start.
 

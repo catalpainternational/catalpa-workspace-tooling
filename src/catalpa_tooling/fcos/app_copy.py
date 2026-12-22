@@ -37,11 +37,19 @@ its ``app.toml`` at that commit (``check_declaration``) and, on the server, Podm
    reads them);
 3. writes the flag files the app's units check (``~/.config/<set>/copies/<copy>/``);
 4. runs ``install-units --no-edge``;
-5. creates the secrets, values over SSH stdin only;
-6. makes ``<set>@<copy>.target`` wanted at boot and starts it, or restarts a copy already
+5. on a copy already running, builds its images with the app's own ``build-image`` while the
+   copy keeps serving, so the restart below is short;
+6. creates the secrets, values over SSH stdin only;
+7. makes ``<set>@<copy>.target`` wanted at boot and starts it, or restarts a copy already
    running, so it comes back on the commit just sent rather than the build it was running. Then
    it waits for the health page on that port. A failed unit fails the deploy even when the page
    answers, unless ``may_fail`` lists it: then it is only named.
+
+Whatever stops a deploy before step 7, Ctrl-C included, puts the copy's earlier source and settings
+back. The units, the images already built and the secrets already sent stay the new ones, so deploy
+again rather than leave it there. When the connection is lost and that can't run, the next deploy still has them: it never
+replaces what an unfinished one set aside. One deploy or refresh runs at a time, and the copy doesn't move
+itself to new images while a deploy prepares; during a refresh that is up to the app's script.
 
 ``follow_images`` is for an app whose own units watch a tag (Partisipa's ``follow-images``, run by
 a timer): dk writes the list to the file they read, and keeps a registry login on the server for
@@ -61,6 +69,8 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -243,13 +253,79 @@ def check_podman(host: Host, login: str) -> None:
 
 
 def receive_tree_command(app: AppCopy, commit: str) -> str:
-    """Unpack the tar on stdin as the copy's source, replacing the old one only once it's whole."""
+    """Unpack the tar on stdin as the copy's source, replacing the old one only once tar succeeds."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise AppCopyError(f"not a commit: {commit!r}")
     d = app.data_dir
     return (
         f"set -e; mkdir -p {d}; rm -rf {d}/src.new; mkdir {d}/src.new; tar -x -C {d}/src.new; "
         f"rm -rf {d}/src; mv {d}/src.new {d}/src; echo {commit} > {d}/commit"
+    )
+
+
+def keep_command(app: AppCopy) -> str:
+    """Set aside what a deploy changes before the restart: the source, its commit, the images the
+    copy runs or follows, and which flags it had. What an unfinished deploy set aside stays: the
+    source beside it was never started, unless the server rebooted in between."""
+    d, f = app.data_dir, app.flags_dir
+    new = f"{d}/before.new"
+    return (
+        f"set -e; mkdir -p {d} {f}; if [ -d {d}/before ]; then exit 0; fi; rm -rf {new}; mkdir {new}; "
+        f"if [ -d {d}/src ]; then cp -a {d}/src {new}/src; fi; "
+        f"if [ -e {d}/commit ]; then cp -p {d}/commit {new}/commit; fi; "
+        f"ls -A {f} > {new}/flags; mkdir {new}/images; "
+        f"for i in {f}/*-image {f}/follow-images; do if [ -e \"$i\" ]; then cp -p \"$i\" {new}/images/; fi; done; "
+        f"mv {new} {d}/before"
+    )
+
+
+def put_back_command(app: AppCopy) -> str:
+    """Undo a deploy that stopped before the restart, so that the copy's next start (a reboot, say)
+    runs what it runs now."""
+    d, f = app.data_dir, app.flags_dir
+    cmd = (
+        f"set -e; test -d {d}/before/src; rm -rf {d}/src; mv {d}/before/src {d}/src; "
+        f"cp -p {d}/before/commit {d}/commit; rm -f {f}/*-image {f}/follow-images; "
+        f"for i in {d}/before/images/*; do if [ -e \"$i\" ]; then cp -p \"$i\" {f}/; fi; done"
+    )
+    for flag in app.flags:
+        cmd += f"; if ! grep -qx {flag} {d}/before/flags; then rm -f {f}/{flag}; fi"
+    return cmd + f"; rm -rf {d}/before"
+
+
+def forget_command(app: AppCopy) -> str:
+    """Drop what was set aside, once a deploy has sent everything. Renamed first, so that a cut-off
+    here never leaves half of it for ``put_back_command``."""
+    d = app.data_dir
+    return f"set -e; rm -rf {d}/before.old; mv {d}/before {d}/before.old; rm -rf {d}/before.old"
+
+
+def stop_following_command(app: AppCopy) -> str:
+    """Keep the copy from moving itself to its tag's images while a deploy changes the same files.
+    The target's restart starts the timer again."""
+    unit = f"{app.set}-follow@{app.copy}"
+    return f"systemctl --user stop {unit}.timer {unit}.service 2>/dev/null || true"
+
+
+def follow_again_command(app: AppCopy) -> str:
+    return (
+        f"if systemctl --user is-active --quiet {app.target}; "
+        f"then systemctl --user start {app.set}-follow@{app.copy}.timer 2>/dev/null || true; fi"
+    )
+
+
+def state_command(app: AppCopy) -> str:
+    """The target's state and when it last became active: a new time means it did restart."""
+    return f"systemctl --user show -p ActiveState -p ActiveEnterTimestampMonotonic {app.target}"
+
+
+def build_command(app: AppCopy) -> str:
+    """Build a running copy's images before its restart, which would otherwise build them with the
+    site down. A copy that isn't running, or an app without the script, builds as it starts."""
+    script = f"$HOME/.config/{app.set}/bin/build-image"
+    return (
+        f'if systemctl --user is-active --quiet {app.target} && [ -x "{script}" ]; '
+        f'then "{script}" {app.copy}; fi'
     )
 
 
@@ -434,6 +510,21 @@ def logs_command(app: AppCopy, argv: list[str], *, prog: str) -> tuple[str, bool
     return shlex.join(cmd), ns.follow
 
 
+def pull_followed(host: Host, login: str, app: AppCopy) -> None:
+    """Pull the images the copy follows once, before anything changes: otherwise a wrong login or
+    tag shows only minutes after a deploy that looked fine, in the log of the app's timer."""
+    images = " ".join(shlex.quote(image) for _role, image in app.follow_images)
+    r = host.ssh(
+        login,
+        'a="$HOME/.config/containers/auth.json"; if [ -f "$a" ]; then export REGISTRY_AUTH_FILE="$a"; fi; '
+        f"for i in {images}; do podman pull -q \"$i\" >/dev/null || exit 1; done",
+        check=False,
+    )
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode(errors="replace").strip()
+        raise HostError(f"can't pull the images the copy follows, so nothing was changed: {err}")
+
+
 # --- the deploy ---------------------------------------------------------------------------------
 
 
@@ -465,6 +556,20 @@ def push_secrets(host: Host, login: str, values: list[tuple[str, str]]) -> None:
         raise HostError(f"secrets not pushed: {', '.join(missing)}")
 
 
+@contextmanager
+def one_at_a_time(host: Host, login: str, app: AppCopy) -> Iterator[None]:
+    lock = f"{app.data_dir}/lock"
+    if host.ssh(login, f"mkdir -p {app.data_dir} && mkdir {lock}", check=False).returncode != 0:
+        raise HostError(
+            f"another deploy or refresh of {app.target} holds {lock} on {host.address}. If it was cut "
+            f"off, remove it: ssh {login}@{host.address} 'rmdir {lock}'"
+        )
+    try:
+        yield
+    finally:
+        host.ssh(login, f"rmdir {lock}", check=False)
+
+
 def deploy(
     host: Host,
     login: str,
@@ -483,24 +588,70 @@ def deploy(
 ) -> int:
     say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
     check_podman(host, login)
-    for registry, (user, token) in (registries or {}).items():
-        say(f"logging in to {registry} as {user}, for the images the copy follows")
-        registry_login(host, login, registry, user, token)
-    files = dk_files(app, account_port)
-    wrote = push_root_files(host, login, files, account_uid)
-    host.ssh(login, drop_account_files_command(files))
-    say(f"published on 127.0.0.1:{account_port}" + ("" if wrote else " (already)"))
-    say(f"sending {commit[:12]} to {app.data_dir}/src")
-    host.ssh(login, receive_tree_command(app, commit), input=tree)
-    say(f"flags: {', '.join(app.flags) or 'none'}")
-    host.ssh(login, flags_command(app))
-    say("install-units --no-edge")
-    host.ssh(login, install_command(app))
-    say("secrets")
-    push_secrets(host, login, secrets)
-    return start_and_wait(
-        host, login, app, account_port=account_port, name=name, wait_s=wait_s, poll_s=poll_s, sleep=sleep
-    )
+    with one_at_a_time(host, login, app):
+        for registry, (user, token) in (registries or {}).items():
+            say(f"logging in to {registry} as {user}, for the images the copy follows")
+            registry_login(host, login, registry, user, token)
+        if app.follow_images:
+            say("pulling the images the copy follows, to check that it can")
+            pull_followed(host, login, app)
+        files = dk_files(app, account_port)
+        wrote = push_root_files(host, login, files, account_uid)
+        host.ssh(login, drop_account_files_command(files))
+        say(f"published on 127.0.0.1:{account_port}" + ("" if wrote else " (already)"))
+        prepare(host, login, app, tree=tree, commit=commit, secrets=secrets)
+        rc = start_and_wait(
+            host, login, app, account_port=account_port, name=name, wait_s=wait_s, poll_s=poll_s, sleep=sleep
+        )
+    runs = host.ssh(login, f"cat {app.data_dir}/commit", check=False).stdout.decode().strip()
+    if rc == 0 and app.follow_images and runs != commit:
+        say(f"the copy has since moved itself to {runs[:12]}, its tag's newest")
+    return rc
+
+
+def prepare(
+    host: Host, login: str, app: AppCopy, *, tree: bytes, commit: str, secrets: list[tuple[str, str]]
+) -> None:
+    """Everything a deploy does before the restart, undone if any of it stops."""
+    say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
+    secrets_began = False
+    try:
+        host.ssh(login, stop_following_command(app))
+        host.ssh(login, keep_command(app))
+        say(f"sending {commit[:12]} to {app.data_dir}/src")
+        host.ssh(login, receive_tree_command(app, commit), input=tree)
+        say(f"flags: {', '.join(app.flags) or 'none'}")
+        host.ssh(login, flags_command(app))
+        installed = host.ssh(login, install_command(app)).stdout.decode().strip().splitlines()
+        say("install-units --no-edge" + (f": {installed[-1]}" if installed else ""))
+        say("building the images, if the copy is running (it keeps serving meanwhile)")
+        built = host.stream(login, build_command(app))
+        if built != 0:
+            raise HostError(f"the image build failed ({built})")
+        say("secrets")
+        secrets_began = True
+        push_secrets(host, login, secrets)
+        host.ssh(login, forget_command(app))
+    except BaseException as exc:  # Ctrl-C too: a reboot would start what was never deployed
+        undone = host.ssh(login, put_back_command(app), check=False).returncode == 0
+        host.ssh(login, follow_again_command(app), check=False)
+        note = "nothing was restarted"
+        if undone:
+            note += (
+                "; the copy's earlier source and settings are back, but its units and any image already "
+                "built are the new ones: deploy again"
+            )
+        else:
+            note += (
+                "; the earlier source could not be put back (a first deploy has none), so a reboot may "
+                "start the new one, and a copy that follows a tag has stopped looking: deploy again"
+            )
+        if secrets_began:
+            note += "; some secrets may already be the new ones, which its next start uses"
+        if isinstance(exc, HostError):
+            raise HostError(f"{exc}\n({note})") from None
+        say(f"stopped: {note}")
+        raise
 
 
 def refresh_data(
@@ -513,11 +664,12 @@ def refresh_data(
         app = with_health(app, tomllib.loads(text))
     except tomllib.TOMLDecodeError as exc:
         raise AppCopyError(f"{app.units}/app.toml on {host.address}: {exc}") from None
-    print(f"{login}: refreshing the data of {app.target} (the copy is stopped meanwhile)", file=sys.stderr)
-    done = host.stream(login, refresh_command(app))
-    if done != 0:
-        raise HostError(f"refresh-data failed ({done}); the copy may be stopped: `dk <env> ps` shows its state")
-    return start_and_wait(host, login, app, account_port=account_port, name=name, **wait)
+    with one_at_a_time(host, login, app):
+        print(f"{login}: refreshing the data of {app.target} (the copy is stopped meanwhile)", file=sys.stderr)
+        done = host.stream(login, refresh_command(app))
+        if done != 0:
+            raise HostError(f"refresh-data failed ({done}); the copy may be stopped: `dk <env> ps` shows its state")
+        return start_and_wait(host, login, app, account_port=account_port, name=name, **wait)
 
 
 def start_and_wait(
@@ -533,12 +685,15 @@ def start_and_wait(
 ) -> int:
     say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
     say(f"(re)starting {app.target} (a first start builds images and restores the database)")
-    started = host.ssh(login, start_command(app), check=not app.follow_images)
-    if started.returncode != 0:
+    earlier = host.ssh(login, state_command(app)).stdout.decode()
+    try:
+        host.ssh(login, start_command(app))
+    except HostError as exc:
         # The copy may have moved itself to its tag's images during a long first start: that
-        # restarts the target, which cancels the start waited for here.
-        err = (started.stderr or b"").decode(errors="replace").strip()
-        say(f"the start didn't finish ({err or started.returncode}); the copy follows a tag, so waiting for its page")
+        # restarts the target, which can cancel the start waited for here.
+        if not (app.follow_images and re.search(r"Job for \S+ cancell?ed", str(exc))):
+            raise
+        say("the start was cut off, as when the copy moves itself to its tag's images; waiting for its page")
     waited = 0
     while True:
         code = host.ssh(login, health_command(app, account_port, name), check=False).stdout.decode().strip()
@@ -547,13 +702,19 @@ def start_and_wait(
         if failed:
             say(f"failed units: {', '.join(failed)} ({app.health} answers {code or 'nothing'}); see `logs`")
             return 1
-        if code == "200":
+        state = host.ssh(login, state_command(app), check=False).stdout.decode()
+        restarted = "ActiveState=active" in state and state != earlier
+        if code == "200" and restarted:
             say(f"{app.health} answers 200 after {waited}s")
             for u in failed_all:
                 say(f"note: {u} failed (not fatal); see `logs`")
             return 0
         if waited >= wait_s:
-            say(f"{app.health} still answers {code or 'nothing'} after {waited}s; giving up waiting")
+            say(
+                f"{app.health} still answers {code or 'nothing'} after {waited}s"
+                + ("" if restarted else f", and {app.target} hasn't restarted")
+                + "; giving up waiting"
+            )
             return 1
         sleep(poll_s)
         waited += poll_s
