@@ -495,3 +495,27 @@ def test_a_principal_on_two_envs_is_refused(tmp_path):
 def test_principals_need_a_ca(tmp_path):
     with pytest.raises(HostConfigError, match="ssh_user_ca names no CA"):
         load_host(_with_principals(tmp_path, {"deploy": ["x"]}))
+
+
+# --- swap ---------------------------------------------------------------------------------------
+
+
+def test_swap_is_compressed_memory_first_then_a_file(tmp_path):
+    bu = yaml.safe_load(render_host(load_host(_host(tmp_path, swap_gib=8)))["host.bu"])
+    files = {f["path"]: f["contents"]["inline"] for f in bu["storage"]["files"] if "inline" in f.get("contents", {})}
+    assert "swap-priority = 100" in files["/etc/systemd/zram-generator.conf"]
+    assert "vm.swappiness=180" in files["/etc/sysctl.d/99-zram-swappiness.conf"]
+    (unit,) = [u for u in bu["systemd"]["units"] if u["name"] == "dk-swapfile.service"]
+    assert unit["enabled"] and "fallocate -l 8G" in unit["contents"] and "swapon -p 10 " in unit["contents"]
+    assert "WantedBy=multi-user.target" in unit["contents"]
+
+
+def test_a_server_has_no_swap_unless_asked(tmp_path):
+    bu = render_host(load_host(_host(tmp_path)))["host.bu"]
+    assert "swap" not in bu
+
+
+@pytest.mark.parametrize("value", [0, 65, "8", True, 1.5])
+def test_swap_is_a_whole_number_of_gib(tmp_path, value):
+    with pytest.raises(HostConfigError, match="swap_gib"):
+        load_host(_host(tmp_path, swap_gib=value))

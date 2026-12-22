@@ -173,6 +173,8 @@ class HostConfig:
     insecure_registries: tuple[str, ...] = ()
     #: The SSH user CA's public keys: accounts accept its certificates for their principals.
     ssh_user_ca: tuple[str, ...] = ()
+    #: Swap: half the memory compressed (zram), then a file of this many GiB. None: no swap.
+    swap_gib: int | None = None
     raw_text: str = field(default="", compare=False)
 
     @property
@@ -226,6 +228,7 @@ def load_host(host_dir: Path) -> HostConfig:
     known = {
         "hostname", "timezone", "admin_keys", "ssh_authorized_keys", "update_window",
         "data_mount", "edge", "retired_slots", "accounts", "insecure_registries", "ssh_user_ca",
+        "swap_gib",
     }  # fmt: skip
     unknown = sorted(set(raw) - known)
     if unknown:
@@ -263,6 +266,11 @@ def load_host(host_dir: Path) -> HostConfig:
     if not isinstance(insecure, list) or not all(isinstance(r, str) and _REGISTRY.fullmatch(r) for r in insecure):
         raise HostConfigError(f"{where}: insecure_registries must be a list of host:port (a test registry)")
     accounts = _accounts(raw.get("accounts"), where, set(retired))
+    swap_gib = raw.get("swap_gib")
+    if swap_gib is not None and (
+        not isinstance(swap_gib, int) or isinstance(swap_gib, bool) or not 1 <= swap_gib <= 64
+    ):
+        raise HostConfigError(f"{where}: swap_gib must be a number of GiB from 1 to 64 (or left out: no swap)")
     user_ca = _keys(raw.get("ssh_user_ca"), "ssh_user_ca", where)
     if any(k.startswith("cert-authority") for k in user_ca):
         raise HostConfigError(f"{where}: ssh_user_ca lists the CA's plain public keys (no cert-authority option)")
@@ -288,6 +296,7 @@ def load_host(host_dir: Path) -> HostConfig:
         retired_slots=tuple(sorted(retired)),
         insecure_registries=tuple(insecure),
         ssh_user_ca=user_ca,
+        swap_gib=swap_gib,
         raw_text=text,
     )
 
@@ -529,6 +538,43 @@ def _owned(name: str) -> list[str]:
     return ["      user:", f"        name: {name}", "      group:", f"        name: {name}"]
 
 
+ZRAM_CONF = """\
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+swap-priority = 100
+"""
+#: Compress cold pages in memory before writing any to the disk's swap file.
+ZRAM_SYSCTL = """\
+vm.swappiness=180
+vm.watermark_boost_factor=0
+vm.watermark_scale_factor=125
+vm.page-cluster=0
+"""
+
+
+def swapfile_unit(gib: int) -> str:
+    """Second tier, for spikes: a file made at first boot, used once the compressed memory is
+    full. Wanted by multi-user.target, not swap.target: that one makes an ordering cycle at boot
+    (swap, basic, sockets), which systemd breaks by dropping sockets. The file gets its name
+    only once it is ready, so a boot cut off half-way makes it again."""
+    return (
+        "[Unit]\n"
+        f"Description=Swap file, {gib} GiB\n"
+        "After=var.mount\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        "ExecStartPre=/bin/sh -c 'test -e /var/swap || { rm -f /var/swap.new && "
+        f"fallocate -l {gib}G /var/swap.new && chmod 600 /var/swap.new && mkswap /var/swap.new && "
+        "mv /var/swap.new /var/swap; }'\n"
+        "ExecStart=/usr/sbin/swapon -p 10 /var/swap\n"
+        "ExecStop=/usr/sbin/swapoff /var/swap\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 def host_bu(host: HostConfig, header: str) -> str:
     everyone = [*host.accounts, host.edge]
     out = [
@@ -689,6 +735,12 @@ def host_bu(host: HostConfig, header: str) -> str:
                  f"{LOGIN_KEYS_DIR}/principals/{a.name}", "0644", None,
                  "".join(f"{x}\n" for x in a.ssh_ca_principals))
             )  # fmt: skip
+    if host.swap_gib is not None:
+        files += [
+            ("Swap, first tier: half the memory, compressed.", "/etc/systemd/zram-generator.conf",
+             "0644", None, ZRAM_CONF),
+            ("", "/etc/sysctl.d/99-zram-swappiness.conf", "0644", None, ZRAM_SYSCTL),
+        ]  # fmt: skip
     files += [
         ("The shared edge.", f"{host.edge.quadlet_dir}/edge.container", "0644", None, edge_container(host)),
         ("", f"{host.edge.home}/.config/systemd/user/edge.socket", "0644", EDGE_USER,
@@ -730,6 +782,15 @@ def host_bu(host: HostConfig, header: str) -> str:
         "      enabled: true",
         "      contents: |",
         *("        " + line if line else "" for line in FIREWALL_UNIT.rstrip("\n").split("\n")),
+    ]
+    if host.swap_gib is not None:
+        out += [
+            "    - name: dk-swapfile.service",
+            "      enabled: true",
+            "      contents: |",
+            *("        " + line if line else "" for line in swapfile_unit(host.swap_gib).rstrip("\n").split("\n")),
+        ]
+    out += [
         "    # Only admin_keys log in as core: afterburn would add the droplet's account keys.",
     ]
     for unit in MASKED_UNITS:
