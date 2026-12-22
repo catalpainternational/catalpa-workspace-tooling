@@ -1,8 +1,9 @@
 #!/bin/sh
-# Tests for pgbackrest-secret-conf (docs/PGBACKREST_ENV.md, "One-off containers"). Run from the repo root:
-#   docker run --rm -v "$PWD/docs/pgbackrest-secret-conf":/t:ro postgres:18 sh /t/test.sh
+# Tests for pgbackrest-secret-conf (docs/PGBACKREST_ENV.md, "One-off containers"), run against the helper
+# installed in the real db image (images/db). tests/test-image.sh runs it; by hand, from the repo root:
+#   docker run --rm --entrypoint sh -v "$PWD/images/db/tests":/t:ro <db image> /t/helper-test.sh
 # Runs inside the container as root with dummy secrets; prints PASS/FAIL per case, exits 1 on a failure.
-H=/t/pgbackrest-secret-conf
+H=${H:-/usr/local/bin/pgbackrest-secret-conf}
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "PASS  $1"; }
 bad() { fail=$((fail+1)); echo "FAIL  $1  ($2)"; }
