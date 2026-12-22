@@ -887,3 +887,10 @@ def test_only_a_file_in_a_key_folder_is_a_stray_key() -> None:
     kd = h.keys_dir(c.user)
     state.key_files |= {"/etc/victim", f"{kd}/old", f"{kd}/..", f"{kd}/sub/x"}
     assert h.make_plan(c, state).stray_keys == [f"{kd}/old"]
+
+
+@pytest.mark.parametrize("err", [b"Connection reset by peer", b"Connection closed by 203.0.113.5 port 22"])
+def test_a_dropped_connection_names_sshds_wait_after_refused_logins(err):
+    host = h.Host("s1.example", runner=lambda argv, **_k: subprocess.CompletedProcess(argv, 255, b"", err))
+    with pytest.raises(h.HostError, match="wait a minute"):
+        host.ssh("deploy", "true")
