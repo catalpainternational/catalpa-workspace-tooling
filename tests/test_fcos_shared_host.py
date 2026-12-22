@@ -321,6 +321,20 @@ def test_dk_refuses_an_env_whose_account_the_server_lacks():
     assert own.calls == []  # a server of its own: nothing to check
 
 
+def test_a_refused_admin_login_is_not_reported_as_a_missing_account():
+    """An operator with only the account's login was told to build a new server."""
+    from catalpa_tooling.fcos.host import Committed, HostError, check_account
+
+    class Refused(_Host):
+        def ssh(self, login, command, *, input=None, check=True):  # noqa: ARG002
+            return subprocess.CompletedProcess([], 255, b"", b"core@shared-1.example: Permission denied (publickey).")
+
+    shared = Committed(manifest={"user": "training", "uid": 1005, "host": "shared-1", "hostname": "shared-1"}, files={})
+    with pytest.raises(HostError, match="core's login.*Permission denied") as refused:
+        check_account(Refused(exists=True), shared)
+    assert "first boot" not in str(refused.value)
+
+
 def test_dk_refuses_a_production_server_whose_account_has_the_same_uid():
     """Slot 1 is deploy/1001, as on a dedicated server, so a docker_host
     copied from production passed the uid check and staging's units went into production's."""

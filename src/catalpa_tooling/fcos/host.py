@@ -345,6 +345,12 @@ def check_account(host: Host, c: Committed) -> None:
     # The hostname too: slot 1's uid is also a dedicated server's own account's, so a docker_host
     # copied from production would pass on the uid alone.
     r = host.ssh("core", f"id -u {shlex.quote(c.user)} && cat /etc/hostname", check=False)
+    if r.returncode == 255:  # ssh's own failure: nothing is known about the account
+        err = (r.stderr or b"").decode(errors="replace").strip()
+        raise HostError(
+            f"ssh core@{host.address} failed, and a plain env's deploy needs core's login as well as "
+            f"{c.user}'s, to install root's files: {err or 'ssh printed nothing'}"
+        )
     if r.returncode != 0:
         raise HostError(
             f"{host.address} has no account {c.user}: accounts are made only at a server's first "
