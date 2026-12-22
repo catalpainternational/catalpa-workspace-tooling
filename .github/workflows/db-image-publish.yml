@@ -49,6 +49,11 @@ jobs:
           - { pg: '18', arch: amd64, runner: ubuntu-latest }
           - { pg: '17', arch: arm64, runner: ubuntu-24.04-arm }
           - { pg: '18', arch: arm64, runner: ubuntu-24.04-arm }
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
     env:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'db-image-v0.0.0' }}
     steps:
@@ -90,15 +95,20 @@ jobs:
           echo "index=$(python3 images/db/release/oci_digests.py "$t" index)" >> "$GITHUB_OUTPUT"
           echo "image=$(python3 images/db/release/oci_digests.py "$t" image)" >> "$GITHUB_OUTPUT"
           echo "config=$(python3 images/db/release/oci_digests.py "$t" config)" >> "$GITHUB_OUTPUT"
-      - name: Load the archive into the docker daemon; the loaded image is the archive's image
+      - name: Pull the archive's image back by digest; that is the image under test
         run: |
-          # docker load cannot read a buildx OCI archive that carries attestations; skopeo reads it, picks the platform image
-          # (skipping the attestation manifests) and writes it to the daemon, where the image ID is the config digest.
+          # docker load cannot read a buildx OCI archive with attestations, and skopeo's docker-daemon route rewrites the
+          # config (a different image ID). So: copy the archive into a throwaway local registry with digests preserved,
+          # check the index digest there equals the archive's, and pull the platform image BY ITS MANIFEST DIGEST. A pull by
+          # digest returns exactly those bytes, so the tested image is the archive's image.
           sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
-          skopeo copy "oci-archive:${{ runner.temp }}/image.tar" docker-daemon:catalpa-postgres:under-test
-          id=$(docker image inspect --format '{{.Id}}' catalpa-postgres:under-test)
-          echo "loaded image id $id; archive config digest ${{ steps.dig.outputs.config }}"
-          [ "$id" = "${{ steps.dig.outputs.config }}" ] || { echo "loaded image id is not the archive's config digest"; exit 1; }
+          skopeo copy --all --preserve-digests --dest-tls-verify=false "oci-archive:${{ runner.temp }}/image.tar" docker://localhost:5000/dbtest:archive
+          got=$(docker buildx imagetools inspect localhost:5000/dbtest:archive --format '{{.Manifest.Digest}}')
+          echo "index digest in the local registry $got; archive ${{ steps.dig.outputs.index }}"
+          [ "$got" = "${{ steps.dig.outputs.index }}" ] || { echo "digest changed on the way"; exit 1; }
+          docker pull "localhost:5000/dbtest@${{ steps.dig.outputs.image }}"
+          docker tag "localhost:5000/dbtest@${{ steps.dig.outputs.image }}" catalpa-postgres:under-test
+          docker image inspect --format 'under test: {{.Id}} {{index .RepoDigests 0}}' catalpa-postgres:under-test
       - name: Facts read from the built image (nothing is hand-written)
         id: facts
         run: |
