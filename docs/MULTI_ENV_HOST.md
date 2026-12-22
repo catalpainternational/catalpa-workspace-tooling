@@ -60,8 +60,6 @@ Until these land, the design above is what dk does.
   issuing the same certificates again and again, the edge's certificates move to the data disk
   so a rebuilt server can reuse them (inferred, not yet tried), and test servers use internal
   TLS. A central certificate store is for later.
-- **One SSH certificate login per account,** in place of today's one key list for every
-  account, so staging's deploy login can't log in as production. `core` keeps an emergency key.
 - **Backups per account:** each database is backed up by the account that owns it.
 - **Images are built on the server or pulled from GHCR,** chosen per env.
 
@@ -75,6 +73,8 @@ Until these land, the design above is what dk does.
   `www.<name>` goes to the same account as the site's own name.
 - An env with several accounts, for a site that keeps two versions side by side and switches
   between them. host.yaml keeps the `role` key for it.
-- Every account takes the same `ssh_authorized_keys`, so whoever holds dk's key can log in to
-  any env's account. The loopback firewall separates containers, not people. A certificate
-  login per account is decided.
+- Dropping key logins altogether. An account takes host.yaml's `ssh_authorized_keys` plus its
+  own, from a root-owned file, so an operator key listed on one env can't log in to another's
+  and no account can add a key. It can also take a certificate authority's certificates
+  (`ssh_user_ca`) for the names in its `ssh_ca_principals`, so a person is added by signing a
+  certificate, not by rebuilding the server.

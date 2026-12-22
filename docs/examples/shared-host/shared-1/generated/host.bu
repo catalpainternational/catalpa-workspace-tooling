@@ -272,6 +272,8 @@ storage:
         name: edge
     - path: /etc/dk
       mode: 0755
+    - path: /etc/dk/ssh
+      mode: 0755
 
   links:
     - path: /etc/localtime
@@ -356,6 +358,9 @@ storage:
           MaxAuthTries 3
           X11Forwarding no
           AllowUsers core deploy partisipa
+          Match User deploy,partisipa
+              AuthorizedKeysFile /etc/dk/ssh/%u.keys
+              AuthorizedKeysCommand none
     # Hardening: no LLMNR or mDNS.
     - path: /etc/systemd/resolved.conf.d/10-no-llmnr.conf
       mode: 0644
@@ -434,23 +439,15 @@ storage:
       contents:
         inline: |
           REGISTRY_AUTH_FILE=/var/home/edge/.config/containers/auth.json
-    # ssh_authorized_keys: dk and CI, no sudo.
-    - path: /var/home/deploy/.ssh/authorized_keys.d/dk
-      mode: 0600
-      user:
-        name: deploy
-      group:
-        name: deploy
+    # Who logs in to this account: host-wide keys and its own. Root's file, so the account can't add one.
+    - path: /etc/dk/ssh/deploy.keys
+      mode: 0644
       contents:
         inline: |
           ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
-    # ssh_authorized_keys: dk and CI, no sudo.
-    - path: /var/home/partisipa/.ssh/authorized_keys.d/dk
-      mode: 0600
-      user:
-        name: partisipa
-      group:
-        name: partisipa
+    # Who logs in to this account: host-wide keys and its own. Root's file, so the account can't add one.
+    - path: /etc/dk/ssh/partisipa.keys
+      mode: 0644
       contents:
         inline: |
           ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
