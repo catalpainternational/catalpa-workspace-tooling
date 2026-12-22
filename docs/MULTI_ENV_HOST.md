@@ -63,6 +63,43 @@ Until these land, the design above is what dk does.
 - **Backups per account:** each database is backed up by the account that owns it.
 - **Images are built on the server or pulled from GHCR,** chosen per env.
 
+## An app that ships its own units
+
+An app such as Partisipa brings its service files and the script that installs them. Its env
+takes one account on the server (role `env`) and says which copy to run:
+
+```yaml
+# docker/envs/staging/info.yaml
+runtime: quadlet
+host: docker/hosts/shared-1
+docker_host: ssh://pstaging@shared-1.example.org
+app_copy:
+  units: infra/quadlets        # holds bin/install-units and app.toml
+  ref: origin/develop
+  set: partisipa
+  copy: staging
+  flags: [staging, hardened, restore-from-production]
+  follow_images:               # optional: move to new images under these tags without a deploy
+    backend: ghcr.io/example/app/backend:staging
+    frontend: ghcr.io/example/app/frontend:staging
+```
+
+The secrets are `app_copy:` in credentials.yaml, a value per role in the app's `app.toml`. With
+`follow_images`, credentials.yaml also needs `registry_user` and `registry_token`; the login stays
+on the server, so use a token that can only read packages.
+
+- `dk <env> deploy` sends the commit, installs the units, sends the secrets, then starts or
+  restarts the copy and waits for its health page. A failed unit fails the deploy, unless
+  `may_fail` lists it.
+- `dk <env> ps` shows the commit, the units and the containers; `dk <env> logs [-f] [backend …]`
+  shows their logs.
+- A first deploy, and one that changes the port, also needs a login as `core`: two files that
+  decide where the copy is published are root's.
+- A deploy holds the copy at `ref` until the followed tag next moves. A copy that has never
+  followed moves to the tag's images within minutes of its first start.
+
+Not built: rollback to an earlier commit's data, pinning the images by digest, and removing a copy.
+
 ## Not built yet
 
 - `dk host <folder> create|destroy` on DigitalOcean: the server is made from the Ignition `dk

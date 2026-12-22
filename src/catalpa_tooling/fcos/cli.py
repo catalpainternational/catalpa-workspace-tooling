@@ -831,7 +831,9 @@ def _app_copy_command(
         target = h.host_from_docker_host(info.get("docker_host"), getattr(ns, "host", None))
         dry_run = bool(getattr(ns, "dry_run", False))
         if cmd == "deploy":
-            secrets = ac.secret_values(app, _credentials(config, env_name))
+            creds = _credentials(config, env_name)
+            secrets = ac.secret_values(app, creds)
+            registries = _follow_logins(app, creds, open_registries=host.insecure_registries)
             commit = ac.resolve_commit(config.repo_root, app.ref)
             declared = ac.read_declaration(config.repo_root, commit, app)
             app = ac.check_declaration(app, declared, secrets, account.names[0])
@@ -858,8 +860,28 @@ def _app_copy_command(
             target, account.name, app,
             account_uid=account.uid, account_port=account.port(), name=account.names[0],
             tree=ac.archive(config.repo_root, commit), commit=commit,
-            secrets=secrets, wait_s=max(0, int(getattr(ns, "wait", 60))) * 60,
+            secrets=secrets, registries=registries, wait_s=max(0, int(getattr(ns, "wait", 60))) * 60,
         )  # fmt: skip
     except (ac.AppCopyError, HostConfigError, h.HostError) as exc:
         print(f"{label}: {exc}", file=sys.stderr)
         return 1
+
+
+def _follow_logins(app, creds: dict, *, open_registries: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """{registry: (user, token)} for the images the copy follows. Docker Hub's public images and
+    a test registry host.yaml lists under insecure_registries need none."""
+    from catalpa_tooling.fcos.app_copy import AppCopyError
+    from catalpa_tooling.project_credentials import registry_login
+
+    need = [r for r in app.follow_registries if r != "docker.io" and r not in open_registries]
+    if not need:
+        return {}
+    login = registry_login(creds)
+    if login is None:
+        raise AppCopyError(
+            f"follow_images pulls from {', '.join(need)}: credentials.yaml needs registry_user and "
+            "registry_token (one that can only read packages: it stays on the server)"
+        )
+    if len(need) > 1:
+        raise AppCopyError(f"follow_images names {len(need)} registries ({', '.join(need)}), and there is one login")
+    return {need[0]: login}

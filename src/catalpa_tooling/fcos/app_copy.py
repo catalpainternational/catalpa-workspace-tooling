@@ -18,6 +18,9 @@ info.yaml:
       port: 80                           # what the copy's pod serves; published on the account's port 0
       health: /healthz                   # default: what app.toml says
       may_fail: [post-migration-tasks]   # units (<set>-<name>@<copy>) whose failure is reported, not fatal
+      follow_images:                     # the copy moves itself to new images under these tags
+        backend: ghcr.io/example/app/backend:staging
+        frontend: ghcr.io/example/app/frontend:staging
 
 credentials.yaml gives the secrets under ``app_copy:`` (role: value), e.g. ``dotenv``,
 ``postgres-password``. ``dk <env> deploy`` first checks, on this machine, what the app declares in
@@ -39,6 +42,12 @@ its ``app.toml`` at that commit (``check_declaration``) and, on the server, Podm
    running, so it comes back on the commit just sent rather than the build it was running. Then
    it waits for the health page on that port. A failed unit fails the deploy even when the page
    answers, unless ``may_fail`` lists it: then it is only named.
+
+``follow_images`` is for an app whose own units watch a tag (Partisipa's ``follow-images``, run by
+a timer): dk writes the list to the file they read, and keeps a registry login on the server for
+them, ``registry_user`` and ``registry_token`` in credentials.yaml. Give it a token that can only
+read packages: it stays there. A deploy of ``ref`` holds until the tag next moves; on a copy that
+has never followed, that is within minutes of its first start.
 """
 
 from __future__ import annotations
@@ -62,6 +71,7 @@ from catalpa_tooling.fcos.host import PUSH_SECRETS_SCRIPT, Host, HostError
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _FLAG = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _ROLE = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
+_TAGGED_IMAGE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+")
 _HEALTH = re.compile(r"/[A-Za-z0-9/_.-]*")
 #: Older Podman breaks on template quadlets (``podman quadlet list`` and ``rm`` fail for the account).
 MIN_PODMAN = (6, 1)
@@ -82,6 +92,12 @@ class AppCopy:
     #: Empty: app.toml's, or /healthz when it names none.
     health: str = ""
     may_fail: tuple[str, ...] = ()
+    #: (role, image:tag), which the app's own units look for new images under.
+    follow_images: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def follow_registries(self) -> tuple[str, ...]:
+        return tuple(sorted({image.split("/", 1)[0] for _role, image in self.follow_images}))
 
     @property
     def target(self) -> str:
@@ -103,7 +119,7 @@ def parse_app_copy(info: dict) -> AppCopy:
     raw = info.get("app_copy")
     if not isinstance(raw, dict):
         raise AppCopyError("info.yaml app_copy: must be a mapping")
-    known = {"units", "ref", "set", "copy", "flags", "port", "health", "may_fail"}
+    known = {"units", "ref", "set", "copy", "flags", "port", "health", "may_fail", "follow_images"}
     unknown = sorted(set(raw) - known)
     if unknown:
         raise AppCopyError(f"app_copy: unknown keys {', '.join(unknown)}")
@@ -128,9 +144,19 @@ def parse_app_copy(info: dict) -> AppCopy:
     may_fail = raw.get("may_fail") or []
     if not isinstance(may_fail, list) or not all(isinstance(f, str) and _FLAG.fullmatch(f) for f in may_fail):
         raise AppCopyError("app_copy: may_fail must be a list of unit names (the part between <set>- and @)")
+    follow = raw.get("follow_images") or {}
+    if not isinstance(follow, dict):
+        raise AppCopyError("app_copy: follow_images must be role: image")
+    for role, image in follow.items():
+        if not _ROLE.fullmatch(str(role)) or not _TAGGED_IMAGE.fullmatch(str(image)):
+            raise AppCopyError(
+                f"app_copy: follow_images.{role} must be a full image name with a tag, such as "
+                f"ghcr.io/example/app:staging (got {image!r})"
+            )
     return AppCopy(
-        units, str(raw["ref"]), str(raw["set"]), str(raw["copy"]), tuple(flags), port, health, tuple(may_fail)
-    )
+        units, str(raw["ref"]), str(raw["set"]), str(raw["copy"]), tuple(flags), port, health,
+        tuple(may_fail), tuple(sorted((str(r), str(i)) for r, i in follow.items())),
+    )  # fmt: skip
 
 
 def secret_values(app: AppCopy, creds: dict) -> list[tuple[str, str]]:
@@ -224,14 +250,35 @@ def receive_tree_command(app: AppCopy, commit: str) -> str:
 
 
 def flags_command(app: AppCopy) -> str:
-    """Touch the copy's flags, but never remove a file there. The app keeps
-    its own state beside them (Partisipa's ``db-restored``): removing it made the next start
-    restore over a live database."""
+    """Touch the copy's flags and say which images it follows. The images named there before
+    (``<role>-image``, written by the app when it last moved to new ones) go: they are of another
+    commit than the one being deployed, which the app's image build refuses. Nothing else is
+    removed: the app keeps its own state beside the flags (Partisipa's ``db-restored``), and
+    without it the next start would restore over a live database."""
     d = app.flags_dir
     cmd = f"set -e; mkdir -p {d}"
     if app.flags:
-        cmd += f"; cd {d} && touch {' '.join(app.flags)}"
+        cmd += f"; (cd {d} && touch {' '.join(app.flags)})"
+    cmd += f"; rm -f {d}/*-image {d}/follow-images"
+    if app.follow_images:
+        lines = "".join(f"{role} {image}\n" for role, image in app.follow_images)
+        cmd += f"; printf %s {shlex.quote(lines)} > {d}/follow-images"
     return cmd
+
+
+def registry_login(host: Host, login: str, registry: str, user: str, token: str) -> None:
+    """Log the account in for good, the token on stdin: the copy pulls without a deploy. Podman's
+    own default file is in the runtime folder and is gone after a reboot."""
+    auth = '"$HOME/.config/containers/auth.json"'
+    r = host.ssh(
+        login,
+        f'mkdir -p "$HOME/.config/containers" && podman login --authfile {auth} --username '
+        f"{shlex.quote(user)} --password-stdin {shlex.quote(registry)} >/dev/null",
+        input=token.encode(), check=False,
+    )  # fmt: skip
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode(errors="replace").replace(token, "<token>").strip()
+        raise HostError(f"podman login to {registry} failed (the token expired?): {err}")
 
 
 def install_command(app: AppCopy) -> str:
@@ -318,6 +365,8 @@ def start_command(app: AppCopy) -> str:
 
 def fatal_failures(app: AppCopy, failed: list[str]) -> list[str]:
     allowed = {f"{app.set}-{name}@{app.copy}.service" for name in app.may_fail}
+    if app.follow_images:  # looks again in minutes, and the copy runs without it
+        allowed.add(f"{app.set}-follow@{app.copy}.service")
     return [u for u in failed if u not in allowed]
 
 
@@ -413,12 +462,16 @@ def deploy(
     tree: bytes,
     commit: str,
     secrets: list[tuple[str, str]],
+    registries: dict[str, tuple[str, str]] | None = None,
     wait_s: int = 3600,
     poll_s: int = 20,
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
     say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
     check_podman(host, login)
+    for registry, (user, token) in (registries or {}).items():
+        say(f"logging in to {registry} as {user}, for the images the copy follows")
+        registry_login(host, login, registry, user, token)
     files = dk_files(app, account_port)
     wrote = push_root_files(host, login, files, account_uid)
     host.ssh(login, drop_account_files_command(files))
@@ -432,7 +485,12 @@ def deploy(
     say("secrets")
     push_secrets(host, login, secrets)
     say(f"(re)starting {app.target} (a first start builds images and restores the database)")
-    host.ssh(login, start_command(app))
+    started = host.ssh(login, start_command(app), check=not app.follow_images)
+    if started.returncode != 0:
+        # The copy may have moved itself to its tag's images during a long first start: that
+        # restarts the target, which cancels the start waited for here.
+        err = (started.stderr or b"").decode(errors="replace").strip()
+        say(f"the start didn't finish ({err or started.returncode}); the copy follows a tag, so waiting for its page")
     waited = 0
     while True:
         code = host.ssh(login, health_command(app, account_port, name), check=False).stdout.decode().strip()
@@ -444,7 +502,7 @@ def deploy(
         if code == "200":
             say(f"{app.health} answers 200 after {waited}s")
             for u in failed_all:
-                say(f"note: {u} failed (may_fail); see `logs`")
+                say(f"note: {u} failed (not fatal); see `logs`")
             return 0
         if waited >= wait_s:
             say(f"{app.health} still answers {code or 'nothing'} after {waited}s; giving up waiting")

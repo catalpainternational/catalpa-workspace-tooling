@@ -65,7 +65,8 @@ class Recorder:
     """Answers each ssh like a server whose copy comes up after ``healthy_after`` asks."""
 
     def __init__(self, healthy_after: int = 1, failed: str = "", pushed: bool = True, synced: bool = False,
-                 podman: str = "6.2.1"):
+                 podman: str = "6.2.1", exits: dict[str, tuple[int, bytes]] | None = None):
+        self.exits = exits or {}
         self.synced, self.podman = synced, podman
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.healthy_after, self.failed, self.pushed = healthy_after, failed, pushed
@@ -86,6 +87,9 @@ class Recorder:
             out = b"200" if self.asks > self.healthy_after else b"502"
         elif "--failed" in command:
             out = self.failed.encode()
+        for part, (code, err) in self.exits.items():
+            if part in command:
+                return subprocess.CompletedProcess(argv, code, b"", err)
         return subprocess.CompletedProcess(argv, 0, out, b"")
 
 
@@ -177,10 +181,71 @@ def test_the_copy_is_published_on_the_accounts_loopback_port_only():
     assert "NetworkName=edge-net" in files["edge-net.network"]
 
 
-def test_flags_are_touched_and_nothing_there_is_removed():
-    cmd = flags_command(parse_app_copy(INFO))
-    assert cmd.endswith("touch staging restore-from-production")
-    assert "rm " not in cmd and "delete" not in cmd  # the app's db-restored lives there
+FOLLOW = {"app_copy": {**INFO["app_copy"], "follow_images": {
+    "frontend": "ghcr.io/example/app/frontend:staging", "backend": "ghcr.io/example/app/backend:staging",
+}}}  # fmt: skip
+
+
+def _flags_after(tmp_path, monkeypatch, info) -> dict[str, str]:
+    folder = tmp_path / "home/.config/partisipa/copies/staging"
+    _run_in(tmp_path, lambda: flags_command(parse_app_copy(info)), monkeypatch)
+    return {p.name: p.read_text() for p in folder.iterdir()}
+
+
+def test_a_deploy_drops_the_images_the_copy_moved_to_and_keeps_the_apps_state(tmp_path, monkeypatch):
+    folder = tmp_path / "home/.config/partisipa/copies/staging"
+    folder.mkdir(parents=True)
+    for name in ("backend-image", "frontend-image", "db-restored", "after-restore-done"):
+        (folder / name).write_text("old")
+    assert _flags_after(tmp_path, monkeypatch, FOLLOW) == {
+        "db-restored": "old", "after-restore-done": "old", "staging": "", "restore-from-production": "",
+        "follow-images": "backend ghcr.io/example/app/backend:staging\n"
+                         "frontend ghcr.io/example/app/frontend:staging\n",
+    }  # fmt: skip
+    # An env that no longer follows a tag stops.
+    assert "follow-images" not in _flags_after(tmp_path, monkeypatch, INFO)
+
+
+def test_the_list_is_written_before_install_units_reads_it():
+    rec = Recorder()
+    _deploy(rec, FOLLOW)
+    commands = [c for _l, c, _i in rec.calls]
+    written = next(i for i, c in enumerate(commands) if "> $HOME/.config/partisipa/copies/staging/follow-images" in c)
+    assert written < next(i for i, c in enumerate(commands) if "install-units" in c)
+
+
+def test_the_registry_login_stays_and_its_token_is_never_in_a_command():
+    rec = Recorder()
+    _deploy(rec, FOLLOW, registries={"ghcr.io": ("bot", "t0ken")})
+    ((login, command, given),) = [c for c in rec.calls if "podman login" in c[1]]
+    assert login == "pstaging" and given == b"t0ken" and '--authfile "$HOME/.config/containers/auth.json"' in command
+    assert not any("t0ken" in c for _l, c, _i in rec.calls)
+
+
+def test_a_refused_registry_login_stops_before_the_copy_changes_and_hides_the_token():
+    rec = Recorder(exits={"podman login": (1, b"denied for t0ken")})
+    with pytest.raises(HostError, match="denied for <token>"):
+        _deploy(rec, FOLLOW, registries={"ghcr.io": ("bot", "t0ken")})
+    assert not any("tar -x" in c or "sudo" in c for _l, c, _i in rec.calls)
+
+
+def test_a_start_cut_off_by_the_copy_moving_itself_is_waited_out():
+    cut = {"start partisipa@": (1, b"Job canceled.")}
+    assert _deploy(Recorder(exits=cut), FOLLOW) == 0
+    with pytest.raises(HostError, match="canceled"):
+        _deploy(Recorder(exits=cut), INFO)
+
+
+def test_a_failed_look_for_new_images_does_not_fail_the_deploy():
+    failed = "partisipa-follow@staging.service\n"
+    assert _deploy(Recorder(failed=failed), FOLLOW) == 0
+    assert _deploy(Recorder(failed=failed), INFO) == 1
+
+
+@pytest.mark.parametrize("image", ["ghcr.io/x/y", "ghcr.io/x/y@sha256:" + "a" * 64, "y:staging", "ghcr.io/x/y:a;id"])
+def test_a_followed_image_is_a_full_name_with_a_tag(image):
+    with pytest.raises(AppCopyError, match="follow_images.backend"):
+        parse_app_copy({"app_copy": {**INFO["app_copy"], "follow_images": {"backend": image}}})
 
 
 def test_a_failed_unit_fails_the_deploy():
@@ -234,7 +299,7 @@ def test_a_unit_listed_in_may_fail_is_reported_not_fatal(capsys):
     info = {"app_copy": {**INFO["app_copy"], "may_fail": ["post-migration-tasks"]}}
     rec = Recorder(healthy_after=2, failed="partisipa-post-migration-tasks@staging.service\n")
     assert _deploy(rec, info) == 0
-    assert "partisipa-post-migration-tasks@staging.service failed (may_fail)" in capsys.readouterr().err
+    assert "partisipa-post-migration-tasks@staging.service failed (not fatal)" in capsys.readouterr().err
     # Any other unit's failure still fails it.
     assert _deploy(Recorder(healthy_after=2, failed="partisipa-migrate@staging.service\n"), info) == 1
 
@@ -354,7 +419,8 @@ def project(tmp_path, monkeypatch):
     def command(cmd=None, **kw):
         return cli.route_app_copy(argparse.Namespace(env_command=cmd, **kw), config, "staging")
 
-    return SimpleNamespace(run=command, server=rec, creds=creds)
+    return SimpleNamespace(run=command, server=rec, creds=creds, info=tmp_path / "docker/envs/staging/info.yaml",
+                           host=tmp_path / "docker/hosts/s1/host.yaml")  # fmt: skip
 
 
 def test_dk_deploy_runs_the_whole_deploy(project):
@@ -390,3 +456,28 @@ def test_commands_that_would_drive_another_runtime_are_refused(project):
         assert project.run(**ns) == 2
     assert project.server.calls == []
     assert project.run("info") is None and project.run("secrets") is None
+
+
+def _follow(project, image: str) -> None:
+    info = yaml.safe_load(project.info.read_text())
+    info["app_copy"]["follow_images"] = {"backend": image}
+    project.info.write_text(yaml.safe_dump(info))
+
+
+def test_following_a_private_registry_needs_its_login_in_credentials(project, capsys):
+    _follow(project, "ghcr.io/example/app/backend:staging")
+    assert project.run("deploy") == 1
+    assert project.server.calls == [] and "registry_token" in capsys.readouterr().err
+    project.server.healthy_after = 0
+    project.creds.update(registry_user="bot", registry_token="t0ken")
+    assert project.run("deploy") == 0
+    assert any("podman login" in c for _l, c, _i in project.server.calls)
+
+
+def test_a_test_registry_without_logins_needs_none(project):
+    _follow(project, "registry.example:5000/app/backend:staging")
+    host = yaml.safe_load(project.host.read_text())
+    project.host.write_text(yaml.safe_dump({**host, "insecure_registries": ["registry.example:5000"]}))
+    project.server.healthy_after = 0
+    assert project.run("deploy") == 0
+    assert not any("podman login" in c for _l, c, _i in project.server.calls)
