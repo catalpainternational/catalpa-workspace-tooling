@@ -33,8 +33,11 @@ ARG IMAGE_VERSION=dev
 # Link image to GitHub repo so the package appears on the repository page (GHCR).
 # Pass --build-arg GITHUB_REPOSITORY=owner/repo when building from a fork.
 ARG GITHUB_REPOSITORY=catalpainternational/catalpa-workspace-tooling
+# The commit the image was built from (the release workflow passes the git sha).
+ARG VCS_REF=unknown
 LABEL org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
       org.opencontainers.image.version=${IMAGE_VERSION} \
+      org.opencontainers.image.revision=${VCS_REF} \
       io.catalpa.db.contract=1 \
       io.catalpa.db.flavour=plain \
       io.catalpa.db.pg-major=${WANT_PG_MAJOR} \

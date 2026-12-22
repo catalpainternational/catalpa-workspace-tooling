@@ -85,6 +85,99 @@ git push origin v0.9.1
 
 CI still creates the GitHub release if `CHANGELOG.md` contains `## 0.9.1`.
 
+## DB image releases (`db-image-v*`)
+
+The catalpa Postgres/pgBackRest image ([`images/db/`](../images/db/README.md), contract in
+[DB_IMAGE_CONTRACT.md](DB_IMAGE_CONTRACT.md)) has its own release, separate from the package's `v*` releases. Tags
+are `db-image-v<MAJOR>.<MINOR>.<PATCH>[-prerelease]`, for example `db-image-v1.0.0`. The two workflows do not
+trigger each other: `release.yml` listens for `v*` (and `db-image-v1.0.0` does not start with `v`), and
+`db-image-publish.yml` for `db-image-v*`. `pyproject.toml` makes hatch-vcs read only `v[0-9]*` tags, so a
+`db-image-v*` tag never changes the package's version. Never cut a `v*` tag for the image or the reverse.
+
+### Cutting a release
+
+1. Merge the change to `main`. The `DB image` workflow must be green on that commit.
+2. Pick the version: a patch for a fix inside the contract (entrypoint, library, a new base digest), a minor for a
+   backwards-compatible addition, a major (and a new contract number, `io.catalpa.db.contract`) for a break.
+   Use `-rc1`-style pre-releases to try the pipeline; they get immutable tags but never move `18-plain-c1`.
+3. Tag the commit on `main` and push the tag (this is what publishes):
+
+   ```bash
+   git tag -a db-image-v1.0.0 -m "db image 1.0.0"
+   git push origin db-image-v1.0.0
+   ```
+
+4. Watch **DB image publish**. It tests (`db-image.yml`: both test scripts, PG17/18, amd64/arm64, the leak
+   check), builds each architecture natively (no QEMU), tests the image it built (`TEST_IMAGE`), and only then pushes.
+   A tag that is not on `main` fails before anything is built.
+
+### What gets pushed
+
+To `ghcr.io/catalpainternational/catalpa-postgres`, per Postgres major (the minor comes from the built image, never
+from a hand-written string):
+
+| Tag | Moves? |
+|---|---|
+| `18.7-plain-c1-1.0.0` | **never** (Postgres version, flavour, contract, db-image release) |
+| `18.7-plain-c1-1.0.0-amd64`, `…-arm64` | never (the per-architecture images the list is built from) |
+| `18-plain-c1` | yes: the latest stable release of that major and contract (not set by `-rc` releases) |
+
+The job refuses to run if any immutable tag already exists, so a rebuild under the same contract needs a new
+release version: re-tagging cannot overwrite anything.
+
+How the pushed image is shown to be the tested one: each leg builds an OCI archive, loads it, checks that the loaded
+image ID equals the archive's config digest, and runs `test-image.sh` and `test-init-lib.sh` against that image.
+The push job copies *that archive* with `skopeo copy --all --preserve-digests`, then checks that the index digest in
+the registry equals the archive's, and that the platform images inside the final manifest list are exactly the
+tested ones. The tag computation and guard live in `images/db/release/db-image-tags.sh`, with tests in
+`images/db/tests/test-release-tags.sh`; on pull requests the same `publish-image.sh` runs against a throwaway local
+registry (the *rehearse* jobs) and also proves that a second run of the same release is refused.
+
+### One-time setup (first release only)
+
+The first push creates the package, private. In GitHub: *Packages* → `catalpa-postgres` → *Package settings*:
+set the visibility you want (public lets projects and hosts pull without a login; private needs a read token or
+`docker login` on every host), and check that it is linked to this repository (the `org.opencontainers.image.source`
+label links it; otherwise *Connect repository*). Under *Manage Actions access* the workflow's repository needs
+write access, which the first push through `GITHUB_TOKEN` normally sets up.
+
+### Verifying a release
+
+```bash
+docker buildx imagetools inspect ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0
+# the top "Digest:" is what a project pins: ghcr.io/catalpainternational/catalpa-postgres@sha256:<digest>
+docker pull ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0
+docker image inspect --format '{{json .Config.Labels}}' ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0
+# labels: io.catalpa.db.contract, flavour, pg-major, init-lib; org.opencontainers.image.version (the release),
+#         .revision (the git commit), .source
+```
+
+SBOM and provenance are attached to each architecture's image as OCI attestations:
+
+```bash
+docker buildx imagetools inspect ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0 --format '{{json .SBOM}}'
+docker buildx imagetools inspect ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0 --format '{{json .Provenance}}'
+```
+
+Projects pin the **digest** of the immutable tag, never the moving one.
+
+### Withdrawing a bad release
+
+Registry tags are never overwritten, so a bad release is withdrawn by superseding it:
+
+1. Fix on `main`, cut the next patch (`db-image-v1.0.1`). `18-plain-c1` moves to it.
+2. Tell project owners to repin the digest.
+3. If the bad image is dangerous (a leak, data loss), also delete its versions in GitHub: *Packages* →
+   `catalpa-postgres` → *Package versions*, delete the affected versions (the immutable tag, its `-amd64` and
+   `-arm64` tags). Deleting a tag frees its name; do not reuse the release number, cut a new one. Say so in the
+   changelog or the issue.
+
+### After the first release (docs to update)
+
+These pages say the image is "not published yet"; change them when Peter has published the first release:
+`images/db/README.md` (the **Not published yet** sentence), `docs/DB_IMAGE_CONTRACT.md` (the source paragraph and
+the "built and tested, not published" notes). Give them the image name above and a link to this section.
+
 ## App repo cutovers (`dk cut-release` / `dk next-branch`)
 
 For consumer / platform repos that cut `dev-X.Y[.Z]` → `v*` releases (and staging `v*.beta.W` tags), see [CUT_RELEASE.md](CUT_RELEASE.md). That flow is unrelated to this package’s hatch-vcs versioning.
