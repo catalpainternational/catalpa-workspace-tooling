@@ -793,19 +793,31 @@ def route_app_copy(ns: argparse.Namespace, config: ProjectConfig, env_name: str)
             return None
         print(f"dk {env_name} {cmd}: only for a copy of an app (info.yaml `app_copy:`).", file=sys.stderr)
         return 2
-    if cmd != "deploy":
-        print(f"dk {env_name}: an app_copy env runs only `dk {env_name} deploy`.", file=sys.stderr)
+    argv: list[str] = []
+    if cmd in (None, "compose"):
+        argv = list(getattr(ns, "implicit_compose_argv", None) or getattr(ns, "compose_argv", None) or [])
+        cmd, argv = (argv[0], argv[1:]) if argv else (None, [])
+    if cmd in ("info", "secrets") and getattr(ns, "secrets_command", None) != "push":
+        return None  # info.yaml and credentials.yaml themselves: the same on every env
+    if cmd not in ("deploy", "ps", "logs"):
+        print(
+            f"dk {env_name}: an app_copy env runs `dk {env_name} deploy`, `ps` and `logs [unit…]` "
+            "(deploy sends the secrets too).",
+            file=sys.stderr,
+        )
         return 2
-    return _app_copy_deploy(ns, config, env_name, info)
+    return _app_copy_command(ns, config, env_name, info, cmd, argv)
 
 
-def _app_copy_deploy(ns, config: ProjectConfig, env_name: str, info: dict) -> int:
+def _app_copy_command(
+    ns, config: ProjectConfig, env_name: str, info: dict, cmd: str, argv: list[str]
+) -> int:
     from catalpa_tooling.fcos import app_copy as ac
     from catalpa_tooling.fcos import host as h
     from catalpa_tooling.fcos.shared_host import HostConfigError, load_host
     from catalpa_tooling.ssh_known_hosts import ensure_known_host
 
-    label = f"dk {env_name} deploy"
+    label = f"dk {env_name} {cmd}"
     try:
         app = ac.parse_app_copy(info)
         if not info.get("host"):
@@ -816,15 +828,36 @@ def _app_copy_deploy(ns, config: ProjectConfig, env_name: str, info: dict) -> in
             raise ac.AppCopyError(f"{host.dir}/host.yaml has no account (role env) for {config.meta.name} {env_name}")
         if not account.names:
             raise ac.AppCopyError(f"{host.dir}/host.yaml gives account {account.name} no names")
-        secrets = ac.secret_values(app, _credentials(config, env_name))
-        commit = ac.resolve_commit(config.repo_root, app.ref)
-        tree = ac.archive(config.repo_root, commit)
         target = h.host_from_docker_host(info.get("docker_host"), getattr(ns, "host", None))
+        dry_run = bool(getattr(ns, "dry_run", False))
+        if cmd == "deploy":
+            secrets = ac.secret_values(app, _credentials(config, env_name))
+            commit = ac.resolve_commit(config.repo_root, app.ref)
+            declared = ac.read_declaration(config.repo_root, commit, app)
+            app = ac.check_declaration(app, declared, secrets, account.names[0])
+            if dry_run:
+                print(
+                    f"dry-run: would deploy {app.ref} ({commit[:12]}) as {app.target} to "
+                    f"{account.name}@{target.address}, with secrets {', '.join(n for n, _v in secrets)}",
+                    file=sys.stderr,
+                )
+                return 0
+            command = ""
+        elif cmd == "ps":
+            command, follow = ac.ps_command(app), False
+        else:
+            command, follow = ac.logs_command(app, argv, prog=label)
+        if command and dry_run:
+            print(f"dry-run: would run as {account.name}@{target.address}: {command}", file=sys.stderr)
+            return 0
         if ensure_known_host(target.address, port=target.port, recovery_env_name=env_name) != 0:
             return 1
+        if command:
+            return target.stream(account.name, command, tty=follow and sys.stdin.isatty() and sys.stdout.isatty())
         return ac.deploy(
             target, account.name, app,
-            account_port=account.port(), name=account.names[0], tree=tree, commit=commit,
+            account_uid=account.uid, account_port=account.port(), name=account.names[0],
+            tree=ac.archive(config.repo_root, commit), commit=commit,
             secrets=secrets, wait_s=max(0, int(getattr(ns, "wait", 60))) * 60,
         )  # fmt: skip
     except (ac.AppCopyError, HostConfigError, h.HostError) as exc:

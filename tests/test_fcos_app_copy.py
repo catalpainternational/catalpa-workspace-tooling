@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
 import yaml
 
+from dataclasses import replace
+
 from catalpa_tooling.fcos.app_copy import (
     AppCopyError,
+    check_declaration,
     deploy,
     dk_files,
+    drop_account_files_command,
     flags_command,
+    in_sync_command,
+    logs_command,
     parse_app_copy,
     receive_tree_command,
+    root_files_script,
     secret_values,
 )
 from catalpa_tooling.fcos.host import Host, HostError
@@ -56,7 +64,9 @@ def test_deploy_is_refused_on_an_env_that_is_not_a_copy(tmp_path, monkeypatch, c
 class Recorder:
     """Answers each ssh like a server whose copy comes up after ``healthy_after`` asks."""
 
-    def __init__(self, healthy_after: int = 1, failed: str = "", pushed: bool = True):
+    def __init__(self, healthy_after: int = 1, failed: str = "", pushed: bool = True, synced: bool = False,
+                 podman: str = "6.2.1"):
+        self.synced, self.podman = synced, podman
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.healthy_after, self.failed, self.pushed = healthy_after, failed, pushed
         self.asks = 0
@@ -67,6 +77,10 @@ class Recorder:
         out = b""
         if "podman secret create" in command and self.pushed:
             out = b"".join(b"pushed " + line.split(b" ")[0] + b"\n" for line in (input or b"").splitlines())
+        elif "podman version" in command:
+            out = self.podman.encode()
+        elif "sha256sum" in command:
+            out = b"same" if self.synced else b"differs"
         elif "curl" in command:
             self.asks += 1
             out = b"200" if self.asks > self.healthy_after else b"502"
@@ -75,20 +89,62 @@ class Recorder:
         return subprocess.CompletedProcess(argv, 0, out, b"")
 
 
-def _deploy(rec: Recorder, **kw):
-    app = parse_app_copy(INFO)
+def _deploy(rec: Recorder, info=INFO, **kw):
+    app = replace(parse_app_copy(info), health="/healthz")
     return deploy(
-        Host("shared-1.example", runner=rec), "pstaging", app, account_port=20010,
+        Host("shared-1.example", runner=rec), "pstaging", app, account_uid=1001, account_port=20010,
         name="staging.example", tree=b"TAR", commit=COMMIT,
         secrets=[("partisipa-staging-dotenv", "DATABASE_URL=postgres://u:s3cret@db/app")],
         sleep=lambda s: None, **kw,
     )  # fmt: skip
 
 
-def test_every_step_runs_as_the_account_only():
+def test_only_dks_own_quadlet_files_are_written_as_root():
     rec = Recorder()
     assert _deploy(rec) == 0
+    ((login, command, script),) = [c for c in rec.calls if c[0] != "pstaging"]
+    assert (login, command) == ("core", "sudo sh -s")
+    assert script.decode() == root_files_script(dk_files(parse_app_copy(INFO), 20010), 1001)
+
+
+def test_a_deploy_that_changes_no_root_file_needs_only_the_accounts_login():
+    rec = Recorder(synced=True)
+    assert _deploy(rec) == 0
     assert {login for login, _c, _i in rec.calls} == {"pstaging"}
+
+
+def _run_in(tmp_path, command: str, monkeypatch) -> str:
+    """Run a server command here, with the account's folders under tmp_path."""
+    import catalpa_tooling.fcos.app_copy as ac
+
+    monkeypatch.setattr(ac, "quadlet_dir", lambda uid: str(tmp_path / "root"))
+    r = subprocess.run(["sh", "-c", command()], capture_output=True, text=True,
+                       env={**os.environ, "HOME": str(tmp_path / "home")})  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def test_the_root_files_are_written_then_found_in_sync(tmp_path, monkeypatch):
+    (tmp_path / "root").mkdir()
+    files = dk_files(parse_app_copy(INFO), 20010)
+    assert _run_in(tmp_path, lambda: in_sync_command(files, 1001), monkeypatch) == "differs"
+    _run_in(tmp_path, lambda: root_files_script(files, 1001), monkeypatch)
+    written = {str(p.relative_to(tmp_path / "root")): p.read_text() for p in (tmp_path / "root").rglob("*") if p.is_file()}
+    assert written == files
+    assert _run_in(tmp_path, lambda: in_sync_command(files, 1001), monkeypatch) == "same"
+    other = dk_files(parse_app_copy(INFO), 20020)
+    assert _run_in(tmp_path, lambda: in_sync_command(other, 1001), monkeypatch) == "differs"
+
+
+def test_only_dks_own_stale_files_leave_the_accounts_folder(tmp_path, monkeypatch):
+    files = dk_files(parse_app_copy(INFO), 20010)
+    folder = tmp_path / "home/.config/containers/systemd"
+    (folder / "partisipa@.pod.d").mkdir(parents=True)
+    (folder / "partisipa@.pod.d/50-dk-port.conf").write_text(files["partisipa@.pod.d/50-dk-port.conf"])
+    (folder / "edge-net.network").write_text("[Network]\n# somebody else's\n")
+    _run_in(tmp_path, lambda: drop_account_files_command(files), monkeypatch)
+    assert not (folder / "partisipa@.pod.d/50-dk-port.conf").exists()
+    assert (folder / "edge-net.network").exists()
 
 
 def test_secret_values_go_over_stdin_never_argv():
@@ -106,11 +162,11 @@ def test_the_tree_goes_over_stdin_and_the_commit_is_recorded():
     assert f"echo {COMMIT} > $HOME/.local/share/partisipa/copies/staging/commit" in cmd
 
 
-def test_order_is_tree_secrets_flags_install_publish_start():
+def test_order_is_publish_tree_flags_install_secrets_start():
     rec = Recorder()
     _deploy(rec)
-    marks = ["tar -x", "podman secret create", "touch staging", "install-units --no-edge",
-             "50-dk-port.conf", "start partisipa@staging.target"]  # fmt: skip
+    marks = ["podman version", "sudo sh -s", "tar -x", "touch staging", "install-units --no-edge",
+             "podman secret create", "start partisipa@staging.target"]  # fmt: skip
     firsts = [next(i for i, (_l, c, _in) in enumerate(rec.calls) if m in c) for m in marks]
     assert firsts == sorted(firsts)
 
@@ -177,16 +233,160 @@ def test_a_running_copy_is_restarted_so_it_runs_the_new_tree():
 def test_a_unit_listed_in_may_fail_is_reported_not_fatal(capsys):
     info = {"app_copy": {**INFO["app_copy"], "may_fail": ["post-migration-tasks"]}}
     rec = Recorder(healthy_after=2, failed="partisipa-post-migration-tasks@staging.service\n")
-    app = parse_app_copy(info)
-    rc = deploy(
-        Host("h", runner=rec), "pstaging", app, account_port=20010, name="s", tree=b"T",
-        commit=COMMIT, secrets=[("partisipa-staging-dotenv", "X=1")], sleep=lambda s: None,
-    )  # fmt: skip
-    assert rc == 0
+    assert _deploy(rec, info) == 0
     assert "partisipa-post-migration-tasks@staging.service failed (may_fail)" in capsys.readouterr().err
     # Any other unit's failure still fails it.
-    rec = Recorder(healthy_after=2, failed="partisipa-migrate@staging.service\n")
-    assert deploy(
-        Host("h", runner=rec), "pstaging", app, account_port=20010, name="s", tree=b"T",
-        commit=COMMIT, secrets=[("partisipa-staging-dotenv", "X=1")], sleep=lambda s: None,
-    ) == 1  # fmt: skip
+    assert _deploy(Recorder(healthy_after=2, failed="partisipa-migrate@staging.service\n"), info) == 1
+
+
+def test_a_failed_unit_fails_the_deploy_even_when_the_page_answers(capsys):
+    assert _deploy(Recorder(healthy_after=0, failed="partisipa-migrate@staging.service\n")) == 1
+    assert "partisipa-migrate@staging.service" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("version", ["6.0.9", "5.8.4", ""])
+def test_an_older_podman_is_refused_before_anything_changes(version):
+    rec = Recorder(podman=version)
+    with pytest.raises(HostError, match="need 6.1"):
+        _deploy(rec)
+    assert len(rec.calls) == 1
+
+
+def test_podman_6_1_and_10_0_are_new_enough():
+    assert _deploy(Recorder(podman="6.1.0")) == 0
+    assert _deploy(Recorder(podman="10.0.0")) == 0
+
+
+# --- what the app declares ----------------------------------------------------------------------
+
+DECLARED = {"set": "partisipa", "health": "/up", "secrets": ["dotenv", "postgres-password"],
+            "optional_secrets": ["pgbackrest"], "address_key": "DOMAIN"}  # fmt: skip
+GIVEN = [("partisipa-staging-dotenv", "A=1\nDOMAIN='staging.example'\n"),
+         ("partisipa-staging-postgres-password", "x")]  # fmt: skip
+
+
+def _check(declared=DECLARED, given=GIVEN, info=INFO):
+    return check_declaration(parse_app_copy(info), declared, given, "staging.example")
+
+
+def test_the_health_page_is_the_apps_unless_info_yaml_names_one():
+    assert _check().health == "/up"
+    assert _check(declared={}).health == "/healthz"
+    assert _check(info={"app_copy": {**INFO["app_copy"], "health": "/mine"}}).health == "/mine"
+
+
+def test_an_optional_secret_may_be_given_or_left_out():
+    assert _check(given=[*GIVEN, ("partisipa-staging-pgbackrest", "k")])
+
+
+@pytest.mark.parametrize("value", ["https://staging.example/x", "staging.example:8443"])
+def test_the_address_may_be_a_url_or_carry_a_port(value):
+    assert _check(given=[("partisipa-staging-dotenv", f"DOMAIN={value}"), GIVEN[1]])
+
+
+@pytest.mark.parametrize(
+    "declared, given, message",
+    [
+        ({**DECLARED, "set": "other"}, GIVEN, "declares 'other'"),
+        (DECLARED, GIVEN[:1], "lacks partisipa-staging-postgres-password"),
+        (DECLARED, [*GIVEN, ("partisipa-staging-typo", "x")], "gives partisipa-staging-typo"),
+        (DECLARED, [("partisipa-staging-dotenv", "A=1"), GIVEN[1]], "DOMAIN, which the copy's dotenv doesn't set"),
+        (DECLARED, [("partisipa-staging-dotenv", "DOMAIN=live.example"), GIVEN[1]], "'live.example'"),
+        ({**DECLARED, "health": "/x;id"}, GIVEN, "health"),
+    ],
+)
+def test_a_copy_that_cannot_run_is_refused(declared, given, message):
+    with pytest.raises(AppCopyError, match=message):
+        _check(declared, given)
+
+
+# --- ps and logs, and the command line -------------------------------------------------------------
+
+
+def test_logs_are_one_units_or_the_whole_copys():
+    app = parse_app_copy(INFO)
+    assert logs_command(app, ["backend", "-f", "-n", "50"], prog="x") == (
+        "journalctl --user --no-pager -u partisipa-backend@staging.service -n 50 -f", True
+    )  # fmt: skip
+    command, follow = logs_command(app, [], prog="x")
+    assert command == "journalctl --user --no-pager -u 'partisipa*@staging.*'" and not follow
+    with pytest.raises(AppCopyError, match="unit name"):
+        logs_command(app, ["x;id"], prog="x")
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A repo with one app_copy env; returns (run the env's command, what reached the server)."""
+    import argparse
+    from types import SimpleNamespace
+
+    from catalpa_tooling.fcos import cli
+    from catalpa_tooling.fcos import host as h
+
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsO x"
+    files = {
+        "docker/hosts/s1/host.yaml": yaml.safe_dump({
+            "hostname": "s1", "admin_keys": [key], "ssh_authorized_keys": [key], "edge": {"tls": "internal"},
+            "accounts": [{"name": "pstaging", "slot": 1, "project": "partisipa", "env": "staging",
+                          "names": ["staging.example"]}],
+        }),
+        "docker/envs/staging/info.yaml": yaml.safe_dump({
+            "runtime": "quadlet", "host": "docker/hosts/s1", "docker_host": "ssh://pstaging@s1.example",
+            "app_copy": {**INFO["app_copy"], "ref": "HEAD"},
+        }),
+        "infra/quadlets/app.toml": 'set = "partisipa"\nsecrets = ["dotenv"]\naddress_key = "DOMAIN"\n',
+    }  # fmt: skip
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *args], check=True)
+    rec = Recorder()
+    monkeypatch.setattr(h, "host_from_docker_host", lambda *_a: Host("s1.example", runner=rec))
+    monkeypatch.setattr("catalpa_tooling.ssh_known_hosts.ensure_known_host", lambda *_a, **_k: 0)
+    creds = {"app_copy": {"dotenv": "DOMAIN=staging.example"}}
+    monkeypatch.setattr(cli, "_credentials", lambda *_a: creds)
+    config = SimpleNamespace(
+        repo_root=tmp_path, deploy_envs_dir=tmp_path / "docker/envs", meta=SimpleNamespace(name="partisipa")
+    )
+
+    def command(cmd=None, **kw):
+        return cli.route_app_copy(argparse.Namespace(env_command=cmd, **kw), config, "staging")
+
+    return SimpleNamespace(run=command, server=rec, creds=creds)
+
+
+def test_dk_deploy_runs_the_whole_deploy(project):
+    assert project.run("deploy", wait=0) == 1  # the page isn't up at the first ask, and wait is 0
+    project.server.healthy_after = 0
+    assert project.run("deploy", wait=0) == 0
+    assert any("start partisipa@staging.target" in c for _l, c, _i in project.server.calls)
+
+
+def test_a_dry_run_reaches_no_server(project, capsys):
+    assert project.run("deploy", dry_run=True) == 0
+    assert project.run(implicit_compose_argv=["logs"], dry_run=True) == 0
+    assert project.server.calls == [] and "would deploy HEAD" in capsys.readouterr().err
+
+
+def test_settings_for_another_address_reach_no_server(project, capsys):
+    project.creds["app_copy"]["dotenv"] = "DOMAIN=live.example"
+    assert project.run("deploy") == 1
+    assert project.server.calls == [] and "live.example" in capsys.readouterr().err
+
+
+def test_ps_and_logs_run_as_the_account(project):
+    assert project.run(implicit_compose_argv=["ps"]) == 0
+    assert project.run(implicit_compose_argv=["logs", "backend"]) == 0
+    (ps, logs) = project.server.calls
+    assert ps[0] == logs[0] == "pstaging"
+    assert "list-units" in ps[1] and "partisipa-backend@staging.service" in logs[1]
+
+
+def test_commands_that_would_drive_another_runtime_are_refused(project):
+    for ns in ({"cmd": "apply"}, {"cmd": None}, {"cmd": "secrets", "secrets_command": "push"},
+               {"cmd": None, "implicit_compose_argv": ["up", "-d"]}):  # fmt: skip
+        assert project.run(**ns) == 2
+    assert project.server.calls == []
+    assert project.run("info") is None and project.run("secrets") is None

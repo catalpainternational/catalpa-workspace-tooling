@@ -16,42 +16,55 @@ info.yaml:
       copy: staging
       flags: [staging, restore-from-production]
       port: 80                           # what the copy's pod serves; published on the account's port 0
-      health: /healthz
+      health: /healthz                   # default: what app.toml says
       may_fail: [post-migration-tasks]   # units (<set>-<name>@<copy>) whose failure is reported, not fatal
 
 credentials.yaml gives the secrets under ``app_copy:`` (role: value), e.g. ``dotenv``,
-``postgres-password``. ``dk <env> deploy`` then, as the account and nothing else:
+``postgres-password``. ``dk <env> deploy`` first checks, on this machine, what the app declares in
+its ``app.toml`` at that commit (``check_declaration``) and, on the server, Podman's version. Then:
 
-1. sends the commit's tree to ``~/.local/share/<set>/copies/<copy>/src`` and records the commit
-   (where the app's image build reads them);
-2. creates the secrets, values over SSH stdin only;
+1. as root, only when they differ, it writes two files of dk's into the account's quadlet folder,
+   ``/etc/containers/systemd/users/<uid>/``, which the account can read but not change:
+   ``edge-net.network`` (the network the app's pods name; on a shared server it is the account's
+   own) and a drop-in on the ``<set>@.pod`` template publishing the pod's port on the account's
+   loopback port 0, where the shared edge sends the env's names. So a first deploy needs core's
+   login, and a later one only the account's;
+2. as the account from here on, it sends the commit's tree to
+   ``~/.local/share/<set>/copies/<copy>/src`` and records the commit (where the app's image build
+   reads them);
 3. writes the flag files the app's units check (``~/.config/<set>/copies/<copy>/``);
 4. runs ``install-units --no-edge``;
-5. writes two files of dk's: ``edge-net.network`` (the network the app's pods name; on a shared
-   server it is the account's own) and a drop-in on the ``<set>@.pod`` template publishing the
-   pod's port on the account's loopback port 0, where the shared edge sends the env's names;
+5. creates the secrets, values over SSH stdin only;
 6. makes ``<set>@<copy>.target`` wanted at boot and starts it, or restarts a copy already
-   running, so it comes back on the commit just sent rather than the build it was running. Then it waits for the health page on that port. A unit listed in
-   ``may_fail`` that fails is named, but doesn't fail the deploy.
+   running, so it comes back on the commit just sent rather than the build it was running. Then
+   it waits for the health page on that port. A failed unit fails the deploy even when the page
+   answers, unless ``may_fail`` lists it: then it is only named.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
+import hashlib
 import re
 import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+import tomllib
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from catalpa_tooling.fcos.host import PUSH_SECRETS_SCRIPT, Host, HostError
 
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _FLAG = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _ROLE = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
+_HEALTH = re.compile(r"/[A-Za-z0-9/_.-]*")
+#: Older Podman breaks on template quadlets (``podman quadlet list`` and ``rm`` fail for the account).
+MIN_PODMAN = (6, 1)
 
 
 class AppCopyError(ValueError):
@@ -66,7 +79,8 @@ class AppCopy:
     copy: str
     flags: tuple[str, ...] = ()
     port: int = 80
-    health: str = "/healthz"
+    #: Empty: app.toml's, or /healthz when it names none.
+    health: str = ""
     may_fail: tuple[str, ...] = ()
 
     @property
@@ -108,8 +122,8 @@ def parse_app_copy(info: dict) -> AppCopy:
     port = raw.get("port", 80)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise AppCopyError("app_copy: port must be a port number")
-    health = str(raw.get("health") or "/healthz")
-    if not health.startswith("/") or not re.fullmatch(r"[A-Za-z0-9/_.-]+", health):
+    health = str(raw.get("health") or "")
+    if health and not _HEALTH.fullmatch(health):
         raise AppCopyError("app_copy: health must be a path such as /healthz")
     may_fail = raw.get("may_fail") or []
     if not isinstance(may_fail, list) or not all(isinstance(f, str) and _FLAG.fullmatch(f) for f in may_fail):
@@ -129,6 +143,70 @@ def secret_values(app: AppCopy, creds: dict) -> list[tuple[str, str]]:
             raise AppCopyError(f"credentials.yaml app_copy.{role}: a role name with a value")
         out.append((app.secret_name(str(role)), str(value)))
     return out
+
+
+# --- what the app declares ---------------------------------------------------------------------
+
+
+def read_declaration(repo_root: Path, commit: str, app: AppCopy) -> dict:
+    """The app's ``<units>/app.toml`` at the commit, or {} when it has none."""
+    r = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{commit}:{app.units}/app.toml"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if r.returncode != 0:
+        return {}
+    try:
+        return tomllib.loads(r.stdout)
+    except tomllib.TOMLDecodeError as exc:
+        raise AppCopyError(f"{app.units}/app.toml at {commit[:12]}: {exc}") from None
+
+
+def dotenv_value(text: str, key: str) -> str | None:
+    """The last ``key=value`` in a dotenv, without its quotes."""
+    found = None
+    for line in text.splitlines():
+        name, eq, value = line.strip().removeprefix("export ").partition("=")
+        if eq and name.strip() == key:
+            found = value.strip().strip("\"'")
+    return found
+
+
+def check_declaration(app: AppCopy, declared: dict, secrets: list[tuple[str, str]], name: str) -> AppCopy:
+    """Refuse, before anything reaches the server, a copy app.toml says can't run: another unit
+    set, a required secret missing, a secret no unit mounts, or settings that give the copy
+    another address than the one the edge sends it. Returns the copy with its health page set."""
+    where = f"{app.units}/app.toml"
+    if declared:
+        if declared.get("set") != app.set:
+            raise AppCopyError(f"app_copy.set is {app.set!r}, but {where} declares {declared.get('set')!r}")
+        given = dict(secrets)
+        required = {app.secret_name(r) for r in declared.get("secrets") or []}
+        optional = {app.secret_name(r) for r in declared.get("optional_secrets") or []}
+        if missing := sorted(required - set(given)):
+            raise AppCopyError(f"credentials.yaml app_copy: lacks {', '.join(missing)}, which {where} requires")
+        if unknown := sorted(set(given) - required - optional):
+            raise AppCopyError(f"credentials.yaml app_copy: gives {', '.join(unknown)}, which {where} doesn't declare")
+        key = declared.get("address_key")
+        dotenv = given.get(app.secret_name("dotenv"))
+        if key and dotenv is not None:
+            value = dotenv_value(dotenv, str(key))
+            if value is None:
+                raise AppCopyError(f"the app reads its address from {key}, which the copy's dotenv doesn't set")
+            address = urlparse(value).hostname if "://" in value else value.split(":")[0]
+            if address != name:
+                raise AppCopyError(f"the dotenv's {key} is {value!r}, but host.yaml sends the copy {name!r}")
+    health = app.health or str(declared.get("health") or "/healthz")
+    if not _HEALTH.fullmatch(health):
+        raise AppCopyError(f"{where}: health must be a path such as /healthz")
+    return replace(app, health=health)
+
+
+def check_podman(host: Host, login: str) -> None:
+    text = host.ssh(login, "podman version --format '{{.Client.Version}}'").stdout.decode().strip()
+    m = re.match(r"(\d+)\.(\d+)", text)
+    if not m or (int(m[1]), int(m[2])) < MIN_PODMAN:
+        raise HostError(f"{host.address} runs Podman {text or '(unknown)'}; an app's template units need 6.1 or later")
 
 
 # --- what runs on the server ------------------------------------------------------------------
@@ -178,14 +256,51 @@ def dk_files(app: AppCopy, account_port: int) -> dict[str, str]:
     }
 
 
-def write_files_command(files: dict[str, str]) -> str:
-    base = "$HOME/.config/containers/systemd"
-    parts = ["set -e"]
+def quadlet_dir(uid: int) -> str:
+    """The account's quadlets that root owns; the account reads them."""
+    return f"/etc/containers/systemd/users/{uid}"
+
+
+def in_sync_command(files: dict[str, str], uid: int) -> str:
+    """Run as the account: says ``same`` when root's folder already holds exactly ``files``."""
+    sums = "".join(f"{hashlib.sha256(t.encode()).hexdigest()}  {rel}\n" for rel, t in sorted(files.items()))
+    return (
+        f"cd {quadlet_dir(uid)} && printf %s {shlex.quote(sums)} | sha256sum -c --status 2>/dev/null "
+        "&& echo same || echo differs"
+    )
+
+
+def root_files_script(files: dict[str, str], uid: int) -> str:
+    """Run as root: each file replaced whole, so Quadlet never reads half of one."""
+    lines = ["set -eu", "umask 022", f"cd {quadlet_dir(uid)}"]
     for rel, text in sorted(files.items()):
-        path = f"{base}/{rel}"
-        parts.append(f"mkdir -p \"$(dirname {path})\"")
-        parts.append(f"printf %s {shlex.quote(text)} > {path}")
-    return "; ".join(parts)
+        path = shlex.quote(rel)
+        if "/" in rel:
+            lines.append(f"mkdir -p {shlex.quote(rel.rsplit('/', 1)[0])}")
+        lines.append(f"printf %s {shlex.quote(text)} > {path}.new")
+        lines.append(f"mv {path}.new {path}")
+    return "\n".join(lines) + "\n"
+
+
+def drop_account_files_command(files: dict[str, str]) -> str:
+    """Remove dk's own files from the account's folder, where an earlier dk wrote them: Quadlet
+    reads that folder first, so a stale one there would win over root's."""
+    paths = " ".join(f'"$HOME/.config/containers/systemd/{rel}"' for rel in sorted(files))
+    return f'for f in {paths}; do if grep -qs "^# dk (app_copy)" "$f"; then rm -f "$f"; fi; done'
+
+
+def push_root_files(host: Host, login: str, files: dict[str, str], uid: int) -> bool:
+    """Write dk's files as root if they differ; True when it wrote them."""
+    if host.ssh(login, in_sync_command(files, uid)).stdout.decode().strip() == "same":
+        return False
+    try:
+        host.root_script(root_files_script(files, uid))
+    except HostError as exc:
+        raise HostError(
+            f"{exc}\n(dk's files in {quadlet_dir(uid)} are root's, so a first deploy, or one that "
+            "changes the port, needs a login as core; after that the account's own is enough)"
+        ) from None
+    return True
 
 
 def start_command(app: AppCopy) -> str:
@@ -215,9 +330,45 @@ def health_command(app: AppCopy, account_port: int, name: str) -> str:
 
 def failed_command(app: AppCopy) -> str:
     return (
-        f"systemctl --user list-units --failed --plain --no-legend '{app.set}*@{app.copy}*' "
+        f"systemctl --user list-units --failed --plain --no-legend '{app.set}*@{app.copy}.*' "
         "| awk '{print $1}'"
     )
+
+
+def ps_command(app: AppCopy) -> str:
+    fmt = shlex.quote("table {{.Names}}\t{{.Status}}\t{{.Image}}")
+    return (
+        f'echo "commit $(cat {app.data_dir}/commit 2>/dev/null || echo unknown)"; echo; '
+        f"systemctl --user --no-pager --legend=false list-units --all '{app.set}*@{app.copy}.*'; echo; "
+        f"podman ps -a --filter name='^{app.set}-{app.copy}(-|$)' --format {fmt}"
+    )
+
+
+def logs_command(app: AppCopy, argv: list[str], *, prog: str) -> tuple[str, bool]:
+    """(the journalctl command, whether it follows). A name is the part between ``<set>-`` and
+    ``@``: ``backend``; none is every unit of the copy."""
+    p = argparse.ArgumentParser(prog=prog, add_help=False)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("-n", "--tail", default=None)
+    p.add_argument("--since", default=None)
+    p.add_argument("--until", default=None)
+    p.add_argument("names", nargs="*")
+    ns = p.parse_args(argv)
+    for n in ns.names:
+        if not _FLAG.fullmatch(n):
+            raise AppCopyError(f"logs: {n!r} isn't a unit name such as backend")
+    cmd = ["journalctl", "--user", "--no-pager"]
+    for unit in [f"{app.set}-{n}@{app.copy}.service" for n in ns.names] or [f"{app.set}*@{app.copy}.*"]:
+        cmd += ["-u", unit]
+    if ns.tail not in (None, "all"):
+        cmd += ["-n", str(ns.tail)]
+    if ns.since:
+        cmd += ["--since", ns.since]
+    if ns.until:
+        cmd += ["--until", ns.until]
+    if ns.follow:
+        cmd.append("-f")
+    return shlex.join(cmd), ns.follow
 
 
 # --- the deploy ---------------------------------------------------------------------------------
@@ -256,6 +407,7 @@ def deploy(
     login: str,
     app: AppCopy,
     *,
+    account_uid: int,
     account_port: int,
     name: str,
     tree: bytes,
@@ -266,16 +418,19 @@ def deploy(
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
     say = lambda m: print(f"{login}: {m}", file=sys.stderr)  # noqa: E731
+    check_podman(host, login)
+    files = dk_files(app, account_port)
+    wrote = push_root_files(host, login, files, account_uid)
+    host.ssh(login, drop_account_files_command(files))
+    say(f"published on 127.0.0.1:{account_port}" + ("" if wrote else " (already)"))
     say(f"sending {commit[:12]} to {app.data_dir}/src")
     host.ssh(login, receive_tree_command(app, commit), input=tree)
-    say("secrets")
-    push_secrets(host, login, secrets)
     say(f"flags: {', '.join(app.flags) or 'none'}")
     host.ssh(login, flags_command(app))
     say("install-units --no-edge")
     host.ssh(login, install_command(app))
-    say(f"publishing the copy on 127.0.0.1:{account_port}")
-    host.ssh(login, write_files_command(dk_files(app, account_port)))
+    say("secrets")
+    push_secrets(host, login, secrets)
     say(f"(re)starting {app.target} (a first start builds images and restores the database)")
     host.ssh(login, start_command(app))
     waited = 0
@@ -283,14 +438,14 @@ def deploy(
         code = host.ssh(login, health_command(app, account_port, name), check=False).stdout.decode().strip()
         failed_all = host.ssh(login, failed_command(app), check=False).stdout.decode().split()
         failed = fatal_failures(app, failed_all)
+        if failed:
+            say(f"failed units: {', '.join(failed)} ({app.health} answers {code or 'nothing'}); see `logs`")
+            return 1
         if code == "200":
             say(f"{app.health} answers 200 after {waited}s")
             for u in failed_all:
-                say(f"note: {u} failed (may_fail); journalctl --user -u {u} as {login}")
+                say(f"note: {u} failed (may_fail); see `logs`")
             return 0
-        if failed:
-            say(f"failed units: {', '.join(failed)} (journalctl --user -u <unit> as {login})")
-            return 1
         if waited >= wait_s:
             say(f"{app.health} still answers {code or 'nothing'} after {waited}s; giving up waiting")
             return 1
