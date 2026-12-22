@@ -43,14 +43,15 @@ exists "$(imm 0.0.2)" || { echo "FAILED: list tag missing"; exit 1; }
 grep -q "nothing to push" "$log" || { echo "FAILED: the existing arch tags were not recognised as the tested digest"; exit 1; }
 D2=$(dig "$(imm 0.0.2)")
 [[ $(dig "$mov") == "$D2" ]] || { echo "FAILED: the moving tag is not on 0.0.2"; exit 1; }
-# park the moving tag on something else so that 'moved' and 'not moved' are distinguishable (the same images give the same list digest)
-docker buildx imagetools create -t "$mov" "$(imm 0.0.2)-amd64"
-SENT=$(dig "$mov"); [[ $SENT != "$D2" ]] || { echo "FAILED: sentinel equals the list"; exit 1; }
 
 step "3. the same release again is a no-op"
 must_pass pub db-image-v0.0.2
 grep -q "nothing to push" "$log" || { echo "FAILED: expected skips"; exit 1; }
 [[ $(dig "$(imm 0.0.2)") == "$D2" ]] || { echo "FAILED: the list changed"; exit 1; }
+
+# (after step 3, which re-ran the newest release and so legitimately set the moving tag again) park the moving tag on something else so that 'moved' and 'not moved' are distinguishable (the same images give the same list digest)
+docker buildx imagetools create -t "$mov" "$(imm 0.0.2)-amd64"
+SENT=$(dig "$mov"); [[ $SENT != "$D2" ]] || { echo "FAILED: sentinel equals the list"; exit 1; }
 
 step "4. an older stable release (0.0.1) published after 0.0.2 must not move $PG-plain-c1 backwards"
 must_pass pub db-image-v0.0.1
