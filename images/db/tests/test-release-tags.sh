@@ -41,38 +41,55 @@ refuse "empty git tag" --git-tag "" --pg-version 18.7 --flavour plain --contract
 refuse "missing options" --git-tag db-image-v1.2.3
 refuse "unknown option" --git-tag db-image-v1.2.3 --pg-version 18.7 --flavour plain --contract 1 --major 18 --extra x
 
-echo "== check-absent: with a shim registry"
+echo "== check-tag: with a shim registry (REF=digest pairs in \$SHIM_EXISTING)"
 mkdir -p "$work/bin"
 cat >"$work/bin/inspect" <<'SHIM'
 #!/usr/bin/env bash
-# fake `docker buildx imagetools inspect REF`: existing refs listed in $SHIM_EXISTING, "not found" for the rest,
-# a transport error when REF contains "flaky"
+# fake `docker buildx imagetools inspect REF --format ...`: refs listed in $SHIM_EXISTING as REF=DIGEST print their
+# digest; others fail with "not found"; REF containing "flaky" is a transport error, "denied" an auth error
 ref=$1
-case "$ref" in *flaky*) echo "ERROR: failed to do request: dial tcp: i/o timeout" >&2; exit 1 ;; esac
-for e in $SHIM_EXISTING; do [[ $e == "$ref" ]] && { echo "Name: $ref"; exit 0; }; done
+case "$ref" in
+*flaky*) echo "ERROR: failed to do request: dial tcp: i/o timeout" >&2; exit 1 ;;
+*denied*) echo "ERROR: unauthorized: authentication required" >&2; exit 1 ;;
+*5xx*) echo "ERROR: 503 Service Unavailable" >&2; exit 1 ;;
+esac
+for e in $SHIM_EXISTING; do [[ ${e%%=*} == "$ref" ]] && { echo "${e#*=}"; exit 0; }; done
 echo "ERROR: $ref: not found" >&2
 exit 1
 SHIM
 chmod +x "$work/bin/inspect"
 export DB_IMAGE_INSPECT="$work/bin/inspect"
-export SHIM_EXISTING=""
-"$tags" check-absent r/x:1 r/x:2 >/dev/null 2>&1; expect "all absent: exit 0" "$?" 0
-export SHIM_EXISTING="r/x:2"
-out=$("$tags" check-absent r/x:1 r/x:2 2>&1); rc=$?
-expect "one exists: exit 1" "$rc" 1
-if grep -q "r/x:2 already exists" <<<"$out"; then ok "one exists: names it"; else bad "one exists: names it ($out)"; fi
-"$tags" check-absent r/x:1 r/x:flaky >/dev/null 2>&1; expect "a transport error is not 'absent': exit 2" "$?" 2
-export SHIM_EXISTING="r/x:1"
-"$tags" check-absent r/x:1 r/x:flaky >/dev/null 2>&1; expect "exists and an error: still refused (exit 1)" "$?" 1
-"$tags" check-absent >/dev/null 2>&1; expect "no refs: exit 2" "$?" 2
-export SHIM_EXISTING="ghcr.io/o/p:18.7-plain-c1-1.2.3-amd64"
-mapfile -t t < <(c db-image-v1.2.3 18.7)
-refs=(); for x in "${t[@]}"; do refs+=("ghcr.io/o/p:$x"); done
-"$tags" check-absent "${refs[@]}" >/dev/null 2>&1; expect "a re-run of the same release finds its tags and is refused" "$?" 1
-export SHIM_EXISTING=""
-"$tags" check-absent "${refs[@]}" >/dev/null 2>&1; expect "a new release finds nothing and passes" "$?" 0
+export SHIM_EXISTING="r/x:old=sha256:aaa"
+ct() { "$tags" check-tag "$@" >"$work/o" 2>&1; echo $?; }
+expect "absent: exit 0" "$(ct r/x:new sha256:aaa)" 0
+expect "exists with the same digest: exit 3 (a re-run skips it)" "$(ct r/x:old sha256:aaa)" 3
+expect "exists with a different digest: exit 1 (refused)" "$(ct r/x:old sha256:bbb)" 1
+grep -q "DIFFERENT digest" "$work/o" && ok "different digest: says so" || bad "different digest: says so ($(cat "$work/o"))"
+expect "exists, no digest given: exit 4" "$(ct r/x:old)" 4
+expect "absent, no digest given: exit 0" "$(ct r/x:new)" 0
+expect "transport error: exit 2, not 'absent'" "$(ct r/x:flaky sha256:aaa)" 2
+expect "auth error: exit 2, not 'absent'" "$(ct r/x:denied sha256:aaa)" 2
+expect "5xx: exit 2, not 'absent'" "$(ct r/x:5xx sha256:aaa)" 2
+expect "transport error without a digest: exit 2" "$(ct r/x:flaky)" 2
+expect "no refs: exit 2" "$(ct)" 2
 unset DB_IMAGE_INSPECT SHIM_EXISTING
 "$tags" bogus >/dev/null 2>&1; expect "unknown command: exit 2" "$?" 2
+
+echo "== moving-allowed: an older stable release never moves the moving tag backwards"
+ma() { local rel=$1; shift; printf '%s\n' "$@" | "$tags" moving-allowed --major 18 --flavour plain --contract 1 --release "$rel" >"$work/o" 2>&1; echo $?; }
+expect "first release" "$(ma 1.0.0 18.7-plain-c1-1.0.0 18.7-plain-c1-1.0.0-amd64)" 0
+expect "newer than the existing" "$(ma 1.1.0 18.7-plain-c1-1.0.0 18.8-plain-c1-1.1.0)" 0
+expect "a patch on an old line: 1.0.1 while 1.1.0 exists" "$(ma 1.0.1 18.7-plain-c1-1.0.0 18.7-plain-c1-1.0.1 18.8-plain-c1-1.1.0)" 5
+grep -q "NOT moving" "$work/o" && ok "old line: says it leaves the moving tag" || bad "old line message"
+expect "numeric, not lexical: 1.10.0 beats 1.9.0" "$(ma 1.10.0 18.7-plain-c1-1.9.0 18.7-plain-c1-1.10.0)" 0
+expect "numeric, not lexical: 1.9.1 loses to 1.10.0" "$(ma 1.9.1 18.7-plain-c1-1.9.1 18.7-plain-c1-1.10.0)" 5
+expect "re-run of the newest release" "$(ma 1.1.0 18.8-plain-c1-1.1.0 18.7-plain-c1-1.0.0)" 0
+expect "pre-release tags in the list do not count" "$(ma 1.0.0 18.7-plain-c1-1.0.0 18.7-plain-c1-2.0.0-rc1)" 0
+expect "other majors and contracts do not count" "$(ma 1.0.0 18.7-plain-c1-1.0.0 17.12-plain-c1-9.0.0 18.7-plain-c2-9.0.0 18-plain-c1)" 0
+expect "-amd64 tags do not count" "$(ma 1.0.0 18.7-plain-c1-1.0.0 18.7-plain-c1-2.0.0-amd64)" 0
+expect "an empty tag list is an error, not permission" "$(ma 1.0.0)" 2
+expect "a list without the release's own tag is an error" "$(ma 1.0.0 18.7-plain-c1-0.9.0)" 2
+expect "a pre-release never moves" "$(ma 1.0.0-rc1 18.7-plain-c1-1.0.0-rc1)" 2
 
 echo "== oci_digests.py on a synthetic buildx-style archive"
 python3 - "$work/img.tar" <<'PY'

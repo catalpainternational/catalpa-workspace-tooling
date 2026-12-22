@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pushes the tested per-architecture db images to a registry and joins them into one multi-arch manifest list.
-# Used by the `publish` job (ghcr.io) and, with REHEARSAL=1, by the `rehearse` job on pull requests (a throwaway
+# Used by the `publish` job (ghcr.io) and by release/rehearse.sh on pull requests (a throwaway
 # local registry), so the code that runs on release day is the code the pull request ran. See docs/RELEASING.md.
 #
 # Inputs (environment):
@@ -9,18 +9,21 @@
 #   DEST_REPO     registry/repo to push to, e.g. ghcr.io/catalpainternational/catalpa-postgres
 #   ARTIFACTS     directory holding db-image-<PG>-amd64/ and db-image-<PG>-arm64/, each with image.tar and facts.env
 #   TLS_VERIFY    true (default) or false (the local rehearsal registry speaks http)
-#   REHEARSAL     1: also prove that a second run of the same release is refused
+#   STOP_AFTER    arch-tags: stop after the per-architecture pushes (the rehearsal uses it to model a publish that
+#                 fails partway)
 # What it proves, in order: both architectures were built from the same Postgres version, contract and flavour;
-# none of the immutable tags exists yet; each image was copied with its digests preserved; the platform images
-# inside the pushed manifest list are exactly the images the tests ran on (same manifest digest); one
-# SBOM and one provenance attestation per architecture are attached.
+# an immutable tag that already exists must hold exactly the tested digest (then it is skipped, so a re-run of a
+# release that failed partway finishes) and otherwise the script fails; each image is copied with its digests
+# preserved; the platform images inside the manifest list are exactly the images the tests ran on; one SBOM and one
+# provenance attestation per architecture are attached; the moving tag only ever moves to a HIGHER stable release.
 set -euo pipefail
 
 : "${PG:?}" "${RELEASE_TAG:?}" "${DEST_REPO:?}" "${ARTIFACTS:?}"
 TLS_VERIFY=${TLS_VERIFY:-true}
 here=$(cd "$(dirname "$0")" && pwd)
 tags_sh="$here/db-image-tags.sh"
-skopeo_tls=(); [[ $TLS_VERIFY == true ]] || skopeo_tls=(--dest-tls-verify=false)
+skopeo_tls=(); skopeo_tls_src=()
+[[ $TLS_VERIFY == true ]] || { skopeo_tls=(--dest-tls-verify=false); skopeo_tls_src=(--tls-verify=false); }
 
 load_facts() { # load_facts ARCH -> sets F_<NAME> variables
 	local f="$ARTIFACTS/db-image-$PG-$1/facts.env"
@@ -43,45 +46,69 @@ echo "== tags computed for $RELEASE_TAG, PG $PG (read from the built image: $A_a
 printf '   %s\n' "${TAGS[@]}"
 [[ -n $MOVING ]] || echo "   (pre-release: no moving tag)"
 
-echo "== guard: the immutable tags must not exist"
-"$tags_sh" check-absent "$DEST_REPO:$IMM" "$DEST_REPO:$T_AMD" "$DEST_REPO:$T_ARM"
+# check_one REF DIGEST -> prints state; sets STATE=absent|same|exists. A different digest or a registry error stops the script.
+check_one() {
+	local rc=0
+	"$tags_sh" check-tag "$@" || rc=$?
+	case $rc in
+	0) STATE=absent ;;
+	3) STATE=same ;;
+	4) STATE=exists ;;
+	1) echo "publish: refusing to overwrite an immutable tag (see above). If this is a re-run, use 'Re-run failed jobs' (it reuses the tested archives); a rebuilt image has other digests and needs a new release version" >&2; exit 1 ;;
+	*) echo "publish: the registry did not answer clearly (exit $rc); not guessing, not pushing" >&2; exit 1 ;;
+	esac
+}
 
-echo "== push the tested images (digests preserved)"
+# verify_list REF: the platform images in the manifest list at REF are exactly the tested ones, with 2 attestations.
+verify_list() {
+	local raw images want atts
+	raw=$(docker buildx imagetools inspect "$1" --raw)
+	images=$(jq -r '.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") == "") | .digest' <<<"$raw" | sort | tr '\n' ' ')
+	want=$(printf '%s\n%s\n' "$A_amd64_IMAGE" "$A_arm64_IMAGE" | sort | tr '\n' ' ')
+	[[ $images == "$want" ]] || { echo "publish: $1 holds [$images], the tested images are [$want]" >&2; exit 1; }
+	echo "   the platform images in $1 are exactly the tested ones: $images"
+	atts=$(jq '[.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") == "attestation-manifest")] | length' <<<"$raw")
+	[[ $atts -eq 2 ]] || { echo "publish: expected 2 attestation manifests (SBOM+provenance per architecture) in $1, found $atts" >&2; exit 1; }
+	echo "   attestation manifests attached: $atts"
+}
+
+echo "== push the tested images (a tag that already holds the tested digest is skipped: this makes 'Re-run failed jobs' safe)"
 for arch in amd64 arm64; do
 	tag=$IMM-$arch
 	var=A_${arch}_INDEX
-	skopeo copy --all --preserve-digests "${skopeo_tls[@]}" "oci-archive:$ARTIFACTS/db-image-$PG-$arch/image.tar" "docker://$DEST_REPO:$tag"
-	got=$(docker buildx imagetools inspect "$DEST_REPO:$tag" --format '{{.Manifest.Digest}}')
-	[[ $got == "${!var}" ]] || { echo "publish: $tag pushed as $got but the tested archive's index is ${!var}" >&2; exit 1; }
-	echo "   $arch: $DEST_REPO:$tag index digest $got (equals the tested archive)"
-done
-
-echo "== one manifest list per tag"
-create_args=(-t "$DEST_REPO:$IMM"); [[ -z $MOVING ]] || create_args+=(-t "$DEST_REPO:$MOVING")
-docker buildx imagetools create "${create_args[@]}" "$DEST_REPO:$T_AMD" "$DEST_REPO:$T_ARM"
-
-echo "== verify the pushed list"
-raw=$(docker buildx imagetools inspect "$DEST_REPO:$IMM" --raw)
-images=$(jq -r '.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") == "") | .digest' <<<"$raw" | sort | tr '\n' ' ')
-want=$(printf '%s\n%s\n' "$A_amd64_IMAGE" "$A_arm64_IMAGE" | sort | tr '\n' ' ')
-[[ $images == "$want" ]] || { echo "publish: the list holds [$images], the tested images are [$want]" >&2; exit 1; }
-echo "   the platform images in $IMM are exactly the tested ones: $images"
-atts=$(jq '[.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") == "attestation-manifest")] | length' <<<"$raw")
-[[ $atts -eq 2 ]] || { echo "publish: expected 2 attestation manifests (SBOM+provenance per architecture), found $atts" >&2; exit 1; }
-echo "   attestation manifests attached: $atts"
-if [[ -n $MOVING ]]; then
-	m=$(docker buildx imagetools inspect "$DEST_REPO:$MOVING" --format '{{.Manifest.Digest}}')
-	i=$(docker buildx imagetools inspect "$DEST_REPO:$IMM" --format '{{.Manifest.Digest}}')
-	[[ $m == "$i" ]] || { echo "publish: $MOVING ($m) is not the same list as $IMM ($i)" >&2; exit 1; }
-	echo "   $MOVING -> $i"
-fi
-echo "   digest to pin: $DEST_REPO@$(docker buildx imagetools inspect "$DEST_REPO:$IMM" --format '{{.Manifest.Digest}}')  (tag $IMM)"
-
-if [[ ${REHEARSAL:-} == 1 ]]; then
-	echo "== rehearsal: a second run of the same release must be refused by the guard"
-	if "$tags_sh" check-absent "$DEST_REPO:$IMM" "$DEST_REPO:$T_AMD" "$DEST_REPO:$T_ARM"; then
-		echo "publish: REHEARSAL FAILED: the guard passed although the tags now exist" >&2
-		exit 1
+	check_one "$DEST_REPO:$tag" "${!var}"
+	if [[ $STATE == absent ]]; then
+		skopeo copy --all --preserve-digests "${skopeo_tls[@]}" "oci-archive:$ARTIFACTS/db-image-$PG-$arch/image.tar" "docker://$DEST_REPO:$tag"
+		got=$(docker buildx imagetools inspect "$DEST_REPO:$tag" --format '{{.Manifest.Digest}}')
+		[[ $got == "${!var}" ]] || { echo "publish: $tag pushed as $got but the tested archive's index is ${!var}" >&2; exit 1; }
+		echo "   $arch: pushed $DEST_REPO:$tag, index digest $got (equals the tested archive)"
 	fi
-	echo "   guard refused, as it must"
+done
+[[ ${STOP_AFTER:-} != arch-tags ]] || { echo "STOP_AFTER=arch-tags (rehearsal of a publish that fails partway)"; exit 0; }
+
+echo "== one manifest list for the immutable tag"
+check_one "$DEST_REPO:$IMM"
+if [[ $STATE == absent ]]; then
+	docker buildx imagetools create -t "$DEST_REPO:$IMM" "$DEST_REPO:$T_AMD" "$DEST_REPO:$T_ARM"
+else
+	echo "   $IMM exists; checking that it holds the tested images instead of rewriting it"
 fi
+verify_list "$DEST_REPO:$IMM"
+IMM_DIGEST=$(docker buildx imagetools inspect "$DEST_REPO:$IMM" --format '{{.Manifest.Digest}}')
+
+if [[ -n $MOVING ]]; then
+	echo "== moving tag $MOVING: only forwards"
+	tag_list=$(skopeo list-tags "${skopeo_tls_src[@]}" "docker://$DEST_REPO" | jq -r '.Tags[]')
+	rc=0
+	"$tags_sh" moving-allowed --major "$PG" --flavour "$A_amd64_FLAVOUR" --contract "$A_amd64_CONTRACT" --release "${RELEASE_TAG#db-image-v}" <<<"$tag_list" || rc=$?
+	case $rc in
+	0)
+		docker buildx imagetools create -t "$DEST_REPO:$MOVING" "$DEST_REPO:$IMM"
+		m=$(docker buildx imagetools inspect "$DEST_REPO:$MOVING" --format '{{.Manifest.Digest}}')
+		[[ $m == "$IMM_DIGEST" ]] || { echo "publish: $MOVING ($m) is not the same list as $IMM ($IMM_DIGEST)" >&2; exit 1; }
+		echo "   $MOVING -> $IMM_DIGEST" ;;
+	5) echo "   $MOVING left where it is" ;;
+	*) echo "publish: could not decide about the moving tag (exit $rc)" >&2; exit 1 ;;
+	esac
+fi
+echo "   digest to pin: $DEST_REPO@$IMM_DIGEST  (tag $IMM)"

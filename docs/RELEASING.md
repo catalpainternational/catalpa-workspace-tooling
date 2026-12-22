@@ -122,8 +122,31 @@ from a hand-written string):
 | `18.7-plain-c1-1.0.0-amd64`, `…-arm64` | never (the per-architecture images the list is built from) |
 | `18-plain-c1` | yes: the latest stable release of that major and contract (not set by `-rc` releases) |
 
-The job refuses to run if any immutable tag already exists, so a rebuild under the same contract needs a new
-release version: re-tagging cannot overwrite anything.
+An immutable tag is never overwritten. If one already exists, the job compares digests: the same digest as the
+tested archive is skipped (that is what lets a half-failed release finish), a different digest fails the job, and a
+registry error (auth, network, a 5xx) is a failure too, never read as "the tag does not exist". A rebuild under the
+same contract therefore needs a new release version.
+
+`18-plain-c1` only moves forwards: the job lists the repository's tags and moves it only if this release is the highest
+stable release of that major and contract (compared as numbers, so 1.10.0 is above 1.9.0). A patch on an old line
+(1.0.1 after 1.1.0) publishes its immutable tags and leaves `18-plain-c1` where it is; the log says "NOT moving".
+
+### If a publish fails partway
+
+PG17 and PG18 are separate jobs, so one can succeed while the other fails (a network blip, a registry error).
+
+1. Open the failed run and use **Re-run failed jobs** (not "Re-run all jobs"). The build jobs are not repeated; the
+   publish job reuses the archives that were tested, finds the tags already pushed with the same digest, skips them
+   and finishes the rest. Artifacts are kept for 3 days.
+2. Do not use "Re-run all jobs", and do not re-push the tag: that rebuilds, the digests differ from what is already
+   in the registry, and the job fails on purpose.
+3. If the artifacts have expired or a re-run keeps failing: the release is incomplete, not wrong. Cut the next patch
+   (`db-image-v1.0.1`) and publish it; do not delete tags to retry. If a half-published release must disappear
+   (say PG17's tags exist and the PG18 build is broken), delete its versions in the GitHub package page as described
+   below and use a new version number.
+4. Two releases tagged within minutes of each other can race on the moving tag; if `18-plain-c1` ends up on the
+   lower one, re-run the publish job of the higher release.
+
 
 How the pushed image is shown to be the tested one: each leg builds an OCI archive, loads it, checks that the loaded
 image ID equals the archive's config digest, and runs `test-image.sh` and `test-init-lib.sh` against that image.
