@@ -156,6 +156,9 @@ def route(ns: argparse.Namespace, config: ProjectConfig, env_name: str, runtime:
     ``dk <env> render|check|diff|apply``, ``host ignition|provision`` and ``secrets push``, and
     the deprecated ``dk <env> fcos …`` they replace."""
     cmd = getattr(ns, "env_command", None)
+    rc = route_app_copy(ns, config, env_name)
+    if rc is not None:
+        return rc
     if cmd in RENDER_VERBS:
         fcos_command = cmd
     elif cmd == "host" and getattr(ns, "host_command", None) in HOST_VERBS:
@@ -764,3 +767,66 @@ def main_shared_host(argv: list[str]) -> int:
         return 1
     print(f"{ns.host_dir}/generated: matches a fresh render.", file=sys.stderr)
     return 0
+
+
+# --- a copy of an app that ships its own units (info.yaml app_copy:) ----------------------
+
+#: ``dk <env> <verb>`` that only a copy of an app has.
+APP_COPY_VERBS = ("deploy",)
+
+
+def add_app_copy_verbs(sub: argparse._SubParsersAction) -> None:
+    d = sub.add_parser("deploy", help="An app_copy env: send the commit and (re)start the copy.")
+    d.add_argument(
+        "--wait", type=int, default=60, metavar="MINUTES", help="How long to wait for its health page (default 60).",
+    )  # fmt: skip
+
+
+def route_app_copy(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int | None:
+    """An app_copy env's commands, or None when ``ns`` isn't one of them. Its own verbs are
+    refused on every other env."""
+    path = config.deploy_envs_dir / env_name / "info.yaml"
+    info = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.is_file() else {}
+    cmd = getattr(ns, "env_command", None)
+    if not isinstance(info, dict) or info.get("app_copy") is None:
+        if cmd not in APP_COPY_VERBS:
+            return None
+        print(f"dk {env_name} {cmd}: only for a copy of an app (info.yaml `app_copy:`).", file=sys.stderr)
+        return 2
+    if cmd != "deploy":
+        print(f"dk {env_name}: an app_copy env runs only `dk {env_name} deploy`.", file=sys.stderr)
+        return 2
+    return _app_copy_deploy(ns, config, env_name, info)
+
+
+def _app_copy_deploy(ns, config: ProjectConfig, env_name: str, info: dict) -> int:
+    from catalpa_tooling.fcos import app_copy as ac
+    from catalpa_tooling.fcos import host as h
+    from catalpa_tooling.fcos.shared_host import HostConfigError, load_host
+    from catalpa_tooling.ssh_known_hosts import ensure_known_host
+
+    label = f"dk {env_name} deploy"
+    try:
+        app = ac.parse_app_copy(info)
+        if not info.get("host"):
+            raise ac.AppCopyError("an app_copy env lives on a shared server: info.yaml needs host:")
+        host = load_host((config.repo_root / str(info["host"])).resolve())
+        account = host.accounts_of(config.meta.name, env_name).get("env")
+        if account is None:
+            raise ac.AppCopyError(f"{host.dir}/host.yaml has no account (role env) for {config.meta.name} {env_name}")
+        if not account.names:
+            raise ac.AppCopyError(f"{host.dir}/host.yaml gives account {account.name} no names")
+        secrets = ac.secret_values(app, _credentials(config, env_name))
+        commit = ac.resolve_commit(config.repo_root, app.ref)
+        tree = ac.archive(config.repo_root, commit)
+        target = h.host_from_docker_host(info.get("docker_host"), getattr(ns, "host", None))
+        if ensure_known_host(target.address, port=target.port, recovery_env_name=env_name) != 0:
+            return 1
+        return ac.deploy(
+            target, account.name, app,
+            account_port=account.port(), name=account.names[0], tree=tree, commit=commit,
+            secrets=secrets, wait_s=max(0, int(getattr(ns, "wait", 60))) * 60,
+        )  # fmt: skip
+    except (ac.AppCopyError, HostConfigError, h.HostError) as exc:
+        print(f"{label}: {exc}", file=sys.stderr)
+        return 1
