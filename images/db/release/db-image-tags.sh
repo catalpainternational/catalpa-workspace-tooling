@@ -17,6 +17,10 @@
 #       "not found" (auth, network, a 5xx): that is an error, NEVER taken as "absent".
 #       The command used to look is $DB_IMAGE_INSPECT (default: docker buildx imagetools inspect), called as
 #       `$DB_IMAGE_INSPECT REF --format '{{.Manifest.Digest}}'`.
+#   db-image-tags.sh release-unused --major 18 --flavour plain --contract 1 --release 1.2.3 --pg-version 18.8   (tags on stdin)
+#       exit 1 if any immutable tag of this release number exists for a DIFFERENT Postgres minor (a release number is
+#       published once: 18.7-plain-c1-1.2.3 exists, so 18.8-plain-c1-1.2.3 would be a second image under one release).
+#       Exit 0 otherwise (nothing yet, or only this same Postgres version: a re-run). The per-arch tags count.
 #   db-image-tags.sh moving-allowed --major 18 --flavour plain --contract 1 --release 1.2.3   (tag names on stdin)
 #       stdin: the repository's tag list, one per line. Exit 0 if 1.2.3 is the highest stable release among the
 #       immutable tags of that major/flavour/contract (so the moving tag may point at it), 5 if a higher stable
@@ -40,9 +44,12 @@ compute() {
 		esac
 	done
 	[[ -n $git_tag && -n $pg && -n $flavour && -n $contract && -n $major ]] || die "compute needs --git-tag --pg-version --flavour --contract --major"
-	local re_tag='^db-image-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?)$'
-	[[ $git_tag =~ $re_tag ]] || die "git tag '$git_tag' is not db-image-v<MAJOR>.<MINOR>.<PATCH>[-prerelease] (no '+' build metadata: it is not valid in an image tag)"
-	local release=${BASH_REMATCH[1]} pre=${BASH_REMATCH[2]}
+	local re_tag='^db-image-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.]*)?)$'
+	[[ $git_tag =~ $re_tag ]] || die "git tag '$git_tag' is not db-image-v<MAJOR>.<MINOR>.<PATCH>[-prerelease] without leading zeros (no '+' build metadata: it is not valid in an image tag)"
+	local release=${BASH_REMATCH[1]} pre=${BASH_REMATCH[5]}
+	[[ $release != *-amd64 && $release != *-arm64 ]] || die "release '$release' ends in an architecture name: it would collide with the per-architecture tag of another release"
+	[[ ! $pre =~ (^|\.)(amd64|arm64)$ ]] || die "pre-release '$pre' ends in an architecture name"
+
 	[[ $pg =~ ^[0-9]+\.[0-9]+$ ]] || die "pg version '$pg' is not <major>.<minor> (read from the built image, e.g. 18.7)"
 	[[ $major =~ ^[0-9]+$ ]] || die "major '$major' is not a number"
 	[[ ${pg%%.*} == "$major" ]] || die "pg version $pg does not belong to major $major (the base image and PG_MAJOR disagree)"
@@ -73,12 +80,37 @@ check_tag() {
 		fi
 		echo "db-image-tags: REFUSED: $ref already exists with a DIFFERENT digest ($out, tested image: $want). Immutable tags are never overwritten; cut a new release version" >&2
 		return 1
-	elif grep -qiE 'not found|manifest unknown|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN' <<<"$out"; then
+	elif grep -qE ': not found$|MANIFEST_UNKNOWN|NAME_UNKNOWN|manifest unknown|name unknown' <<<"$out"; then
 		echo "db-image-tags: ok: $ref does not exist yet"
 		return 0
 	fi
 	echo "db-image-tags: ERROR: could not tell whether $ref exists (not treating that as absent): $out" >&2
 	return 2
+}
+
+release_unused() {
+	local major="" flavour="" contract="" release="" pg=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--major) major=${2-}; shift 2 ;;
+		--flavour) flavour=${2-}; shift 2 ;;
+		--contract) contract=${2-}; shift 2 ;;
+		--release) release=${2-}; shift 2 ;;
+		--pg-version) pg=${2-}; shift 2 ;;
+		*) die "unknown option: $1" ;;
+		esac
+	done
+	[[ $major =~ ^[0-9]+$ && $contract =~ ^[0-9]+$ && -n $flavour && -n $release && $pg =~ ^[0-9]+\.[0-9]+$ ]] || die "release-unused needs --major --flavour --contract --release --pg-version"
+	local rel_re=${release//./\\.}
+	local re="^(${major}\\.[0-9]+)-${flavour}-c${contract}-${rel_re}(-amd64|-arm64)?\$" line bad=0
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line//$'\r'/}
+		if [[ $line =~ $re && ${BASH_REMATCH[1]} != "$pg" ]]; then
+			echo "db-image-tags: REFUSED: release $release is already published as $line (Postgres ${BASH_REMATCH[1]}); this build has Postgres $pg. A release number is published once: cut a new release version" >&2
+			bad=1
+		fi
+	done
+	return $bad
 }
 
 moving_allowed() {
@@ -118,5 +150,6 @@ case "$cmd" in
 compute) compute "$@" ;;
 check-tag) check_tag "$@" ;;
 moving-allowed) moving_allowed "$@" ;;
+release-unused) release_unused "$@" ;;
 *) die "usage: db-image-tags.sh compute ... | check-tag REF [DIGEST] | moving-allowed ..." ;;
 esac

@@ -59,7 +59,7 @@ check_one() {
 	esac
 }
 
-# verify_list REF: the platform images in the manifest list at REF are exactly the tested ones, with 2 attestations.
+# verify_list REF: the platform images in the manifest list at REF are exactly the tested ones, each with an SBOM and a provenance attestation.
 verify_list() {
 	local raw images want atts
 	raw=$(docker buildx imagetools inspect "$1" --raw)
@@ -67,9 +67,37 @@ verify_list() {
 	want=$(printf '%s\n%s\n' "$A_amd64_IMAGE" "$A_arm64_IMAGE" | sort | tr '\n' ' ')
 	[[ $images == "$want" ]] || { echo "publish: $1 holds [$images], the tested images are [$want]" >&2; exit 1; }
 	echo "   the platform images in $1 are exactly the tested ones: $images"
-	atts=$(jq '[.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") == "attestation-manifest")] | length' <<<"$raw")
-	[[ $atts -eq 2 ]] || { echo "publish: expected 2 attestation manifests (SBOM+provenance per architecture) in $1, found $atts" >&2; exit 1; }
-	echo "   attestation manifests attached: $atts"
+	local d att preds
+	for d in "$A_amd64_IMAGE" "$A_arm64_IMAGE"; do
+		preds=""
+		for att in $(jq -r --arg d "$d" '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest' <<<"$raw"); do
+			preds+=$(docker buildx imagetools inspect "${1%:*}@$att" --raw | jq -r '.layers[].annotations["in-toto.io/predicate-type"] // empty')$'\n'
+		done
+		grep -q '^https://spdx.dev/Document' <<<"$preds" || { echo "publish: no SBOM (SPDX) attestation for $d in $1" >&2; exit 1; }
+		grep -q '^https://slsa.dev/provenance' <<<"$preds" || { echo "publish: no provenance (SLSA) attestation for $d in $1" >&2; exit 1; }
+		echo "   $d: SBOM (SPDX) and provenance (SLSA) attestations attached"
+	done
+}
+
+# list_tags: the repository's tags, one per line. A repository that does not exist yet (the very first release) has none;
+# any other failure is an error.
+list_tags() {
+	local out
+	if out=$(skopeo list-tags "${skopeo_tls_src[@]}" "docker://$DEST_REPO" 2>&1); then
+		jq -r '.Tags[]?' <<<"$out"
+	elif grep -qiE 'name unknown|NAME_UNKNOWN|repository.*not found|404' <<<"$out" && ! grep -qiE 'unauthorized|denied|timeout|refused' <<<"$out"; then
+		return 0
+	else
+		echo "publish: could not list the tags of $DEST_REPO: $out" >&2
+		return 1
+	fi
+}
+
+echo "== a release number is published once"
+tag_list=$(list_tags)
+"$tags_sh" release-unused --major "$PG" --flavour "$A_amd64_FLAVOUR" --contract "$A_amd64_CONTRACT" --release "${RELEASE_TAG#db-image-v}" --pg-version "$A_amd64_PG_VERSION" <<<"$tag_list" || {
+	echo "publish: stopping before any push" >&2
+	exit 1
 }
 
 echo "== push the tested images (a tag that already holds the tested digest is skipped: this makes 'Re-run failed jobs' safe)"
@@ -98,7 +126,7 @@ IMM_DIGEST=$(docker buildx imagetools inspect "$DEST_REPO:$IMM" --format '{{.Man
 
 if [[ -n $MOVING ]]; then
 	echo "== moving tag $MOVING: only forwards"
-	tag_list=$(skopeo list-tags "${skopeo_tls_src[@]}" "docker://$DEST_REPO" | jq -r '.Tags[]')
+	tag_list=$(list_tags)
 	rc=0
 	"$tags_sh" moving-allowed --major "$PG" --flavour "$A_amd64_FLAVOUR" --contract "$A_amd64_CONTRACT" --release "${RELEASE_TAG#db-image-v}" <<<"$tag_list" || rc=$?
 	case $rc in

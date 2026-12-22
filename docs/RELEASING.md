@@ -96,20 +96,43 @@ trigger each other: `release.yml` listens for `v*` (and `db-image-v1.0.0` does n
 
 ### Cutting a release
 
-1. Merge the change to `main`. The `DB image` workflow must be green on that commit.
+1. Merge the change to `main`. No separate green run is needed first: the `DB image` workflow is path-filtered (most
+   `main` commits have no run), and the publish run itself starts with the same tests and pushes nothing unless they
+   pass. To check beforehand anyway: *Actions* → *DB image* → *Run workflow* on `main`.
 2. Pick the version: a patch for a fix inside the contract (entrypoint, library, a new base digest), a minor for a
    backwards-compatible addition, a major (and a new contract number, `io.catalpa.db.contract`) for a break.
    Use `-rc1`-style pre-releases to try the pipeline; they get immutable tags but never move `18-plain-c1`.
-3. Tag the commit on `main` and push the tag (this is what publishes):
+   A release number is used once: a second image under the same number (say, a new Postgres minor from a bumped
+   base digest) is refused; cut the next patch.
+3. Tag the tip of `origin/main` (not whatever your checkout has) and push the tag; this is what publishes:
 
    ```bash
-   git tag -a db-image-v1.0.0 -m "db image 1.0.0"
+   git fetch origin
+   git tag -a db-image-v1.0.0 -m "db image 1.0.0" origin/main
    git push origin db-image-v1.0.0
    ```
 
-4. Watch **DB image publish**. It tests (`db-image.yml`: both test scripts, PG17/18, amd64/arm64, the leak
-   check), builds each architecture natively (no QEMU), tests the image it built (`TEST_IMAGE`), and only then pushes.
-   A tag that is not on `main` fails before anything is built.
+4. Watch **DB image publish**: *guard* (tag name valid, commit on `main`; first, so a bad tag fails before anything is
+   built) → *tests* (`db-image.yml`: both test scripts, PG17/18, amd64/arm64, the leak check) → *build* (each
+   architecture natively, no QEMU; the image it built is tested again with `TEST_IMAGE`) → *publish* (one job per
+   Postgres major, after the environment's approval if you set one up below).
+
+### Who can publish
+
+The checks in the workflow (tag on `main`, tag-name pattern, tests first) stop **mistakes**. They are not security
+controls: a workflow runs from the tagged commit's own copy of the file, so anyone who can push a tag or a branch
+can tag a commit that removes the checks, and `main` currently has no branch protection or rulesets. What decides
+who can publish is the repository settings. Nothing in this repository changes them; one-time steps Peter can take:
+
+- *Settings → Environments → `db-image-publish`* (the publish job names this environment, so it is created on first
+  use): add **Required reviewers** (yourself) so a publish waits for an approval click, and under *Deployment
+  branches and tags* allow only the tag pattern `db-image-v*`.
+- *Settings → Rules → Rulesets*: a tag ruleset for `db-image-v*` that restricts who may create it and blocks update
+  and deletion, so a published release's tag cannot be moved.
+- Branch protection (or a ruleset) on `main`, so "on main" means reviewed.
+
+The actions the publishing job uses (`checkout`, `download-artifact`, `setup-buildx-action`, `login-action`) are
+pinned to commit SHAs, so a moved tag upstream cannot change what runs with `packages: write`.
 
 ### What gets pushed
 
@@ -122,14 +145,29 @@ from a hand-written string):
 | `18.7-plain-c1-1.0.0-amd64`, `…-arm64` | never (the per-architecture images the list is built from) |
 | `18-plain-c1` | yes: the latest stable release of that major and contract (not set by `-rc` releases) |
 
-An immutable tag is never overwritten. If one already exists, the job compares digests: the same digest as the
-tested archive is skipped (that is what lets a half-failed release finish), a different digest fails the job, and a
-registry error (auth, network, a 5xx) is a failure too, never read as "the tag does not exist". A rebuild under the
-same contract therefore needs a new release version.
+GHCR itself does not enforce that tags are immutable: anyone with write access to the package can re-tag. Only
+`publish-image.sh` guards it, and only for pushes by this workflow. For each immutable tag that already exists the job
+compares digests: the tested archive's digest is skipped (that is what lets a half-failed release finish), a different
+digest fails the job, and a registry error (auth, network, a 5xx) is a failure too, never read as "the tag does not
+exist". Before pushing anything it also refuses a release number that is already published for another Postgres
+minor. A rebuild under the same contract therefore needs a new release version.
 
-`18-plain-c1` only moves forwards: the job lists the repository's tags and moves it only if this release is the highest
-stable release of that major and contract (compared as numbers, so 1.10.0 is above 1.9.0). A patch on an old line
-(1.0.1 after 1.1.0) publishes its immutable tags and leaves `18-plain-c1` where it is; the log says "NOT moving".
+`18-plain-c1` only moves forwards, and last: the job first verifies the immutable list (the platform images are exactly the
+tested ones, each with an SBOM and a provenance attestation), then lists the repository's tags and moves
+`18-plain-c1` only if this release is the highest stable release of that major and contract (compared as numbers, so
+1.10.0 is above 1.9.0). A patch on an old line (1.0.1 after 1.1.0) publishes its immutable tags and leaves
+`18-plain-c1` where it is; the log says "NOT moving". Publishes run one at a time (one concurrency group); GitHub
+keeps only one waiting run per group, so if three tags are pushed together an older waiting run may be cancelled:
+re-run it.
+
+How the pushed image is shown to be the tested one: each build leg makes an OCI archive, copies it into a throwaway
+local registry with digests preserved, pulls the platform image back **by its manifest digest** and runs
+`test-image.sh` and `test-init-lib.sh` against it. The publish job copies *that archive* with
+`skopeo copy --all --preserve-digests`, checks the index digest in the registry equals the archive's, and checks the
+platform images inside the final manifest list are exactly the tested ones. The tag computation and guards live in
+`images/db/release/db-image-tags.sh` (tests: `images/db/tests/test-release-tags.sh`); on pull requests
+`images/db/release/rehearse.sh` runs the same `publish-image.sh` against a local registry through a partial failure, a
+re-run, an older release, a tampered image and a registry error.
 
 ### If a publish fails partway
 
@@ -137,24 +175,13 @@ PG17 and PG18 are separate jobs, so one can succeed while the other fails (a net
 
 1. Open the failed run and use **Re-run failed jobs** (not "Re-run all jobs"). The build jobs are not repeated; the
    publish job reuses the archives that were tested, finds the tags already pushed with the same digest, skips them
-   and finishes the rest. Artifacts are kept for 3 days.
+   and finishes the rest. The archives are kept 14 days. Verification comes before the moving tag moves, so a partly
+   pushed release never moves `18-plain-c1`.
 2. Do not use "Re-run all jobs", and do not re-push the tag: that rebuilds, the digests differ from what is already
    in the registry, and the job fails on purpose.
-3. If the artifacts have expired or a re-run keeps failing: the release is incomplete, not wrong. Cut the next patch
-   (`db-image-v1.0.1`) and publish it; do not delete tags to retry. If a half-published release must disappear
-   (say PG17's tags exist and the PG18 build is broken), delete its versions in the GitHub package page as described
-   below and use a new version number.
-4. Two releases tagged within minutes of each other can race on the moving tag; if `18-plain-c1` ends up on the
-   lower one, re-run the publish job of the higher release.
-
-
-How the pushed image is shown to be the tested one: each leg builds an OCI archive, loads it, checks that the loaded
-image ID equals the archive's config digest, and runs `test-image.sh` and `test-init-lib.sh` against that image.
-The push job copies *that archive* with `skopeo copy --all --preserve-digests`, then checks that the index digest in
-the registry equals the archive's, and that the platform images inside the final manifest list are exactly the
-tested ones. The tag computation and guard live in `images/db/release/db-image-tags.sh`, with tests in
-`images/db/tests/test-release-tags.sh`; on pull requests the same `publish-image.sh` runs against a throwaway local
-registry (the *rehearse* jobs) and also proves that a second run of the same release is refused.
+3. If the archives have expired or a re-run keeps failing, the release is incomplete, not wrong. Cut the next patch
+   (`db-image-v1.0.1`); the half-published number is not reused. Project owners must not pin the digest of an
+   incomplete release (one major only).
 
 ### One-time setup (first release only)
 
@@ -162,7 +189,7 @@ The first push creates the package, private. In GitHub: *Packages* → `catalpa-
 set the visibility you want (public lets projects and hosts pull without a login; private needs a read token or
 `docker login` on every host), and check that it is linked to this repository (the `org.opencontainers.image.source`
 label links it; otherwise *Connect repository*). Under *Manage Actions access* the workflow's repository needs
-write access, which the first push through `GITHUB_TOKEN` normally sets up.
+write access, which the first push through `GITHUB_TOKEN` normally sets up. Also see "Who can publish" above.
 
 ### Verifying a release
 
@@ -175,7 +202,8 @@ docker image inspect --format '{{json .Config.Labels}}' ghcr.io/catalpainternati
 #         .revision (the git commit), .source
 ```
 
-SBOM and provenance are attached to each architecture's image as OCI attestations:
+SBOM and provenance are attached to each architecture's image as OCI attestations (the job checks that both an SPDX
+SBOM and a SLSA provenance attestation exist for each platform image):
 
 ```bash
 docker buildx imagetools inspect ghcr.io/catalpainternational/catalpa-postgres:18.7-plain-c1-1.0.0 --format '{{json .SBOM}}'
@@ -186,14 +214,20 @@ Projects pin the **digest** of the immutable tag, never the moving one.
 
 ### Withdrawing a bad release
 
-Registry tags are never overwritten, so a bad release is withdrawn by superseding it:
+Nothing here has been tried against GHCR yet; check each step the first time you need it.
 
-1. Fix on `main`, cut the next patch (`db-image-v1.0.1`). `18-plain-c1` moves to it.
+1. Fix on `main`, cut the next patch (`db-image-v1.0.1`). `18-plain-c1` of each major moves to it (if it is the
+   highest stable release). A release covers **both** majors (17 and 18): withdraw both even if only one is bad,
+   or say clearly which one is.
 2. Tell project owners to repin the digest.
-3. If the bad image is dangerous (a leak, data loss), also delete its versions in GitHub: *Packages* →
-   `catalpa-postgres` → *Package versions*, delete the affected versions (the immutable tag, its `-amd64` and
-   `-arm64` tags). Deleting a tag frees its name; do not reuse the release number, cut a new one. Say so in the
-   changelog or the issue.
+3. If the bad image is dangerous (a leak, data loss) it must also stop being pullable. On GHCR a multi-arch image is
+   several package versions: the tagged ones (`18.7-plain-c1-1.0.0`, its `-amd64`, `-arm64`) **and untagged ones**
+   for each platform manifest and each attestation manifest. Deleting only the tagged versions may leave the
+   untagged ones pullable by digest. In *Packages* → `catalpa-postgres` → *Package versions* delete the tagged versions
+   of the release, for 17 and 18, then the untagged versions that belong to them (compare digests with
+   `docker buildx imagetools inspect <tag> --raw`, taken **before** deleting). Then test:
+   `docker pull ghcr.io/catalpainternational/catalpa-postgres@sha256:<digest>` for the list, each platform image and
+   each attestation digest must fail. Do not reuse the release number; say so in the issue.
 
 ### After the first release (docs to update)
 

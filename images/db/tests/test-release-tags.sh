@@ -37,6 +37,10 @@ refuse "pg version text" --git-tag db-image-v1.2.3 --pg-version "postgres 18.7" 
 refuse "pg version of the wrong major" --git-tag db-image-v1.2.3 --pg-version 17.12 --flavour plain --contract 1 --major 18
 refuse "flavour not supported yet" --git-tag db-image-v1.2.3 --pg-version 18.7 --flavour postgis --contract 1 --major 18
 refuse "contract not a number" --git-tag db-image-v1.2.3 --pg-version 18.7 --flavour plain --contract one --major 18
+refuse "release that collides with the per-arch tag of 1.0.0" --git-tag db-image-v1.0.0-amd64 --pg-version 18.7 --flavour plain --contract 1 --major 18
+refuse "pre-release ending in -arm64" --git-tag db-image-v1.0.0-rc1-arm64 --pg-version 18.7 --flavour plain --contract 1 --major 18
+refuse "leading zero in the major" --git-tag db-image-v01.0.0 --pg-version 18.7 --flavour plain --contract 1 --major 18
+refuse "leading zero in the minor" --git-tag db-image-v1.00.0 --pg-version 18.7 --flavour plain --contract 1 --major 18
 refuse "empty git tag" --git-tag "" --pg-version 18.7 --flavour plain --contract 1 --major 18
 refuse "missing options" --git-tag db-image-v1.2.3
 refuse "unknown option" --git-tag db-image-v1.2.3 --pg-version 18.7 --flavour plain --contract 1 --major 18 --extra x
@@ -75,6 +79,39 @@ expect "no refs: exit 2" "$(ct)" 2
 unset DB_IMAGE_INSPECT SHIM_EXISTING
 "$tags" bogus >/dev/null 2>&1; expect "unknown command: exit 2" "$?" 2
 
+echo "== check-tag: only a clear 'not found' means absent"
+export DB_IMAGE_INSPECT="$work/bin/inspect404"
+cat >"$work/bin/inspect404" <<'SHIM'
+#!/usr/bin/env bash
+echo "ERROR: unexpected response 404 from a proxy that is not the registry" >&2
+exit 1
+SHIM
+chmod +x "$work/bin/inspect404"
+expect "a stray 404 in an error text is not 'absent'" "$(ct r/x:new sha256:aaa)" 2
+cat >"$work/bin/inspect404" <<'SHIM'
+#!/usr/bin/env bash
+echo "ERROR: ghcr.io/o/p:1.2.3: not found" >&2
+exit 1
+SHIM
+expect "the registry's own 'not found' is absent" "$(ct r/x:new sha256:aaa)" 0
+cat >"$work/bin/inspect404" <<'SHIM'
+#!/usr/bin/env bash
+echo "ERROR: could not resolve host; the ref was not found in the cache directory" >&2
+exit 1
+SHIM
+expect "'not found' in the middle of another error is not 'absent'" "$(ct r/x:new sha256:aaa)" 2
+unset DB_IMAGE_INSPECT
+
+echo "== release-unused: a release number is published once, for one Postgres minor"
+ru() { local pg=$1; shift; printf '%s\n' "$@" | "$tags" release-unused --major 18 --flavour plain --contract 1 --release 1.0.0 --pg-version "$pg" >"$work/o" 2>&1; echo $?; }
+expect "nothing published yet" "$(ru 18.7 18.7-plain-c1-0.9.0)" 0
+expect "same release, same minor (a re-run)" "$(ru 18.7 18.7-plain-c1-1.0.0 18.7-plain-c1-1.0.0-amd64)" 0
+expect "same release number on a NEW minor is refused" "$(ru 18.8 18.7-plain-c1-1.0.0 18.7-plain-c1-1.0.0-amd64 18.7-plain-c1-1.0.0-arm64)" 1
+grep -q "already published" "$work/o" && ok "says it is already published" || bad "message ($(cat "$work/o"))"
+expect "only the per-arch tags exist for the other minor: still refused" "$(ru 18.8 18.7-plain-c1-1.0.0-amd64)" 1
+expect "another major is unrelated" "$(ru 18.7 17.12-plain-c1-1.0.0)" 0
+expect "an empty list is fine for this check (first ever release)" "$(ru 18.7)" 0
+
 echo "== moving-allowed: an older stable release never moves the moving tag backwards"
 ma() { local rel=$1; shift; printf '%s\n' "$@" | "$tags" moving-allowed --major 18 --flavour plain --contract 1 --release "$rel" >"$work/o" 2>&1; echo $?; }
 expect "first release" "$(ma 1.0.0 18.7-plain-c1-1.0.0 18.7-plain-c1-1.0.0-amd64)" 0
@@ -112,7 +149,9 @@ with tarfile.open(sys.argv[1], "w") as t:
     for d, b in blobs.items(): add("blobs/sha256/" + d.split(":")[1], b)
 json.dump({"index": idx_d, "image": img_d, "config": cfg_d, "att": att_d}, open(sys.argv[1] + ".expect", "w"))
 PY
+[[ -s $work/img.tar.expect ]] || { bad "fixture generation failed"; echo "passed: $pass  failed: $fail"; exit 1; }
 exp() { python3 -c "import json,sys;print(json.load(open('$work/img.tar.expect'))['$1'])"; }
+for k in index image config; do [[ -n $(exp $k) ]] && ok "fixture has a non-empty $k digest" || bad "fixture $k digest is empty"; done
 expect "index digest" "$("$oci" "$work/img.tar" index)" "$(exp index)"
 expect "image digest skips the attestation manifest" "$("$oci" "$work/img.tar" image)" "$(exp image)"
 expect "config digest" "$("$oci" "$work/img.tar" config)" "$(exp config)"

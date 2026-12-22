@@ -23,7 +23,14 @@ pub() { # pub RELEASE_TAG [ENV=VAL...]  -> runs publish-image.sh, returns its ex
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 step() { echo; echo "######## $*"; }
 must_pass() { if "$@"; then sed 's/^/   | /' "$log" | tail -25; else echo "REHEARSAL FAILED: expected success"; cat "$log"; exit 1; fi; }
-must_fail() { if "$@"; then echo "REHEARSAL FAILED: expected a failure"; cat "$log"; exit 1; else echo "   (failed as it must)"; sed 's/^/   | /' "$log" | tail -6; fi; }
+# must_fail: the command must exit with exactly 1, the script's deliberate refusal. Any other non-zero code (a crash, a
+# missing tool, 127) must not pass as "refused".
+must_fail() {
+	local rc=0
+	"$@" || rc=$?
+	if [[ $rc -eq 1 ]]; then echo "   (refused with exit 1, as it must)"; sed 's/^/   | /' "$log" | tail -6
+	else echo "REHEARSAL FAILED: expected exit 1, got $rc"; cat "$log"; exit 1; fi
+}
 dig() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
 exists() { docker buildx imagetools inspect "$1" >/dev/null 2>&1; }
 repo=$REG/catalpa-postgres
@@ -69,9 +76,17 @@ before=$(dig "$(imm 0.0.2)-amd64")
 grep -q "DIFFERENT digest" "$log" || { echo "FAILED: expected the different-digest refusal"; exit 1; }
 [[ $(dig "$(imm 0.0.2)-amd64") == "$before" ]] || { echo "FAILED: an immutable tag changed"; exit 1; }
 
+step "5b. the same release number on a different Postgres minor is refused before any push"
+alt=$(mktemp -d); trap 'rm -rf "$bad" "$alt" "$log"' EXIT
+cp -R "$ARTIFACTS"/. "$alt"/
+for a in amd64 arm64; do sed -i "s/^PG_VERSION=.*/PG_VERSION=$PG.99/" "$alt/db-image-$PG-$a/facts.env"; done
+( ART=$alt; must_fail pub db-image-v0.0.2 )
+grep -q "already published" "$log" || { echo "FAILED: expected the already-published refusal"; cat "$log"; exit 1; }
+! exists "$repo:$PG.99-plain-c1-0.0.2" || { echo "FAILED: something was pushed for the second minor"; exit 1; }
+
 step "6. a registry that cannot be asked is an error, not 'absent'"
 ( dest=localhost:1/catalpa-postgres; must_fail pub db-image-v0.0.9 )
-grep -q "could not tell\|did not answer clearly" "$log" || { echo "FAILED: expected the could-not-tell error"; cat "$log"; exit 1; }
+grep -q "could not tell\|did not answer clearly\|could not list" "$log" || { echo "FAILED: expected the could-not-tell error"; cat "$log"; exit 1; }
 
 step "7. a newer release (0.0.3) moves $PG-plain-c1"
 must_pass pub db-image-v0.0.3
