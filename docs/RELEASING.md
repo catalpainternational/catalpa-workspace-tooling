@@ -121,15 +121,38 @@ trigger each other: `release.yml` listens for `v*` (and `db-image-v1.0.0` does n
 
 The checks in the workflow (tag on `main`, tag-name pattern, tests first) stop **mistakes**. They are not security
 controls: a workflow runs from the tagged commit's own copy of the file, so anyone who can push a tag or a branch
-can tag a commit that removes the checks, and `main` currently has no branch protection or rulesets. What decides
-who can publish is the repository settings. Nothing in this repository changes them; one-time steps Peter can take:
+can tag a commit that removes the checks. What decides who can publish is the repository settings. Nothing in this
+repository changes them. Check the current state rather than trusting this page:
 
-- *Settings → Environments → `db-image-publish`* (the publish job names this environment, so it is created on first
-  use): add **Required reviewers** (yourself) so a publish waits for an approval click, and under *Deployment
-  branches and tags* allow only the tag pattern `db-image-v*`.
-- *Settings → Rules → Rulesets*: a tag ruleset for `db-image-v*` that restricts who may create it and blocks update
-  and deletion, so a published release's tag cannot be moved.
-- Branch protection (or a ruleset) on `main`, so "on main" means reviewed.
+```bash
+gh api repos/catalpainternational/catalpa-workspace-tooling/rulesets          # list
+gh api repos/catalpainternational/catalpa-workspace-tooling/rulesets/<id>      # rules, ref patterns, bypass actors
+gh api repos/catalpainternational/catalpa-workspace-tooling/environments      # is there a db-image-publish one?
+```
+
+When this was written (2026-12-22) the active rulesets were: *main: PR and tests* (pull request and the `test`
+check required on `main`; repository admins can bypass it), *main: no rewrite* (no deletion or force-push of
+`main`; no bypass) and *release tags: immutable* (`v*` and `db-image-v*` tags cannot be updated or deleted; no bypass).
+What that does and does not give:
+
+- It stops: a published release's tag being moved or deleted, and `main` being rewritten.
+- It does **not** stop: anyone with write access *creating* a new `db-image-v*` tag (that is what publishes), on any
+  commit, including one whose workflow file is edited; and an admin pushing to `main` without a pull request or
+  green tests. Review of what lands on `main` is only as strong as who is allowed to bypass.
+- A tag can be created once and never fixed: a wrongly pushed `db-image-v*` tag stays (deletion is blocked unless the
+  ruleset is changed first), so double-check the name before pushing.
+- The publish job names the environment `db-image-publish`. Until that environment exists with protection rules it
+  adds no gate (GitHub creates it empty on first use).
+
+Steps that would close the gaps (each a settings change, for the maintainer to make or decline):
+
+- *Settings → Environments → `db-image-publish`*: add **Required reviewers**, and under *Deployment branches and
+  tags* allow only the tag pattern `db-image-v*`. Then a publish waits for an approval click even if someone creates
+  the tag.
+- *Settings → Rules → Rulesets*: a tag ruleset on `db-image-v*` with the **Restrict creations** rule (and the bypass
+  list you want), so only chosen people can create the tag.
+- Review whether the *main: PR and tests* ruleset should keep a bypass for admins, and whether it should also require
+  the `DB image` checks (it is path-filtered, so requiring it would block unrelated pull requests; leave it out).
 
 The actions the publishing job uses (`checkout`, `download-artifact`, `setup-buildx-action`, `login-action`) are
 pinned to commit SHAs, so a moved tag upstream cannot change what runs with `packages: write`.
