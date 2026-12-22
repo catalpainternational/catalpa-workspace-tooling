@@ -85,7 +85,7 @@ list_tags() {
 	local out
 	if out=$(skopeo list-tags "${skopeo_tls_src[@]}" "docker://$DEST_REPO" 2>&1); then
 		jq -r '.Tags[]?' <<<"$out"
-	elif grep -qiE 'name unknown|NAME_UNKNOWN|repository.*not found|404' <<<"$out" && ! grep -qiE 'unauthorized|denied|timeout|refused' <<<"$out"; then
+	elif grep -qiE 'name unknown|NAME_UNKNOWN|not known to registry|repository.*not found' <<<"$out" && ! grep -qiE 'unauthorized|denied|timeout|refused' <<<"$out"; then
 		return 0
 	else
 		echo "publish: could not list the tags of $DEST_REPO: $out" >&2
