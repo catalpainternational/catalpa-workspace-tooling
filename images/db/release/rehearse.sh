@@ -12,10 +12,13 @@
 set -euo pipefail
 : "${PG:?}" "${ARTIFACTS:?}"
 REG=${REG:-localhost:5000}
+# Never anything but a local registry: the workflow-level DEST_REPO (ghcr.io) is deliberately NOT used here.
+[[ $REG == localhost:* || $REG == 127.0.0.1:* ]] || { echo "rehearse: REG must be a local registry, got $REG" >&2; exit 2; }
+dest=$REG/catalpa-postgres
 here=$(cd "$(dirname "$0")" && pwd)
 pub() { # pub RELEASE_TAG [ENV=VAL...]  -> runs publish-image.sh, returns its exit code, output to $log
 	local rt=$1; shift
-	env PG="$PG" RELEASE_TAG="$rt" DEST_REPO="${DEST_REPO:-$REG/catalpa-postgres}" ARTIFACTS="${ART:-$ARTIFACTS}" TLS_VERIFY=false "$@" bash "$here/publish-image.sh" >"$log" 2>&1
+	env PG="$PG" RELEASE_TAG="$rt" DEST_REPO="$dest" ARTIFACTS="${ART:-$ARTIFACTS}" TLS_VERIFY=false "$@" bash "$here/publish-image.sh" >"$log" 2>&1
 }
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 step() { echo; echo "######## $*"; }
@@ -66,7 +69,7 @@ grep -q "DIFFERENT digest" "$log" || { echo "FAILED: expected the different-dige
 [[ $(dig "$(imm 0.0.2)-amd64") == "$before" ]] || { echo "FAILED: an immutable tag changed"; exit 1; }
 
 step "6. a registry that cannot be asked is an error, not 'absent'"
-( DEST_REPO=localhost:1/catalpa-postgres; must_fail pub db-image-v0.0.9 )
+( dest=localhost:1/catalpa-postgres; must_fail pub db-image-v0.0.9 )
 grep -q "could not tell\|did not answer clearly" "$log" || { echo "FAILED: expected the could-not-tell error"; cat "$log"; exit 1; }
 
 step "7. a newer release (0.0.3) moves $PG-plain-c1"
