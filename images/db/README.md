@@ -27,6 +27,13 @@ assumes of it is [docs/DB_IMAGE_CONTRACT.md](../../docs/DB_IMAGE_CONTRACT.md); t
 - Labels: `io.catalpa.db.contract=1`, `io.catalpa.db.flavour=plain`, `io.catalpa.db.pg-major`,
   `org.opencontainers.image.version`.
 
+## The init library
+
+`/usr/local/lib/catalpa-db/init.sh` (source it from an init script) and `catalpa-db <function>` (the same functions
+for `docker exec`): create roles with passwords from secret files, create databases and extensions, grant app and
+read-only access, describe the catalog. See [docs/DB_INIT_LIBRARY.md](../../docs/DB_INIT_LIBRARY.md); three worked
+init scripts are in [examples/](examples/). Tests: `tests/test-init-lib.sh` (same run commands as below).
+
 ## Build
 
 ```bash
@@ -51,7 +58,7 @@ Docker and network only (`docker build`/`docker run`, no compose, no S3). It bui
 marker and its deprecated alias, the refusals, the no-init notice and the data layout. Everything it creates is
 removed on exit. It is not part of `uv run pytest`. CI (`.github/workflows/db-image.yml`) runs it for PG 17 and 18 on native amd64 and arm64 runners, plus `tests/leak-check.sh` (the leaky 18.4 base must fail case 9 and nothing else), only when `images/db/**` (not `*.md`) or the workflow changes. It is not a required check.
 
-`tests/helper-with-pgbackrest.sh` and `tests/dk-one-offs.sh` are the older helper demos, moved here and pointed at
+`tests/test-init-lib.sh` tests the init library the same way (216 checks, including planted-sentinel runs that prove the secret checks can fail), and `tests/helper-with-pgbackrest.sh` and `tests/dk-one-offs.sh` are the older helper demos, moved here and pointed at
 this image; see the headers for how to run them.
 
 ## Known gap: unpinned apt

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Command-line front of the catalpa db init library (docs/DB_INIT_LIBRARY.md): `catalpa-db create-role app --login ...`
+# runs `catalpa_create_role app --login ...` from /usr/local/lib/catalpa-db/init.sh. Same functions an init script
+# gets by sourcing the library, so a restore script (or dk, later) can call them with `docker exec`.
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then echo 1; exit 0; fi
+# shellcheck disable=SC1091
+. /usr/local/lib/catalpa-db/init.sh
+if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+	echo "usage: catalpa-db --version | <function> [args...]   (functions: $(declare -F | sed -n 's/^declare -f catalpa_//p' | tr '\n' ' '))" >&2
+	exit 64
+fi
+fn="catalpa_${1//-/_}"
+shift
+if [[ "$fn" == catalpa__* ]] || ! declare -F "$fn" >/dev/null; then
+	echo "catalpa-db: unknown function '${fn#catalpa_}'" >&2
+	exit 64
+fi
+"$fn" "$@"

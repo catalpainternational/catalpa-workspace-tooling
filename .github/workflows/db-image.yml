@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test the image (native ${{ matrix.arch }}, no emulation)
         run: PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-image.sh
+      - name: Test the init library (native ${{ matrix.arch }})
+        run: PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-init-lib.sh
 
   leak-check:
     name: leak check (known-leaky base must fail case 9 only)
