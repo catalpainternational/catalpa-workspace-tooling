@@ -12,11 +12,23 @@ therefore provides ``/usr/local/bin/pgbackrest-secret-conf`` (contract v1, docs/
 as root (the secret files may be root-only); the helper writes the 0600 conf file and drops to
 ``postgres``. No secret is ever in an argument or an environment variable here: only file paths.
 
-This module is the one place that knows the helper's name, its flags and the opt-in marker; it
+This module is the one place that knows the helper's name, its flags, the opt-in marker and the
+``db`` image's contract label (#391, docs/DB_IMAGE_CONTRACT.md); it
 imports nothing from the conf-volume code, which imports it.
 """
 
 from __future__ import annotations
+
+import json
+import sys
+
+#: The db image's contract label, and the oldest contract this dk works with.
+CONTRACT_LABEL = "io.catalpa.db.contract"
+REQUIRED_CONTRACT = 1
+CONTRACT_DOC = "docs/DB_IMAGE_CONTRACT.md#versioning-and-labels"
+
+#: Contract label values already warned about in this process (``None``: no label).
+_WARNED: set[str | None] = set()
 
 HELPER_PATH = "/usr/local/bin/pgbackrest-secret-conf"
 HELPER_VERSION = "1"
@@ -86,6 +98,54 @@ def missing_helper_message(where: str) -> str:
 
 class PgbackrestHelperMissing(RuntimeError):
     """The ``db`` image has no (or an unsupported) ``pgbackrest-secret-conf``."""
+
+
+class DbImageContractTooOld(RuntimeError):
+    """The ``db`` image's contract label is older than this dk requires."""
+
+
+def label_inspect_argv(runtime: str, image: str) -> list[str]:
+    """``<docker|podman> image inspect IMAGE`` for the image's labels; starts no container."""
+    return [runtime, "image", "inspect", image, "--format", "{{json .Config.Labels}}"]
+
+
+def check_contract_label(where: str, returncode: int, stdout: str | bytes | None) -> None:
+    """Judge the output of ``label_inspect_argv``.
+
+    An image that could not be inspected says nothing. No label, or a value this dk does not know
+    (newer, or not an integer), warns once per process. ``DbImageContractTooOld``: older than
+    ``REQUIRED_CONTRACT``.
+    """
+    if returncode != 0:
+        return
+    try:
+        labels = json.loads(stdout or "")
+    except ValueError:
+        return
+    if labels is None:
+        labels = {}
+    if not isinstance(labels, dict):
+        return
+    value = labels.get(CONTRACT_LABEL)
+    number = int(value) if isinstance(value, str) and value.isdecimal() else None
+    if number == REQUIRED_CONTRACT:
+        return
+    if number is not None and number < REQUIRED_CONTRACT:
+        raise DbImageContractTooOld(
+            f"pgBackRest: {where} has {CONTRACT_LABEL}={value}, and this dk needs "
+            f"{REQUIRED_CONTRACT} or newer. Update the `db` image: {CONTRACT_DOC}."
+        )
+    if value in _WARNED:
+        return
+    _WARNED.add(value)
+    if value is None:
+        found = f"has no {CONTRACT_LABEL} label"
+    else:
+        found = f"has {CONTRACT_LABEL}={value!r}, which this dk does not know (try a newer dk)"
+    print(
+        f"dk: warning: {where} {found}; only {HELPER_PATH} --version was checked. See {CONTRACT_DOC}.",
+        file=sys.stderr,
+    )
 
 
 def version_argv(prefix: list[str], image: str) -> list[str]:

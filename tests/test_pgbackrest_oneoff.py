@@ -134,6 +134,12 @@ def test_version_check(rc: int, out: str, ok: bool) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_image_label_lookup(monkeypatch):
+    """These tests count the one-offs; the label lookup has its own, test_db_image_label.py."""
+    monkeypatch.setattr(vc, "_compose_service_image", lambda *a: "")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_helper_cache():
     vc._HELPER_CHECKED.clear()
     yield

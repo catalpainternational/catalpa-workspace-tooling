@@ -9,8 +9,8 @@ Source: the image is built from [`images/db/`](../images/db/README.md) (plain fl
 `ghcr.io/catalpainternational/catalpa-postgres` (see [RELEASING.md](RELEASING.md#what-gets-pushed)); no project uses it yet.
 
 Status: the table below describes what the code does on `main`. "Image defaults" describes what `images/db/` does
-today (built, tested and published). "Supported majors" and "Base image" are decisions, and "Versioning and
-labels" is a proposal: the labels are set by the Dockerfile but nothing reads them yet.
+today (built, tested and published). "Supported majors" and "Base image" are decisions. In "Versioning and
+labels", dk reads the `io.catalpa.db.contract` label and none of the others.
 
 ## What dk needs
 
@@ -72,14 +72,25 @@ Peter's decisions for the image tooling maintains. `images/db/` implements them.
 
 The "Not part of the contract" line above stays true: init scripts are project-side; the library is a tool they may use.
 
-## Versioning and labels (proposal)
+## Versioning and labels
 
 - OCI labels on the image: `io.catalpa.db.contract` (integer, `1` today), `io.catalpa.db.flavour`
   (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `io.catalpa.db.init-lib` (library version, `1`),
   `org.opencontainers.image.version`.
-- dk would read the label with `docker image inspect` (no container needed). Label absent: warn and fall back to
-  the `--version` probe, so legacy images keep working. Label older than dk requires: refuse.
 - Bump the contract integer on any change that breaks a row of the table above.
+
+dk reads `io.catalpa.db.contract` with `docker image inspect` (`podman` on a quadlet host), right after the
+`pgbackrest-secret-conf --version` probe and only where that probe runs: for a project that declares the
+pgBackRest S3 key and secret as compose secrets, in write mode, before `db configure verify`,
+`db configure stanza-create` and a restore. No other project or command reads it.
+
+| Label | What dk does |
+|---|---|
+| `1` | nothing more |
+| absent | warns once and carries on; the `--version` probe is the only check |
+| older than `1` | refuses, saying what it found and what it needs |
+| newer than `1`, or not an integer | warns once and carries on |
+| image cannot be inspected | says nothing about the image |
 
 ## Changing the contract
 

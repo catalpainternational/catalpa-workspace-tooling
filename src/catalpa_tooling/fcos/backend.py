@@ -406,7 +406,8 @@ class Backend:
 
     def _require_helper(self, what: str) -> None:
         """Stop with the message when the db image has no ``pgbackrest-secret-conf`` (asks the
-        host: ``podman run --entrypoint … --version``). Call before anything is stopped."""
+        host: ``podman run --entrypoint … --version``), or its contract label is too old. Call
+        before anything is stopped."""
         image = podman_run_args(self._db_quadlet(), volumes=volume_names(self.committed))[-1]
         r = self.host.ssh(
             self.login, shlex.join(oneoff.version_argv(["podman", "run", "--rm"], image)), check=False
@@ -414,6 +415,13 @@ class Backend:
         where = f"the image {image!r}"
         verdict = oneoff.classify_version_check(r.returncode, r.stdout, r.stderr)
         if verdict == "ok":
+            inspected = self.host.ssh(
+                self.login, shlex.join(oneoff.label_inspect_argv("podman", image)), check=False
+            )
+            try:
+                oneoff.check_contract_label(where, inspected.returncode, inspected.stdout)
+            except oneoff.DbImageContractTooOld as e:
+                raise Usage(f"dk {self.env_name} {what}: {e}") from e
             return
         if verdict == "missing":
             raise Usage(f"dk {self.env_name} {what}: {oneoff.missing_helper_message(where)}")
