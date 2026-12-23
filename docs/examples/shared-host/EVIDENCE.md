@@ -9,9 +9,8 @@ These are stand-ins, with made-up data and public or test-registry images:
 - **`shared-1/`**: the server both name in their `host:`.
 
 **Where it ran:** a local QEMU VM, Fedora CoreOS 45.20260913.1.1, Podman 6.1.1, 2.5 GB. New
-servers boot stable 45.20261030.3.1 with Podman 6.1.3 (containerwharf#442); the final Ignition
-hasn't been booted on stable. It
-was booted from `dk host shared-1 ignition` and reached as `shared-vm`. Images came from a
+servers boot stable 45.20261030.3.1 with Podman 6.1.3; the final Ignition
+hasn't been booted on stable. It was booted from `dk host shared-1 ignition` and reached as `shared-vm`. Images came from a
 registry on the laptop. A probe asked both sites through the shared edge every 0.2 s.
 
 Output is trimmed to the lines that matter. Everything is "(measured)".
@@ -79,8 +78,7 @@ was still stopping: `systemctl --user stop <target>` returns before the units it
 stopped, and the test app's web takes 10 s to die. dk now stops the target and every unit it
 wants in one call, which waits for them.
 
-The same flaw is in containerwharf's site deploy (Vikunja #2389). A later deploy after the
-fix:
+A later deploy after the fix:
 
 ```console
 $ dk staging deploy

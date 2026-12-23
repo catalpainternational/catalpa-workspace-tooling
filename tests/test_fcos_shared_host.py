@@ -81,7 +81,7 @@ def test_accounts_of_an_env(tmp_path):
         ([{"name": "a", "slot": 5, "project": "p", "env": "e"}], "retired"),
         ([{"name": "a", "slot": 1, "project": "p", "env": "e", "names": ["x.test"]},
           {"name": "b", "slot": 2, "project": "p", "env": "f", "names": ["x.test"]}], "x.test"),
-        # Pete's review of #292: names Fedora CoreOS already has, read from the image
+        # names Fedora CoreOS already has, read from the image
         ([{"name": "sshd", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
         ([{"name": "nobody", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
         ([{"name": "chrony", "slot": 1, "project": "p", "env": "e"}], "already a Fedora CoreOS"),
@@ -133,7 +133,7 @@ def test_quadlet_folders_are_readable_only_by_their_account(tmp_path):
 
 
 def test_each_accounts_data_folder_is_closed_to_the_others(tmp_path):
-    """rev's finding (vk-2539): another account could list and read an env's uploaded media."""
+    """Otherwise another account could list and read an env's uploaded media."""
     host = load_host(_host(tmp_path))
     dirs = {d["path"]: d for d in yaml.safe_load(render_host(host)["host.bu"])["storage"]["directories"]}
     for a in host.accounts:
@@ -157,7 +157,7 @@ def test_edge_routes_each_name_to_its_account(tmp_path):
 
 
 def test_edge_answers_404_for_a_name_no_account_serves(tmp_path):
-    """Pete's review of #292: Caddy answers an unmatched host with an empty 200 (measured with
+    """Caddy answers an unmatched host with an empty 200 (measured with
     Caddy 2.11.4 on this config: 200 before this route, 404 after)."""
     caddy = json.loads(render_host(load_host(_host(tmp_path)))["edge/caddy.json"])
     last = caddy["apps"]["http"]["servers"]["edge"]["routes"][-1]
@@ -167,7 +167,7 @@ def test_edge_answers_404_for_a_name_no_account_serves(tmp_path):
 def test_firewall_keeps_other_envs_off_an_accounts_ports(tmp_path):
     nft = render_host(load_host(_host(tmp_path)))["firewall/loopback.nft"]
     edge = 1000 + EDGE_SLOT
-    # Every loopback address (Pete's review of #292): a service bound to 0.0.0.0 also answers on
+    # Every loopback address: a service bound to 0.0.0.0 also answers on
     # 127.0.0.2, and one bound to [::] on ::1.
     for daddr in ("ip daddr 127.0.0.0/8", "ip6 daddr ::1"):
         rule = f'oif "lo" {daddr} tcp dport {{}} meta skuid != {{{{ {{}} }}}} counter reject with tcp reset'
@@ -328,7 +328,7 @@ def test_dk_refuses_an_env_whose_account_the_server_lacks():
 
 
 def test_dk_refuses_a_production_server_whose_account_has_the_same_uid():
-    """rev's finding (vk-2539): slot 1 is deploy/1001, as on a dedicated server, so a docker_host
+    """Slot 1 is deploy/1001, as on a dedicated server, so a docker_host
     copied from production passed the uid check and staging's units went into production's."""
     from catalpa_tooling.fcos.host import Committed, HostError, check_account
 
@@ -404,7 +404,7 @@ def test_the_firewall_loads_at_boot(tmp_path):
 
 def test_the_committed_example_matches_a_fresh_render():
     """The guide's example server is committed render output; a change to the render must
-    re-render it (round 1 of the 14 Dec review found it still had the old firewall rules)."""
+    re-render it."""
     from catalpa_tooling.fcos.render import compare_render
 
     example = Path(__file__).resolve().parent.parent / "docs/examples/shared-host/shared-1"

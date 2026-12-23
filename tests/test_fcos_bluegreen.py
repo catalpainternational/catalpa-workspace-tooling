@@ -283,7 +283,7 @@ def test_a_colour_that_fails_to_start_puts_the_old_one_back(site):
 
 
 def test_a_colour_that_starts_but_fails_its_health_check_puts_the_old_one_back(site):
-    """Pete's review of #292: this branch was covered only by the cut-off sweep."""
+    """The cut-off sweep reaches this branch too, but doesn't check its steps one by one."""
     s, server = site
     server.state["live"] = "blue"
     server.unhealthy.add("green")
@@ -303,7 +303,7 @@ def test_a_colour_that_starts_but_fails_its_health_check_puts_the_old_one_back(s
 
 
 def test_a_failed_switch_puts_the_old_one_back(site):
-    """Pete's review of #292: this branch was covered only by the cut-off sweep."""
+    """The cut-off sweep reaches this branch too, but doesn't check its steps one by one."""
     s, server = site
     server.state["live"] = "blue"
     server.switch_fails_to.add("green")
@@ -596,7 +596,7 @@ def test_rollback_says_what_was_kept(site, keep, printed, note):
 
 
 def test_every_colour_passes_the_wrong_server_check_on_its_own_server(tmp_path):
-    """vk-2539 round 1: the hostname check refused every blue/green command, because a colour's
+    """The hostname check once refused every blue/green command, because a colour's
     render named no hostname."""
     import subprocess
 

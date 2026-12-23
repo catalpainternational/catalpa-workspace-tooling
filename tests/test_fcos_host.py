@@ -649,7 +649,7 @@ def test_pull_255_says_it_is_safe_to_rerun(capsys) -> None:
 @pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
 @pytest.mark.parametrize("plant", ["home", "data"])
 def test_a_link_the_account_planted_never_has_root_write_through_it(plant: str) -> None:
-    """vk-2547: root wrote the account's files itself, through any folder the account had
+    """Root once wrote the account's files itself, through any folder the account had
     replaced with a symlink, and gave the result to the account: a file of its own in a root
     folder (`/etc/systemd/system-generators` runs as root). Now its files are written as the
     account, and a volume folder that is a link refuses."""
@@ -718,7 +718,7 @@ FAKE_UNSHARE = (
 @pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
 @pytest.mark.parametrize("plant", [False, True])
 def test_on_a_shared_server_the_account_makes_its_data_folders(plant: bool) -> None:
-    """vk-2547 review: on a shared server every folder above a volume's is the account's, so a
+    """On a shared server every folder above a volume's is the account's, so a
     link one level up (a copy's folder) sent root's ``install -d`` anywhere, and gave the folder
     to the account's range: one under ``/etc/containers/systemd`` is read for root's units. The account
     makes them now, so it reaches only what it could reach anyway."""
@@ -756,7 +756,7 @@ def test_on_a_shared_server_the_account_makes_its_data_folders(plant: bool) -> N
 @pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
 @pytest.mark.parametrize("plant", ["file", "folder"])
 def test_reading_the_host_never_prints_what_an_accounts_link_points_at(plant: str) -> None:
-    """vk-2547 review: root read each of the account's files itself, through any link, and dk's
+    """Root once read each of the account's files itself, through any link, and dk's
     diff printed it: a link to another account's secrets put them in a CI log. They are read
     as the account now, and a link counts as missing (apply puts the real file there)."""
     c = committed("site")
@@ -781,7 +781,7 @@ def test_reading_the_host_never_prints_what_an_accounts_link_points_at(plant: st
 
 
 def test_files_in_the_accounts_home_are_removed_by_the_account() -> None:
-    """vk-2547: root removing a path in the account's home would follow a folder the account
+    """Root removing a path in the account's home would follow a folder the account
     linked elsewhere, and delete a file of root's."""
     c = committed("site")
     plan = h.make_plan(c, in_sync_state(c))
@@ -834,7 +834,7 @@ def test_text_the_account_chose_reads_as_one_field(plant: str) -> None:
 
 
 def test_a_line_from_the_accounts_login_only_ever_sets_its_own_files() -> None:
-    """vk-2547 round 2: anything running as the account can write into what its login prints
+    """Anything running as the account can write into what its login prints
     (ptrace). A forged applied manifest, hidden behind a carriage return that Python's
     splitlines() split at, made root remove any file. Only its own files' lines count now."""
     c = committed("site")

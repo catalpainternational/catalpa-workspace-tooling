@@ -1673,7 +1673,7 @@ def test_migrated_bero_base_resolves_with_the_key_as_a_file_on_compose(tmp_path:
 
 @pytest.mark.parametrize("path", ["/var/home/deploy/data", "/home/deploy", "/var/home"])
 def test_a_data_folder_in_a_home_is_refused(path: str) -> None:
-    """vk-2547: root makes each volume's folder in the data folder; in a home, the account
+    """Root makes each volume's folder in the data folder; in a home, the account
     could link the way to anywhere root writes."""
     with pytest.raises(FcosConfigError, match="not in a home folder"):
         parse_fcos_settings({"storage": {"data_volume": {"path": path}}})

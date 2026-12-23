@@ -338,7 +338,7 @@ def check_account(host: Host, c: Committed) -> None:
     if not c.shared_host:
         return
     # The hostname too: slot 1's uid is also a dedicated server's own account's, so a docker_host
-    # copied from production would pass on the uid alone (rev's finding, vk-2539).
+    # copied from production would pass on the uid alone.
     r = host.ssh("core", f"id -u {shlex.quote(c.user)} && cat /etc/hostname", check=False)
     if r.returncode != 0:
         raise HostError(

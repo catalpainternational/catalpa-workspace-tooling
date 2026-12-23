@@ -4,10 +4,10 @@ Why it works this way: [MULTI_ENV_HOST.md](MULTI_ENV_HOST.md). A complete exampl
 the VM proof, is in [examples/shared-host/](examples/shared-host/): the server `shared-1`, a
 plain env (`nextgen`) and a blue/green site (`partisipa`).
 
-This is how dk works today: one account per env. The model decided on 3 Dec (one account per
+This is how dk works today: one account per env. The model decided next (one account per
 project and trust level, non-prod copies sharing one account, a login per account) changes
 host.yaml and the steps below once it is built; see
-[MULTI_ENV_HOST.md](MULTI_ENV_HOST.md#decided-3-dec-not-built-yet).
+[MULTI_ENV_HOST.md](MULTI_ENV_HOST.md#decided-not-built-yet).
 
 ## 1. Describe the server
 
