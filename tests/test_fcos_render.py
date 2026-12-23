@@ -389,7 +389,7 @@ def test_host_bu_compiles_with_butane_strict(name: str, tmp_path: Path) -> None:
     _config, render = _render(name)
     write_render(tmp_path, render.files)
     r = subprocess.run(
-        ["docker", "run", "--rm", "-v", f"{tmp_path}:/work", "-w", "/work",
+        ["docker", "run", "--rm", "--security-opt", "label=disable", "-v", f"{tmp_path}:/work", "-w", "/work",
          "quay.io/coreos/butane:release", "--strict", "--files-dir", ".", "host.bu"],
         capture_output=True, text=True, timeout=300, check=False,
     )
@@ -1669,3 +1669,12 @@ def test_migrated_bero_base_resolves_with_the_key_as_a_file_on_compose(tmp_path:
     # Empty is "defined" for compose (it mounts NO file then; Django's settings refuse with a message naming the
     # file and this cause), so the probe, which treats empty as an off switch for optional secrets, accepts it.
     assert declared_secret_problems(config, "compose.yaml", {**env, "DJANGO_SECRET_KEY": ""}) == []
+
+
+@pytest.mark.parametrize("path", ["/var/home/deploy/data", "/home/deploy", "/var/home"])
+def test_a_data_folder_in_a_home_is_refused(path: str) -> None:
+    """Root makes each volume's folder in the data folder; in a home, the account
+    could link the way to anywhere root writes."""
+    with pytest.raises(FcosConfigError, match="not in a home folder"):
+        parse_fcos_settings({"storage": {"data_volume": {"path": path}}})
+    assert parse_fcos_settings({"storage": {"data_volume": {"path": "/var/mnt/disk"}}}).data_mount == "/var/mnt/disk"

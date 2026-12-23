@@ -83,8 +83,17 @@ class Committed:
         return host_manifest_path(self.manifest["config_dir"])
 
     @property
+    def shared_host(self) -> str | None:
+        """The shared server this env is on (info.yaml ``host:``), whose host.yaml owns the
+        logins' keys and the accounts."""
+        return self.manifest.get("host")
+
+    @property
     def key_dirs(self) -> list[str]:
-        """``authorized_keys.d`` of core and the account: dk manages every file in them."""
+        """``authorized_keys.d`` of core and the account: dk manages every file in them (on a
+        shared server, host.yaml does)."""
+        if self.shared_host:
+            return []
         return [keys_dir("core"), keys_dir(self.user)]
 
     @property
@@ -209,69 +218,160 @@ class HostState:
 
 
 def _timer_links(c: Committed) -> dict[str, str]:
-    return {
+    """The account's enabling links: its timers', and on a shared server its proxy socket's."""
+    links = {
         f"{c.user_unit_dir}/timers.target.wants/{t}": f"../{t}"
         for t in c.manifest.get("timers") or []
     }
+    links.update(c.manifest.get("links") or {})
+    return links
 
 
 def _unit_path(unit: str) -> str:
     return f"/etc/systemd/system/{unit}"
 
 
+#: Print a file the way ``parse_state`` reads it. A link counts as missing: apply then puts the
+#: real file in its place, and nothing is read from wherever it points. One it can't read is
+#: missing too, never a half-printed line.
+READ_FILE = (
+    "f() { if [ -f \"$1\" ] && [ ! -L \"$1\" ] && b=$(base64 -w0 \"$1\"); then "
+    "printf 'F\\t%s\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" \"$(stat -c %U \"$1\")\" \"$b\"; "
+    "else printf 'M\\t%s\\n' \"$1\"; fi; }"
+)
+
+#: Text the account chose (a link's target, a file's name) printed as one field: no control
+#: character, so it can't end the line or the field.
+ONE_FIELD = "s() { printf %s \"$1\" | tr '\\001-\\037\\177' '?'; }"
+
+
 def state_script(c: Committed) -> str:
+    """What root reads: everything but the account's own files (``account_state_script``)."""
     q = shlex.quote
     lines = [
         "set -u",
-        "f() { if [ -f \"$1\" ]; then printf 'F\\t%s\\t%s\\t%s\\t' \"$1\" \"$(stat -c %a \"$1\")\" "
-        "\"$(stat -c %U \"$1\")\"; base64 -w0 \"$1\"; printf '\\n'; else printf 'M\\t%s\\n' \"$1\"; fi; }",
+        READ_FILE,
+        ONE_FIELD,
         "d() { if [ -d \"$1\" ]; then printf 'D\\t%s\\t%s\\t%s\\n' \"$1\" \"$(stat -c %a \"$1\")\" "
         "\"$(stat -c %u \"$1\")\"; else printf 'N\\t%s\\n' \"$1\"; fi; }",
-        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(readlink \"$1\")\"; "
+        "l() { if [ -L \"$1\" ]; then printf 'L\\t%s\\t%s\\n' \"$1\" \"$(s \"$(readlink \"$1\")\")\"; "
         "else printf 'X\\t%s\\n' \"$1\"; fi; }",
         "k() { [ -d \"$1\" ] || return 0; for x in \"$1\"/* \"$1\"/.[!.]*; do "
-        "[ -e \"$x\" ] && printf 'K\\t%s\\n' \"$x\"; done; return 0; }",
+        "[ -e \"$x\" ] && printf 'K\\t%s/%s\\n' \"$1\" \"$(s \"${x##*/}\")\"; done; return 0; }",
     ]
-    lines += [f"f {q(e['dest'])}" for e in c.manifest["install"]]
+    lines += [f"f {q(d)}" for d in _asked(c, account=False).files]
     lines += [f"d {q(v['path'])}" for v in (c.manifest.get("bind_volumes") or {}).values()]
     lines += [f"l {q(p)}" for p in _timer_links(c)]
     lines += [f"l {q(_unit_path(u))}" for u in c.masked_units]
     lines += [f"k {q(d)}" for d in c.key_dirs]
     if c.manifest.get("system_secrets"):
-        lines.append("podman secret ls --format '{{.Name}}' | while read -r s; do printf 'S\\t%s\\n' \"$s\"; done")
+        lines.append("podman secret ls --format '{{.Name}}' | while read -r x; do printf 'S\\t%s\\n' \"$(s \"$x\")\"; done")
     return "\n".join(lines) + "\n"
 
 
-def parse_state(out: str) -> HostState:
-    s = HostState()
-    for line in out.splitlines():
-        parts = line.split("\t")
-        kind = parts[0]
-        if kind == "F" and len(parts) == 5:
-            s.files[parts[1]] = HostFile(
-                mode=int(parts[2], 8),
-                owner=parts[3],
-                text=base64.b64decode(parts[4]).decode("utf-8", errors="replace"),
-            )
-        elif kind == "M":
-            s.files[parts[1]] = None
-        elif kind == "D":
-            s.dirs[parts[1]] = (int(parts[2], 8), int(parts[3]))
-        elif kind == "N":
-            s.dirs[parts[1]] = None
-        elif kind == "L":
-            s.links[parts[1]] = parts[2]
-        elif kind == "X":
-            s.links[parts[1]] = None
-        elif kind == "K":
-            s.key_files.add(parts[1])
-        elif kind == "S" and len(parts) == 2:
-            s.system_secrets.add(parts[1])
+def account_state_script(c: Committed) -> str:
+    """The account's own files, read over its own login: root never reads through a folder it
+    may have linked elsewhere, and nothing it prints is mixed into root's answer."""
+    return "\n".join(["set -u", READ_FILE, *(f"f {shlex.quote(d)}" for d in _asked(c, account=True).files)]) + "\n"
+
+
+@dataclass(frozen=True)
+class Asked:
+    """What one script was asked about. ``parse_state`` keeps only lines about these, each with
+    exactly its fields: a line about anything else came from someone else."""
+
+    files: tuple[str, ...] = ()
+    dirs: frozenset[str] = frozenset()
+    links: frozenset[str] = frozenset()
+    key_dirs: frozenset[str] = frozenset()
+    secrets: bool = False
+
+
+def _asked(c: Committed, *, account: bool) -> Asked:
+    files = tuple(e["dest"] for e in c.manifest["install"] if in_home(c, e["dest"]) == account)
+    if account:
+        return Asked(files=files)
+    return Asked(
+        files=files,
+        dirs=frozenset(v["path"] for v in (c.manifest.get("bind_volumes") or {}).values()),
+        links=frozenset([*_timer_links(c), *(_unit_path(u) for u in c.masked_units)]),
+        key_dirs=frozenset(c.key_dirs),
+        secrets=bool(c.manifest.get("system_secrets")),
+    )
+
+
+def parse_state(out: str, asked: Asked, into: HostState | None = None) -> HostState:
+    s = into or HostState()
+    files = set(asked.files)
+    # Only a line feed ends a line: str.splitlines() also splits at \r and others, which a
+    # line can carry through the shell.
+    for line in out.split("\n"):
+        kind, *rest = line.split("\t")
+        n = len(rest)
+        if kind == "F" and n == 4 and rest[0] in files and re.fullmatch(r"[0-7]{3,4}", rest[1]):
+            try:
+                text = base64.b64decode(rest[3], validate=True).decode("utf-8", errors="replace")
+            except ValueError:
+                continue
+            s.files[rest[0]] = HostFile(mode=int(rest[1], 8), owner=rest[2], text=text)
+        elif kind == "M" and n == 1 and rest[0] in files:
+            s.files[rest[0]] = None
+        elif kind == "D" and n == 3 and rest[0] in asked.dirs and re.fullmatch(r"[0-7]{3,4}", rest[1]) \
+                and rest[2].isdigit():
+            s.dirs[rest[0]] = (int(rest[1], 8), int(rest[2]))
+        elif kind == "N" and n == 1 and rest[0] in asked.dirs:
+            s.dirs[rest[0]] = None
+        elif kind == "L" and n == 2 and rest[0] in asked.links:
+            s.links[rest[0]] = rest[1]
+        elif kind == "X" and n == 1 and rest[0] in asked.links:
+            s.links[rest[0]] = None
+        elif kind == "K" and n == 1 and posixpath.dirname(rest[0]) in asked.key_dirs:
+            s.key_files.add(rest[0])
+        elif kind == "S" and n == 1 and asked.secrets and re.fullmatch(r"[A-Za-z0-9_.-]+", rest[0]):
+            s.system_secrets.add(rest[0])
     return s
 
 
+def check_account(host: Host, c: Committed) -> None:
+    """On a shared server the env's account must already exist: accounts are made only at the
+    server's first boot, and dk never adds one to a running server."""
+    if not c.shared_host:
+        return
+    # The hostname too: slot 1's uid is also a dedicated server's own account's, so a docker_host
+    # copied from production would pass on the uid alone.
+    r = host.ssh("core", f"id -u {shlex.quote(c.user)} && cat /etc/hostname", check=False)
+    if r.returncode != 0:
+        raise HostError(
+            f"{host.address} has no account {c.user}: accounts are made only at a server's first "
+            f"boot (host.yaml of {c.shared_host}), never added to a running one. Build a new "
+            "server with it"
+        )
+    uid, _, hostname = (r.stdout or b"").decode().strip().partition("\n")
+    expected = c.manifest.get("hostname")
+    if not expected:
+        raise HostError(
+            f"the render for {c.user} names no server hostname (made by an older dk): render "
+            "it again and commit, then run this again"
+        )
+    if hostname.strip() != expected:
+        raise HostError(
+            f"{host.address} is {hostname.strip() or '?'}, but host.yaml of {c.shared_host} names "
+            f"its server {expected}: is docker_host the right server?"
+        )
+    if uid != str(c.uid):
+        # Another server's account of the same name (docker_host pointing at the wrong one).
+        raise HostError(
+            f"{host.address}'s account {c.user} has uid {uid or '?'}, but host.yaml of "
+            f"{c.shared_host} gives it {c.uid}: is docker_host the right server?"
+        )
+
+
 def read_host(host: Host, c: Committed) -> HostState:
-    state = parse_state(host.root_script(state_script(c)))
+    state = parse_state(host.root_script(state_script(c)), _asked(c, account=False))
+    mine = _asked(c, account=True)
+    if mine.files:
+        parse_state(host.ssh(c.user, "sh -s", input=account_state_script(c).encode()).stdout.decode(errors="replace"),
+                    mine, into=state)
     if c.manifest.get("secrets") or c.manifest.get("composed_secrets"):
         out = host.ssh(c.user, "podman secret ls --format '{{.Name}}'").stdout.decode()
         state.secrets = {s.strip() for s in out.splitlines() if s.strip()}
@@ -386,7 +486,11 @@ def make_plan(c: Committed, state: HostState) -> Plan:
             p.links.append((link, target))
 
     rendered = {e["dest"] for e in c.manifest["install"]}
-    p.stray_keys = sorted(state.key_files - rendered)
+    # Only a file in a key folder is a key file, whatever a line from the host claims.
+    p.stray_keys = sorted(
+        k for k in state.key_files - rendered
+        if posixpath.dirname(k) in c.key_dirs and posixpath.basename(k) not in ("", ".", "..")
+    )
     p.masks = [u for u in c.masked_units if state.links.get(_unit_path(u)) != "/dev/null"]
 
     want = set(c.manifest.get("secrets") or {}) | set(c.manifest.get("composed_secrets") or {})
@@ -554,50 +658,85 @@ def _parents(dest: str, owner: str) -> list[str]:
     return list(reversed(out))
 
 
+def as_account(c: Committed, command: str) -> str:
+    """``command`` run by root's script as the account, from ``/``: a path in the account's home
+    is the account's to point anywhere (a symlinked folder), so root never writes or removes
+    there itself; the account can only reach what it could reach anyway."""
+    return f"(cd / && sudo -n -u {c.user} -- sh -c {shlex.quote('set -eu; umask 022; ' + command)})"
+
+
+def in_home(c: Committed, path: str) -> bool:
+    return path.startswith(c.home + "/")
+
+
 def apply_script(c: Committed, p: Plan) -> str:
     q = shlex.quote
     lines = ["set -eu", "umask 022"]
     made: set[str] = set()
     for ch in p.changes:
+        if in_home(c, ch.dest) and ch.owner != c.user:
+            raise HostError(f"{ch.dest} is in {c.user}'s home but owned by {ch.owner or 'root'}: "
+                            "the account could point it anywhere root writes")
         for d in _parents(ch.dest, ch.owner):
             if d not in made:
                 made.add(d)
-                lines.append(
-                    f"[ -d {q(d)} ] || {{ install -d -m {dir_mode(d)} -o {ch.owner} -g {ch.owner} "
-                    f"{q(d)}; restorecon {q(d)} 2>/dev/null || true; }}"
-                )
+                if in_home(c, d):
+                    lines.append(as_account(c, f"[ -d {q(d)} ] || install -d -m {dir_mode(d)} {q(d)}"))
+                    lines.append(f"restorecon {q(d)} 2>/dev/null || true")
+                else:  # core's: the account can't reach it
+                    lines.append(
+                        f"[ -d {q(d)} ] || {{ install -d -m {dir_mode(d)} -o {ch.owner} -g {ch.owner} "
+                        f"{q(d)}; restorecon {q(d)} 2>/dev/null || true; }}"
+                    )
         parent = posixpath.dirname(ch.dest)
         if ch.owner in ("root", "") and parent not in made:
             made.add(parent)
             lines.append(f"[ -d {q(parent)} ] || install -d -m 0755 {q(parent)}")
-        owner = "root" if ch.owner in ("root", "") else ch.owner
         payload = base64.b64encode(ch.new.encode()).decode()
-        lines += [
-            f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")})',
-            f"printf %s {q(payload)} | base64 -d > \"$t\"",
-            f'chown {owner}:{owner} "$t"',
-            f'chmod {ch.mode:o} "$t"',
-            f'mv -f "$t" {q(ch.dest)}',
-            f"restorecon {q(ch.dest)} 2>/dev/null || true",
-        ]
+        if in_home(c, ch.dest):
+            write = (f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")}); cat > "$t"; chmod {ch.mode:o} "$t"; '
+                     f'mv -f "$t" {q(ch.dest)}')
+            lines.append(f"printf %s {q(payload)} | base64 -d | {as_account(c, write)}")
+        else:
+            owner = "root" if ch.owner in ("root", "") else ch.owner
+            lines += [
+                f't=$(mktemp {q(ch.dest + ".dk-XXXXXX")})',
+                f"printf %s {q(payload)} | base64 -d > \"$t\"",
+                f'chown {owner}:{owner} "$t"',
+                f'chmod {ch.mode:o} "$t"',
+                f'mv -f "$t" {q(ch.dest)}',
+            ]
+        lines.append(f"restorecon {q(ch.dest)} 2>/dev/null || true")
     # A tmpfiles.d file makes its directories at boot; a running host needs them now (the
     # read-only Podman socket's, when monitoring is turned on).
     for ch in p.changes:
         if ch.dest.startswith("/etc/tmpfiles.d/") and ch.dest.endswith(".conf"):
             lines.append(f"systemd-tmpfiles --create {q(ch.dest)}")
     for dest in p.remove + p.stray_keys:
-        lines.append(f"rm -f {q(dest)}")
+        lines.append(as_account(c, f"rm -f {q(dest)}") if in_home(c, dest) else f"rm -f {q(dest)}")
     for unit in p.masks:
         lines.append(f"systemctl mask {q(unit)}")
     for path, mode, uid in p.make_dirs:
-        lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
+        # The data folder is the account's: a link it put where a volume's folder goes would
+        # have root make (and give away) a folder wherever it points.
+        lines.append(f"if [ -L {q(path)} ]; then echo {q(path + ' is a symlink: refused')} >&2; exit 1; fi")
+        if c.shared_host:
+            # On a shared server the folders above it are the account's too, and a link there
+            # (or one swapped in after the check) would still send root elsewhere. So the
+            # account makes it, inside its own ID range, and reaches only what it could anyway.
+            inner = uid - int(c.manifest["subuid"]["start"]) + 1
+            lines.append(as_account(
+                c, f"XDG_RUNTIME_DIR=/run/user/{c.uid} podman unshare "
+                   f"install -d -m {mode:o} -o {inner} -g {inner} {q(path)}"))
+        else:
+            # A dedicated server's data folder is root's, so nothing above it can be a link.
+            lines.append(f"install -d -m {mode:o} -o {uid} -g {uid} {q(path)}")
     for link, target in p.links:
-        lines += [
-            f"[ -d {q(posixpath.dirname(link))} ] || install -d -m 0755 -o {c.user} -g {c.user} "
-            f"{q(posixpath.dirname(link))}",
-            f"ln -sfn {q(target)} {q(link)}",
-            f"chown -h {c.user}:{c.user} {q(link)}",
-        ]
+        cmd = f"[ -d {q(posixpath.dirname(link))} ] || install -d -m 0755 {q(posixpath.dirname(link))}; ln -sfn {q(target)} {q(link)}"
+        if in_home(c, link):
+            lines.append(as_account(c, cmd))
+        else:
+            lines += [cmd, f"chown -h {c.user}:{c.user} {q(link)}"]
     return "\n".join(lines) + "\n"
 
 
@@ -755,7 +894,10 @@ USER_DATA_LIMIT = 64 * 1024
 def compile_ignition(gen_dir: Path, *, runner: Runner = run) -> bytes:
     """``host.bu`` → Ignition, with Butane in a container (``--strict``: a warning fails)."""
     r = runner(
-        ["docker", "run", "--rm", "-v", f"{gen_dir.resolve()}:/work:ro", "-w", "/work",
+        # label=disable: on an SELinux workstation (Fedora, Podman's docker) a plain mount of
+        # the user's files is unreadable in the container; relabelling them would be worse.
+        ["docker", "run", "--rm", "--security-opt", "label=disable",
+         "-v", f"{gen_dir.resolve()}:/work:ro", "-w", "/work",
          BUTANE_IMAGE, "--strict", "--files-dir", ".", "host.bu"],
     )  # fmt: skip
     if r.returncode != 0:
@@ -771,12 +913,14 @@ def compile_ignition(gen_dir: Path, *, runner: Runner = run) -> bytes:
 
 
 def private_registries(c: Committed) -> list[str]:
-    """Registries the account's images come from that aren't Docker Hub (which needs no login
-    for public images)."""
+    """Registries the account's images come from that need a login: not Docker Hub (public
+    images need none), and not a plain-HTTP test registry the shared server's host.yaml lists
+    under ``insecure_registries`` (it has no logins)."""
+    open_registries = set(c.manifest.get("insecure_registries") or ())
     regs = set()
     for image in (c.manifest.get("images") or {}).values():
         first = image.split("/", 1)[0]
-        if "." in first and first != "docker.io":
+        if "." in first and first != "docker.io" and first not in open_registries:
             regs.add(first)
     return sorted(regs)
 

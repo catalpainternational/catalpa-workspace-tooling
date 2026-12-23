@@ -1,0 +1,80 @@
+# Several envs on one server
+
+Several envs, of one project or of several, can share one Fedora CoreOS server. Each env runs
+in a Linux account of its own, and one shared edge ends TLS for every name on the server.
+
+This page describes what dk does today. How accounts are to be divided from here on is
+decided but not built; that is [below](#decided-not-built-yet).
+
+How to use it: [SHARED_HOST.md](SHARED_HOST.md). Proof on a VM: [examples/shared-host/EVIDENCE.md](examples/shared-host/EVIDENCE.md).
+
+## The design
+
+- **One account per env.** An account has its own uid, range of subordinate IDs, quadlet
+  folder, systemd, Podman secrets, images and data folder. Two accounts can install units with
+  the same file names at different versions and never see each other's. One account with two
+  app folders isn't safe: Quadlet silently runs one of two same-named templates (measured, and
+  documented upstream).
+- **A server is described by its own folder,** `host.yaml` in a folder of its own: a project's
+  `docker/hosts/<host>/`, or a hosts repo several projects check out beside them. An env says
+  which server it is on with `host: <path to that folder>` in its info.yaml. `dk host <folder>
+  render|check|ignition` needs no project.
+- **Every account exists from the server's first boot, and only then.** No dk command adds an
+  account to a running server, and none is planned. A new env, or one taken away, means a new
+  server. This is Fedora CoreOS's own model: Ignition runs once. Under the decided model a new
+  non-prod copy needs no new account (below).
+- **Slots, not numbers.** host.yaml gives each account a slot (1-30), never reused. The slot
+  fixes the uid (1000 + slot), the subordinate IDs, and ten loopback ports (20000 + 10 × slot
+  on).
+- **The shared edge** (account `edge`) takes 80 and 443 by socket activation and sends each
+  name to its account's first loopback port. An env's own proxy listens there in plain HTTP and
+  trusts the edge's `X-Forwarded-For`; the visitor's address survives both hops.
+- **Accounts can't reach each other's slot ports.** A container given the host's loopback
+  (pasta's `--map-host-loopback`) could otherwise reach every account's. A firewall rule lets
+  an account's ten ports take connections only from the account itself and the edge, on every
+  loopback address (127.0.0.0/8 and ::1). It doesn't cover any other port, nor the server's
+  outside address: dk's own listeners use a slot port on 127.0.0.1, but a project's unit that
+  binds something else is reachable. The rule tells accounts apart by the uid that owns the
+  connecting socket, which is the account's own for pasta and for an edge image that runs as
+  root in its container. An `edge.image` that runs as another user connects as one of the
+  account's subordinate IDs, and the firewall refuses it.
+- **Images come from a registry.** That is all dk does today; building on the server is decided
+  but not built (below).
+
+Names: `core` is the admin account and runs no app; host.yaml names the others,
+`deploy` by habit when there is one.
+
+## Decided, not built yet
+
+Until these land, the design above is what dk does.
+
+- **One account per project and trust level,** not one per env. A project's production keeps
+  its own. All of a project's non-prod copies (staging, a release candidate, a developer's
+  copy) share one non-prod account as named copies, the way containerwharf runs Partisipa
+  staging today. Inside that account copies share a uid, so the firewall can't keep one copy
+  from another's database: separation is between accounts only.
+- **Every account is made once, at provisioning.** Whatever Ignition can set up stays there:
+  accounts, firewall, edge routes, per-account settings. There is no add-account command.
+- **A wildcard name per non-prod account,** so a new copy needs no new route. The edge gets its
+  certificates on demand, after a check that the copy exists. To keep Let's Encrypt from
+  issuing the same certificates again and again, the edge's certificates move to the data disk
+  so a rebuilt server can reuse them (inferred, not yet tried), and test servers use internal
+  TLS. A central certificate store is for later.
+- **One SSH certificate login per account,** in place of today's one key list for every
+  account, so staging's deploy login can't log in as production. `core` keeps an emergency key.
+- **Backups per account:** each database is backed up by the account that owns it.
+- **Images are built on the server or pulled from GHCR,** chosen per env.
+
+## Not built yet
+
+- `dk host <folder> create|destroy` on DigitalOcean: the server is made from the Ignition `dk
+  host <folder> ignition` writes, by hand or by a later change.
+- Backups and monitoring on a shared server: backups per account are decided; one Zabbix agent
+  needs a way into each account.
+- Several names per account work (host.yaml `names:` is a list), so a `metabase.<name>` or
+  `www.<name>` goes to the same account as the site's own name.
+- An env with several accounts, for a site that keeps two versions side by side and switches
+  between them. host.yaml keeps the `role` key for it.
+- Every account takes the same `ssh_authorized_keys`, so whoever holds dk's key can log in to
+  any env's account. The loopback firewall separates containers, not people. A certificate
+  login per account is decided.
