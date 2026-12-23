@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: The tag name is valid
@@ -80,16 +80,16 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'db-image-v0.0.0' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: rel
         run: |
           echo "release=${RELEASE_TAG#db-image-v}" >> "$GITHUB_OUTPUT"
           . images/db/bases.env
           var="BASE_DIGEST_${{ matrix.pg }}"
           echo "base=${!var}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Build (OCI archive with SBOM and provenance, native ${{ matrix.arch }})
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: images/db
           platforms: linux/${{ matrix.arch }}
@@ -151,7 +151,7 @@ jobs:
           mkdir -p "$d"
           mv "${{ runner.temp }}/image.tar" "$d/image.tar"
           cp "${{ runner.temp }}/facts.env" "$d/facts.env"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: db-image-${{ matrix.pg }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/db-image-${{ matrix.pg }}-${{ matrix.arch }}
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash images/db/tests/test-release-tags.sh
 
   rehearse:
@@ -184,12 +184,12 @@ jobs:
         ports:
           - 5000:5000
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: db-image-${{ matrix.pg }}-*
           path: ${{ runner.temp }}/artifacts
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
       - name: Rehearse the publish (real publish-image.sh, local registry; partial failure, re-run, older release, tampered image, registry error)
         env:
@@ -220,7 +220,7 @@ jobs:
       matrix:
         pg: ['17', '18']
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: The tag is on main (again, in case the first job was bypassed)
@@ -229,13 +229,13 @@ jobs:
         run: |
           git fetch --quiet origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main"; exit 1; }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: db-image-${{ matrix.pg }}-*
           path: ${{ runner.temp }}/artifacts
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq skopeo jq
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
