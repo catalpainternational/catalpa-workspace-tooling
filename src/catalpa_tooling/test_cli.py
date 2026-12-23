@@ -170,10 +170,26 @@ def _run_functional(args: object) -> int:
     )
 
 
+# The local-stack test commands read volume names and logging defaults but run no host op, so a
+# project without `ops:` gets its defaults for them (#327). `backend`, `frontend`, `workspace` and
+# `compliance` never read `ops`; they are left as they were.
+_LOCAL_STACK_TEST_COMMANDS = frozenset({"ci", "guest", "functional", "smoke"})
+
+
 def _test_main() -> None:
     parser = build_test_parser(config=_config())
     activate(parser)
     args = parse_test_args(parser)
+    if args.command in _LOCAL_STACK_TEST_COMMANDS:
+        from catalpa_tooling.config import local_ops_defaults
+
+        with local_ops_defaults():
+            _dispatch_test_command(args)
+        return
+    _dispatch_test_command(args)
+
+
+def _dispatch_test_command(args) -> None:
     extra = list(getattr(args, "pytest_args", None) or [])
 
     if args.command == "backend":

@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import yaml
+
 from catalpa_tooling.compose import _compose
 from catalpa_tooling.config import ProjectConfig, load_project_config
 from catalpa_tooling.local_proxy import (
@@ -55,6 +57,7 @@ from catalpa_tooling.post_db_restore import (
 )
 from catalpa_tooling.restic_files import resolve_env_with_compose_project
 from catalpa_tooling.run_cmd import run as run_cmd
+from catalpa_tooling.site_origin import hostnames_from_origins
 from catalpa_tooling.worktree_overlay import (
     DEFAULT_BASE_ENV,
     WORKTREE_MARKER_NAME,
@@ -1015,6 +1018,16 @@ def list_worktree_overlays(main_root: Path) -> list[tuple[Path, WorktreeOverlay 
     return out
 
 
+def _base_env_info(config: ProjectConfig, base_env: str) -> dict | None:
+    """The base env's ``info.yaml`` (for its origin list), or None when unreadable."""
+    path = config.deploy_envs_dir / (base_env or "dev") / "info.yaml"
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def worktree_create(
     config: ProjectConfig,
     *,
@@ -1072,6 +1085,23 @@ def worktree_create(
             )
             return 1
 
+    base_info = _base_env_info(config, base_env)
+    if base_info is None:
+        print(
+            f"dk worktree create: base env {base_env!r} has no readable "
+            f"{config.deploy_envs_dir / (base_env or 'dev') / 'info.yaml'}; "
+            f"pass --base-env with one of the project's local envs.",
+            file=sys.stderr,
+        )
+        return 1
+    if str(base_info.get("docker_host") or "").strip().lower().startswith("ssh://"):
+        print(
+            f"dk worktree create: base env {base_env!r} deploys to a remote Docker host "
+            f"({base_info.get('docker_host')}); worktrees isolate local envs only.",
+            file=sys.stderr,
+        )
+        return 1
+
     # Collision on compose project / site_origin
     try:
         candidate = build_worktree_overlay(
@@ -1080,6 +1110,7 @@ def worktree_create(
             base_env=base_env,
             parent_repo_root=main_root,
             branch=branch,
+            base_info=base_info,
         )
     except WorktreeOverlayError as exc:
         print(f"dk worktree create: {exc}", file=sys.stderr)
@@ -1095,10 +1126,11 @@ def worktree_create(
                 file=sys.stderr,
             )
             return 1
-        if existing.site_origin == candidate.site_origin:
+        taken = set(hostnames_from_origins(list(existing.all_site_origins)))
+        clash = [o for o in candidate.all_site_origins if hostnames_from_origins([o])[0] in taken]
+        if clash:
             print(
-                f"dk worktree create: site_origin {candidate.site_origin!r} "
-                f"already used at {path}",
+                f"dk worktree create: site_origin {clash[0]!r} already used at {path}",
                 file=sys.stderr,
             )
             return 1
@@ -1170,6 +1202,7 @@ def worktree_create(
         branch=branch_name,
         base_ref=base_ref,
         base_commit=base_commit,
+        base_info=_base_env_info(config, base_env),
     )
     if dry_run:
         print(f"dry-run: write {dest / WORKTREE_MARKER_NAME}", file=sys.stderr)

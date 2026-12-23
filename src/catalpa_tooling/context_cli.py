@@ -76,7 +76,7 @@ def _load_info(config: ProjectConfig, env_name: str) -> dict[str, Any]:
 
 
 def _env_origins(info: dict[str, Any], config: ProjectConfig, env_name: str) -> list[str]:
-    """App origins plus ``DJANGO_EXTRA_ORIGINS`` hosts from ``info.env``, deduped by host."""
+    """App origins plus ``DK_PROXY_EXTRA_HOSTS`` / ``DJANGO_EXTRA_ORIGINS`` hosts pinned in ``info.env``, deduped by host."""
     origins = resolve_site_origins_for_env(info, config, env_name)
     seen = set(hostnames_from_origins(origins))
     env_block = info.get("env")

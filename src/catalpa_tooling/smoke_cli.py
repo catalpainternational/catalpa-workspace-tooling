@@ -44,7 +44,7 @@ from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.site_origin import primary_site_origin_from_info
 from catalpa_tooling.stale_stack import write_label_override
 
-# Compose service that holds frontend deps (bero ``compose.dev.yaml`` ``node``).
+# Compose service that holds frontend deps (the ``node`` service in ``compose.dev.yaml``).
 _DEFAULT_NODE_SERVICE = "node"
 
 
@@ -473,8 +473,9 @@ def _resolve_db_owner(
     """Resolve the app DB role for ``CREATE DATABASE … OWNER``.
 
     ``DJANGO_DB_USER`` usually lives in compose ``env_file`` / container env, not in
-    ``info.yaml`` / credentials ``env_add``. Falling back to ``project.name`` (e.g.
-    ``catalpa_bero``) creates a non-existent role — probe the stack instead.
+    ``info.yaml`` / credentials ``env_add``. Falling back to ``project.name`` creates a
+    non-existent role whenever the DB user differs from the project slug — probe the
+    stack instead.
     """
     owner = _lookup_db_user(env_add, config)
     if owner:
@@ -845,9 +846,9 @@ def _run_one_frontend_build(
     the compose file (image already has ``node_modules``). Fall back to a host
     package-manager run for native setups without a node service.
 
-    Bero's webpack uses ``transpileOnly`` + ForkTsChecker; a bare ``webpack --mode=production``
-    can exit 0 despite TypeScript errors. Prefer an explicit ``type-check`` script
-    (``tsc --noEmit``), then ``build`` (which may also chain type-check).
+    A webpack build using ``transpileOnly`` + ForkTsChecker can exit 0 despite TypeScript
+    errors. Prefer an explicit ``type-check`` script (``tsc --noEmit``), then ``build``
+    (which may also chain type-check).
     """
     from catalpa_tooling.native_cli import _run_pkg_script
 
@@ -957,6 +958,10 @@ def _run_frontend_build(
     Stops at the first frontend that fails: a red gate halts the caller anyway,
     and the failure the reader needs is the first one.
     """
+    if not config.has_frontend:
+        from catalpa_tooling.config import _missing_frontend
+
+        raise _missing_frontend()
     frontend_dirs = config.frontend_dirs
     multiple = len(frontend_dirs) > 1
     for index, frontend_dir in enumerate(frontend_dirs):
@@ -983,24 +988,35 @@ def _refuse_worktree_env_mismatch(
 ) -> int:
     """Return 2 (with a message) when a worktree's overlay cannot apply to ``env_name``.
 
-    The overlay remaps only its ``base_env`` (normally ``dev``). Any other env run from a
+    The overlay remaps only its ``base_env`` (normally ``dev``). Any other local env run from a
     worktree would build the worktree's code into the **main** checkout's stack for that env,
-    so refuse rather than touch it (``full`` in a worktree is #105).
+    so refuse rather than touch it. ``dk <env> ...`` refuses the same way (``env_handlers``).
     """
-    from catalpa_tooling.worktree_overlay import WorktreeOverlayError, load_worktree_overlay
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
 
     try:
         overlay = load_worktree_overlay(config.repo_root)
     except WorktreeOverlayError:
         # Reported (and failed on) by the deploy-context load that follows.
         return 0
-    if overlay is None or env_name.strip() == overlay.base_env:
+    if overlay is None:
         return 0
+    try:
+        env_name = config.resolve_deploy_env_name(env_name) if config.has_deploy_paths else env_name
+    except Exception:  # an unknown env is reported by the deploy-context load that follows
+        pass
+    # Remote envs are refused here too: `tests` would build worktree code into a CI stack aimed
+    # at the remote host.
+    if not worktree_env_mismatch(overlay, env_name, None, include_remote=True):
+        return 0
+    what = f"--env {env_name}"
     print(
-        f"tests {log_prefix}: worktree {overlay.slug!r} isolates only its {overlay.base_env!r} "
-        f"stack; --env {env_name} would run this worktree's code against the main checkout's "
-        f"{env_name!r} stack. Use --env {overlay.base_env} here, or run --env {env_name} from "
-        f"the main checkout ({overlay.parent_repo_root or '..'}). See issue #105.",
+        f"tests {log_prefix}: {worktree_env_mismatch_message(overlay, env_name, what=what)}",
         file=sys.stderr,
     )
     return 2
@@ -1020,8 +1036,8 @@ def run_smoke(
     """Run CI gate or Playwright checks. Returns process exit code.
 
     CI gate (default): lean ``db`` + web up, empty-DB migrate on ephemeral
-    ``{dbname}_smoke_empty``, ``makemigrations --check``, frontend type-check/build.
-    No local_proxy, HTTP wait, or Playwright.
+    ``{dbname}_smoke_empty``, ``makemigrations --check``, frontend type-check/build (skipped, with one stderr line, when
+    ``paths.frontend`` is not set). No local_proxy, HTTP wait, or Playwright.
 
     Guest (``guest=True``): full stack + proxy; wait for HTTP; guest pytest.
 
@@ -1108,7 +1124,14 @@ def run_smoke(
             print(f"{p}: makemigrations --check failed", file=sys.stderr)
             return 1
 
-        if _run_frontend_build(config, compose_file=compose_file, env_add=env_add) != 0:
+        if not config.has_frontend:
+            # A backend-only project has no frontend to type-check or build (#327); `tests guest`
+            # and `tests functional` still refuse, since Playwright needs one.
+            print(
+                f"{p}: frontend type-check/build skipped: `paths.frontend` is not set in tooling.yaml",
+                file=sys.stderr,
+            )
+        elif _run_frontend_build(config, compose_file=compose_file, env_add=env_add) != 0:
             print(f"{p}: frontend production build failed", file=sys.stderr)
             return 1
 

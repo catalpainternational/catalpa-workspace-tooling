@@ -31,7 +31,7 @@ def cmd_proxy(ns: argparse.Namespace) -> int:
         return rc
 
     if sub == "up":
-        return ensure_proxy_running(dry_run=dry_run)
+        return ensure_proxy_running(dry_run=dry_run, note_mismatch=True)
 
     if sub == "down":
         return stop_proxy(dry_run=dry_run)

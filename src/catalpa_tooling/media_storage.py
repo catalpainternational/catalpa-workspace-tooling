@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from catalpa_tooling.config import ProjectConfig
+from catalpa_tooling.config import ProjectConfig, ops_or_default
 from catalpa_tooling.restic_files import (
     _default_compose_project,
     _docker_host_targets_local_engine,
@@ -50,7 +50,7 @@ class MediaStorageError(ValueError):
 
 
 def _data_volume_key(config: ProjectConfig | None) -> str:
-    return ((config.ops.restic.data_volume if config else None) or "django_media").strip()
+    return ((ops_or_default(config).restic.data_volume if config else None) or "django_media").strip()
 
 
 def _parse_volume_entry(entry: object) -> tuple[str, str, str] | None:

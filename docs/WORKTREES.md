@@ -49,7 +49,7 @@ uv run dk worktree seed onboarding -y
 | `.catalpa-worktree.yaml` | Gitignored overlay at the worktree root |
 | `AGENTS.local.md` | Gitignored agent context (written on create; refreshed on `up` / `context`) |
 
-`create` appends `.worktrees/`, `.catalpa-worktree.yaml`, and `AGENTS.local.md` to the repo `.gitignore` when missing — commit that change once per consumer. When `.gitmodules` is present, **`create` initializes each submodule shallowly (`--depth 1`)**, preferring **`--reference` from the matching path in the main checkout** (e.g. `bero/` already present locally — fast / offline). If that path is missing, it falls back to a remote fetch. Use `--full-submodules` for a full history clone, or `--no-submodules` to skip.
+`create` appends `.worktrees/`, `.catalpa-worktree.yaml`, and `AGENTS.local.md` to the repo `.gitignore` when missing — commit that change once per consumer. When `.gitmodules` is present, **`create` initializes each submodule shallowly (`--depth 1`)**, preferring **`--reference` from the matching path in the main checkout** (already present locally — fast / offline). If that path is missing, it falls back to a remote fetch. Use `--full-submodules` for a full history clone, or `--no-submodules` to skip.
 
 Slug sanitization: hyphens become underscores in the directory and compose project (`my-feature` → `my_feature`).
 
@@ -58,7 +58,7 @@ Slug sanitization: hyphens become underscores in the directory and compose proje
 When `.catalpa-worktree.yaml` is present and you run `dk <base_env>` (default `base_env: dev`):
 
 - Remaps `COMPOSE_PROJECT_NAME` → `{compose_project_default}_dev_{slug}`
-- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`
+- Remaps `site_origin` → `https://{project}-dev-{slug}.{site_origin_base}`. An env with several `site_origin` entries gets one worktree origin per entry: `-{slug}` goes after the first label (`getbero-site-dev.X` → `getbero-site-dev-{slug}.X`). `CADDY_SITE_ADDRESS`, `DOMAIN`, `DJANGO_EXTRA_CSRF_ORIGINS` / `DJANGO_EXTRA_ALLOWED_HOSTS` (and their `BERO_*` twins), `DK_PROXY_EXTRA_HOSTS`, the proxy routes and `dk context` carry all of them; `admin.`/`stats.` role hosts hang off the first only. A project that maps hostnames to its own records (Wagtail `Site`s) must do that mapping itself (#133)
 
 `create` cuts a new branch from **`origin/<base branch>`, fetched first**. `--base-branch`
 defaults to the main checkout's current branch. A local branch's configured upstream is used
@@ -83,9 +83,29 @@ already exists, or for worktrees created before this was added. `base_ref` is om
 - Rewrites role / Caddy origins (`admin.*`, `stats.*`, etc.) from the new primary
 - **Does not** remap remote envs (`docker_host: ssh://…`)
 
-**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it (#105). Like the rest of the overlay, only the first origin is served (#133).
+### Other local envs in a worktree
 
-`dk full`, `staging`, `prod` are unchanged. Media is seeded between the two stacks' **media storages** — the named volume a Docker project serves from, or its host bind — so the copy reaches the stack rather than a host directory the stack never mounts.
+A worktree isolates **one** env, its `base_env` (default `dev`). `dk --worktree <slug> <env> ...` for any other
+*local* env would act on the main checkout's stack for that env, so `dk` refuses it (exit 2) instead of sharing:
+a bare `dk <env>`, `start`/`stop`/`restart`/`exec`, `wipe`, `manage`, `restore`/`db`/`bkp_db`/`files`/`bkp_files`,
+`pull_media`, `ensure_volumes`, `storage`, `docker`, `trust-caddy-cert`, `dk transfer` to or from that env, and every
+`compose` subcommand except `config`, `ps` and `logs`. That includes `--dry-run` of them. `dk <env> ps`, `logs` and
+`compose config|ps|logs` still run, with a one-line stderr note that they run against the main checkout's stack, and
+`info` runs as usual (no note). Commands that act on hosts or files rather than the local stack (`host`, `zabbix`,
+`dc-backup`, `secrets`, `render`, `check`, `diff`, `apply`, `fcos`) are not covered. Remote envs
+(`docker_host: ssh://...`) are untouched, except that `tests --env <env>` refuses any env but the base env.
+
+For a separate compose project for `full`, make a worktree whose base env is `full`:
+`dk worktree create <name> --base-env full` (its own branch; one base env per worktree, so `dev` and `full`
+need two worktrees). Read from the code, not run: the project is `{compose_project_default}_full_{slug}`, with its own
+origins; `create` seeds it from the main checkout's `full` stack by default (and may start and stop main's `full` db
+to dump it), and `remove` tears down that project. Not checked: a fixed published host port, or a production-like
+`full` behind the localdev proxy. `create` refuses a `--base-env` with no `info.yaml` or with an `ssh://`
+`docker_host`.
+
+**Tests:** `uv run tests ci`, `tests guest` and `tests functional` run inside a worktree with the same overlay, so the pre-PR gate checks the worktree's code in its own compose project and `guest`/`functional` drive its origin. Run them with the base env (the default); `--env full` from a worktree is refused because the overlay can't remap it. See [other envs](#other-local-envs-in-a-worktree).
+
+Other envs: see [other local envs](#other-local-envs-in-a-worktree). Media is seeded between the two stacks' **media storages** — the named volume a Docker project serves from, or its host bind — so the copy reaches the stack rather than a host directory the stack never mounts.
 
 **Proxy:** `dk worktree up` ensures the shared reverse proxy and registers remapped routes on compose `up`. Main and worktree stacks get distinct hostnames and upstreams. Each `up` adds or replaces only its own routes, by route id, so several worktrees can be brought up at the same time. Afterwards it reads the routes back, and fails if its own route is missing (since #110).
 

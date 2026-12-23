@@ -31,6 +31,11 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 source = "vcs"
 
+[tool.hatch.version.raw-options]
+# Only the package's own v<N> tags set the version. Without this, setuptools_scm's default regex also accepts a
+# prefixed tag such as db-image-v1.0.0 (the db image release, docs/RELEASING.md) as version 1.0.0.
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/catalpa_tooling"]
 

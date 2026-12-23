@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Final, Literal
 
 from catalpa_tooling.cli_confirm import confirm_by_typing_env_name
-from catalpa_tooling.config import DEFAULT_RESTIC_DATA_VOLUME, ProjectConfig, ProjectConfigError
+from catalpa_tooling.config import (
+    DEFAULT_RESTIC_DATA_VOLUME,
+    ProjectConfig,
+    ProjectConfigError,
+    ops_or_default,
+)
 from catalpa_tooling.docker_selinux import selinux_label_disable_args
 from catalpa_tooling.run_cmd import run as run_cmd
 
@@ -68,7 +73,7 @@ RESTIC_FILES_EXTRA_VOLUMES_KEY: Final[str] = "RESTIC_FILES_EXTRA_VOLUMES"
 def restic_data_volume_key(config: ProjectConfig | None) -> str:
     """Compose volume key from ``ops.restic.data_volume`` (default ``django_media``)."""
     if config is not None:
-        return config.ops.restic.data_volume
+        return ops_or_default(config).restic.data_volume
     return DEFAULT_RESTIC_DATA_VOLUME
 
 
@@ -82,8 +87,8 @@ def restic_backup_mount_path(*, config: ProjectConfig | None = None) -> str:
     Defaults to ``/backup/<ops.restic.data_volume>``; override with ``ops.restic.backup_path``
     when existing snapshots use a different prefix (legacy host mounts).
     """
-    if config is not None and config.ops.restic.backup_path:
-        return config.ops.restic.backup_path
+    if config is not None and ops_or_default(config).restic.backup_path:
+        return ops_or_default(config).restic.backup_path
     return f"/backup/{_restic_data_volume_key(config)}"
 
 def _default_compose_project(config: ProjectConfig | None) -> str:
@@ -150,7 +155,7 @@ def restic_backup_targets(
             restic_backup_mount_path(config=config),
         )
     ]
-    extras = config.ops.restic.extra_volumes if config is not None else ()
+    extras = ops_or_default(config).restic.extra_volumes if config is not None else ()
     targets.extend((key, f"{project}_{key}", f"/backup/{key}") for key in extras)
     return targets
 

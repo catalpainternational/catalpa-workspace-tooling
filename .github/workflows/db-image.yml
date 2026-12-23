@@ -1,0 +1,50 @@
+name: DB image
+
+# Tests the catalpa db image (images/db, #391). Runs only when the image's files, its tests or this workflow
+# change; it is deliberately not a required check (a path-filtered required check would block unrelated PRs).
+# No publishing, no secrets, no schedule. The tests read nothing outside images/db.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'images/db/**'
+      - '!images/db/**/*.md'
+      - '.github/workflows/db-image.yml'
+  pull_request:
+    paths:
+      - 'images/db/**'
+      - '!images/db/**/*.md'
+      - '.github/workflows/db-image.yml'
+  workflow_dispatch:
+  workflow_call: # the publish workflow runs these tests first (db-image-publish.yml)
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: image PG${{ matrix.pg }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pg: '17', arch: amd64, runner: ubuntu-latest }
+          - { pg: '18', arch: amd64, runner: ubuntu-latest }
+          - { pg: '17', arch: arm64, runner: ubuntu-24.04-arm }
+          - { pg: '18', arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the image (native ${{ matrix.arch }}, no emulation)
+        run: PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-image.sh
+      - name: Test the init library (native ${{ matrix.arch }})
+        run: PG_MAJOR=${{ matrix.pg }} bash images/db/tests/test-init-lib.sh
+
+  leak-check:
+    name: leak check (known-leaky base must fail case 9 only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash images/db/tests/leak-check.sh

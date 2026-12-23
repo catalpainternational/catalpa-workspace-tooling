@@ -10,7 +10,7 @@ Project-health and Playwright checks for Django + Docker Compose stacks. Tooling
 
 | Command | Role |
 |---------|------|
-| `uv run tests ci` | CI gate: lean **db-only** up, **empty migrate** (ephemeral DB via `compose run`), makemigrations check, frontend type-check/build. **No Playwright.** |
+| `uv run tests ci` | CI gate: lean **db-only** up, **empty migrate** (ephemeral DB via `compose run`), makemigrations check, frontend type-check/build (skipped when `paths.frontend` is not set). **No Playwright.** |
 | `uv run tests guest` | Guest Playwright against a **full** stack + local_proxy (skips CI gate) |
 | `uv run tests functional` | Skip gate; Playwright against an **existing** DB / running stack (`-m elearning` by default) |
 | `uv run tests functional headed` | Same, visible browser with default slow-mo (250 ms) |
@@ -36,7 +36,7 @@ Ordered pipeline (implemented in `smoke_cli.run_smoke`):
 3. Wait for Postgres (`pg_isready`)
 4. **Empty migrate** on ephemeral `{dbname}_smoke_empty` via `docker compose run --rm --no-deps <web> ./manage.py …` (sets `DJANGO_DB` / `POSTGRES_DB`), then `manage check`, then drop — **never touches the primary DB**. Consumers must use `DJANGO_DB` for `DATABASES['default']['NAME']` (not `DJANGO_DB_NAME`).
 5. `makemigrations --check --dry-run` (same `compose run --no-deps`)
-6. **Frontend type-check + production build, once per `paths.frontend` entry** — prefer `docker compose run --no-deps node pnpm run …` when a `node` service exists (image `node_modules`); otherwise host package manager. The `node` service builds the **primary** frontend only (its service name is fixed and wired to one directory), so any further frontend runs on the host. Package manager is resolved per directory. Stops at the first frontend that fails.
+6. **Frontend type-check + production build, once per `paths.frontend` entry** — prefer `docker compose run --no-deps node pnpm run …` when a `node` service exists (image `node_modules`); otherwise host package manager. The `node` service builds the **primary** frontend only (its service name is fixed and wired to one directory), so any further frontend runs on the host. Package manager is resolved per directory. Stops at the first frontend that fails. A project with no `paths.frontend` skips this step with one stderr line (`frontend type-check/build skipped: ...`), and the gate's exit code comes from the steps before it; `tests guest` and `tests functional` still require `paths.frontend`.
 
 ### Guest (`tests guest`)
 
@@ -62,7 +62,7 @@ flowchart TD
 
 ## Port allocation
 
-Dev tests use `site_origin` from `docker/envs/dev/info.yaml` (port **901N**). See **`bero/docs/PORTS.md`**.
+Dev tests use `site_origin` from `docker/envs/dev/info.yaml` (port **901N**). Projects that document their own allocation keep it in `{paths.frontend}/docs/PORTS.md`.
 
 ## Project prerequisites
 
@@ -78,16 +78,16 @@ Dev tests use `site_origin` from `docker/envs/dev/info.yaml` (port **901N**). Se
 
 | Requirement | Where | Notes |
 |-------------|-------|-------|
-| `stack.healthcheck` | `tooling.yaml` | URL when app is healthy (bero: `/cms/`) |
+| `stack.healthcheck` | `tooling.yaml` | URL when app is healthy (e.g. `/cms/` for a Wagtail stack) |
 | `site_origin` | `docker/envs/dev/info.yaml` | HTTP probe + `SMOKE_FE_URL` |
-| `{paths.frontend}/smoke/` | e.g. `bero/smoke/` | First `paths.frontend` entry. Missing directory → failure |
+| `{paths.frontend}/smoke/` | e.g. `<frontend>/smoke/` | First `paths.frontend` entry. Missing directory → failure |
 | `[dependency-groups].smoke` | consumer `pyproject.toml` | `pytest`, `pytest-playwright` |
 | Playwright browser (one-time) | host | `uv run playwright install chromium` |
 
 ### Recommended
 
 - `[tool.uv] default-groups` includes `"smoke"` when you run Playwright locally
-- Root `pytest.ini`: `testpaths = bero/smoke`
+- Root `pytest.ini`: `testpaths = <frontend>/smoke`
 
 ## Consumer `pyproject.toml`
 
@@ -109,14 +109,14 @@ uv run playwright install chromium   # only needed for guest / functional
 
 ### GitHub Actions (tooling only — CI gate)
 
-Host does not need the Django/bero workspace package, Playwright, or a host Node install when compose provides `node`:
+Host does not need the Django workspace package, Playwright, or a host Node install when compose provides `node`:
 
 ```bash
 uv sync --frozen --only-group tooling
 uv run --no-sync tests ci
 ```
 
-Use ``--no-sync`` so ``uv run`` does not pull workspace ``bero`` / default groups (Django, Playwright, …) onto the runner. Same empty-migrate semantics as local. Primary DB migrate stays on `dk <env> manage migrate` when you need it.
+Use ``--no-sync`` so ``uv run`` does not pull workspace members / default groups (Django, Playwright, …) onto the runner. Same empty-migrate semantics as local. Primary DB migrate stays on `dk <env> manage migrate` when you need it.
 
 Host `uv`/pnpm installs do **not** populate Docker BuildKit cache mounts (`/root/.cache/uv`, pnpm store); those stay inside image builds.
 
@@ -126,7 +126,7 @@ Location: `{repo_root}/{paths.frontend}/smoke/` — the first `paths.frontend` e
 
 Extra pytest args: `uv run tests guest -- -k pwa -vv`
 
-## Bero consumer fast path
+## Consumer fast path
 
 ```bash
 uv run tests ci
@@ -135,7 +135,7 @@ uv run tests functional --no-up
 uv run tests functional headed --no-up
 ```
 
-See [bero/README_TESTING.md](https://github.com/catalpainternational/bero/blob/dev-7.4/README_TESTING.md).
+See the platform submodule's own `README_TESTING.md` for project-specific suites.
 
 ## Flags
 
@@ -160,5 +160,5 @@ See [bero/README_TESTING.md](https://github.com/catalpainternational/bero/blob/d
 | Document | Contents |
 |----------|----------|
 | [README.md](../README.md) | Install and command overview |
-| bero `README_TESTING.md` | Bero usage, elearning / functional tests |
-| bero `docs/cursor-rules/bero-deps.mdc` | Where smoke deps must live |
+| Platform submodule `README_TESTING.md` | Project-specific elearning / functional tests |
+| Platform submodule dependency cursor rule | Where smoke deps must live |

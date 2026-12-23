@@ -46,6 +46,7 @@ from catalpa_tooling.remote_deploy import (
     resolve_deploy_env_name,
 )
 from catalpa_tooling.stale_stack import (
+    READ_ONLY_COMPOSE_VERBS,
     compose_args_after_stale_check,
     ensure_stack_matches_checkout,
     pre_up_build_is_redundant,
@@ -420,8 +421,106 @@ def _run_compose_path(
     return 0
 
 
+# Env commands that run the local stack and no host op: a project without `ops:` gets its
+# defaults for them (#327). `None` is a bare `dk <env>` and its implicit compose verbs. An
+# allow-list, so a new host op never silently inherits the defaults; backup, restore, transfer,
+# systemd and zabbix commands keep raising on a missing `ops:`. Left out: `storage` (attaches and
+# mounts DigitalOcean volumes, a host op), `pull_media`, `wipe`, and `docker`, which no traced
+# local-stack path needs (it also reaches the logging reader on env-context load).
+_LOCAL_STACK_ENV_COMMANDS = frozenset(
+    {None, "compose", "manage", "ensure_volumes", "trust-caddy-cert"}
+)
+
+
 def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     """Run docker compose (or backups) for docker/envs/<env>/info.yaml and credentials."""
+    if getattr(ns, "env_command", None) in _LOCAL_STACK_ENV_COMMANDS:
+        from catalpa_tooling.config import local_ops_defaults
+
+        with local_ops_defaults():
+            return _handle_env_command(ns, config)
+    return _handle_env_command(ns, config)
+
+
+# Under `--worktree`, an env other than the overlay's base env is not isolated (#105). These
+# only read the main checkout's stack and stay allowed; everything else that acts on a stack or
+# its data is refused. A `compose` subcommand not listed here is refused too. The set is the
+# stale-stack hook's own skip set, so a verb allowed here can never trigger a rebuild or `up -d`.
+_WORKTREE_READ_ONLY_COMPOSE = READ_ONLY_COMPOSE_VERBS
+_WORKTREE_READ_ONLY_IMPLICIT = frozenset({"ps", "logs"})
+_WORKTREE_ACTING_ENV_COMMANDS = frozenset(
+    {
+        "compose",
+        "wipe",
+        "manage",
+        "restore",
+        "db",
+        "bkp_db",
+        "files",
+        "bkp_files",
+        "pull_media",
+        "ensure_volumes",
+        "storage",
+        "docker",
+        "trust-caddy-cert",
+    }
+)
+
+
+def _worktree_stack_action(ns: argparse.Namespace) -> tuple[str, bool] | None:
+    """``(description, read_only)`` for a command that touches the env's compose stack, else None.
+
+    None means the command is not about the stack (info, host, zabbix, render, ...) and is left alone.
+    """
+    env_command = getattr(ns, "env_command", None)
+    env = ns.env_name
+    if env_command is None:
+        args = list(getattr(ns, "implicit_compose_argv", None) or [])
+        if not args:
+            return f"`dk {env}` (up -d)", False
+        return f"`dk {env} {' '.join(args)}`", args[0] in _WORKTREE_READ_ONLY_IMPLICIT
+    if env_command == "compose":
+        args = list(getattr(ns, "compose_argv", None) or [])
+        typed = " ".join(args) or "up -d"
+        return f"`dk {env} compose {typed}`", bool(args) and args[0] in _WORKTREE_READ_ONLY_COMPOSE
+    if env_command in _WORKTREE_ACTING_ENV_COMMANDS:
+        return f"`dk {env} {env_command}`", False
+    return None
+
+
+def _refuse_worktree_other_env(
+    ns: argparse.Namespace, config: ProjectConfig, env_name: str, info: dict
+) -> int | None:
+    """Exit code 2 when ``--worktree`` points a stack command at an env the overlay doesn't isolate."""
+    from catalpa_tooling.worktree_overlay import (
+        WorktreeOverlayError,
+        load_worktree_overlay,
+        worktree_env_mismatch,
+        worktree_env_mismatch_message,
+    )
+
+    try:
+        overlay = load_worktree_overlay(config.repo_root)
+    except WorktreeOverlayError:
+        return None  # reported by the deploy-context load that follows
+    if overlay is None or not worktree_env_mismatch(overlay, env_name, info):
+        return None
+    action = _worktree_stack_action(ns)
+    if action is None:
+        return None
+    what, read_only = action
+    if read_only:
+        print(
+            f"worktree {overlay.slug!r}: {what} runs against the main checkout's {env_name!r} "
+            f"stack; this worktree isolates only {overlay.base_env!r}.",
+            file=sys.stderr,
+        )
+        return None
+    print(f"dk: {worktree_env_mismatch_message(overlay, env_name, what=what)}", file=sys.stderr)
+    return 2
+
+
+def _handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
     env_name = resolve_deploy_env_name(config, ns.env_name)
     repo_root = config.repo_root
     deploy_dir = config.deploy_envs_dir / env_name
@@ -434,6 +533,10 @@ def handle_env_command(ns: argparse.Namespace, config: ProjectConfig) -> int:
 
     with open(info_path, encoding="utf-8") as f:
         info = yaml.safe_load(f) or {}
+
+    refused = _refuse_worktree_other_env(ns, config, env_name, info)
+    if refused is not None:
+        return refused
 
     env_command = getattr(ns, "env_command", None)
     dry_run = bool(getattr(ns, "dry_run", False))
