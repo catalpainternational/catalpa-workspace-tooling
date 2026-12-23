@@ -1,3 +1,0 @@
-[Unit]
-Description=notes colour %i
-Wants=notes-pod@%i.service notes-migrate@%i.service notes-web@%i.service

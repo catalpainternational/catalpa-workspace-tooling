@@ -9,15 +9,11 @@ passwd:
   users:
     # Admins: passwordless sudo (FCOS default). No app runs here.
     - name: core
-    # One account per env (or per site and colour), each made only here, at first boot.
+    # One account per env, each made only here, at first boot.
     - name: deploy
       uid: 1001
-    - name: site
+    - name: partisipa
       uid: 1002
-    - name: blue
-      uid: 1003
-    - name: green
-      uid: 1004
     - name: edge
       uid: 1031
 
@@ -31,24 +27,12 @@ storage:
         name: deploy
       group:
         name: deploy
-    - path: /var/mnt/data/site
+    - path: /var/mnt/data/partisipa
       mode: 0700
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/mnt/data/blue
-      mode: 0700
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/mnt/data/green
-      mode: 0700
-      user:
-        name: green
-      group:
-        name: green
+        name: partisipa
     # deploy's quadlets: root's, readable by deploy only.
     - path: /etc/containers/systemd/users/1001
       mode: 0750
@@ -126,237 +110,83 @@ storage:
         name: deploy
       group:
         name: deploy
-    # site's quadlets: root's, readable by site only.
+    # partisipa's quadlets: root's, readable by partisipa only.
     - path: /etc/containers/systemd/users/1002
       mode: 0750
       group:
-        name: site
-    - path: /var/home/site/.config
+        name: partisipa
+    - path: /var/home/partisipa/.config
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/systemd
+        name: partisipa
+    - path: /var/home/partisipa/.config/systemd
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/systemd/user
+        name: partisipa
+    - path: /var/home/partisipa/.config/systemd/user
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/systemd/user/sockets.target.wants
+        name: partisipa
+    - path: /var/home/partisipa/.config/systemd/user/sockets.target.wants
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/systemd/user/timers.target.wants
+        name: partisipa
+    - path: /var/home/partisipa/.config/systemd/user/timers.target.wants
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/systemd/user/default.target.wants
+        name: partisipa
+    - path: /var/home/partisipa/.config/systemd/user/default.target.wants
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/environment.d
+        name: partisipa
+    - path: /var/home/partisipa/.config/environment.d
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.config/containers
+        name: partisipa
+    - path: /var/home/partisipa/.config/containers
       mode: 0700
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.local
+        name: partisipa
+    - path: /var/home/partisipa/.local
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.local/state
+        name: partisipa
+    - path: /var/home/partisipa/.local/state
       mode: 0755
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.ssh
+        name: partisipa
+    - path: /var/home/partisipa/.ssh
       mode: 0700
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    - path: /var/home/site/.ssh/authorized_keys.d
+        name: partisipa
+    - path: /var/home/partisipa/.ssh/authorized_keys.d
       mode: 0700
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    # blue's quadlets: root's, readable by blue only.
-    - path: /etc/containers/systemd/users/1003
-      mode: 0750
-      group:
-        name: blue
-    - path: /var/home/blue/.config
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/systemd
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/systemd/user
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/systemd/user/sockets.target.wants
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/systemd/user/timers.target.wants
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/systemd/user/default.target.wants
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/environment.d
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.config/containers
-      mode: 0700
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.local
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.local/state
-      mode: 0755
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.ssh
-      mode: 0700
-      user:
-        name: blue
-      group:
-        name: blue
-    - path: /var/home/blue/.ssh/authorized_keys.d
-      mode: 0700
-      user:
-        name: blue
-      group:
-        name: blue
-    # green's quadlets: root's, readable by green only.
-    - path: /etc/containers/systemd/users/1004
-      mode: 0750
-      group:
-        name: green
-    - path: /var/home/green/.config
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/systemd
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/systemd/user
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/systemd/user/sockets.target.wants
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/systemd/user/timers.target.wants
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/systemd/user/default.target.wants
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/environment.d
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.config/containers
-      mode: 0700
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.local
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.local/state
-      mode: 0755
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.ssh
-      mode: 0700
-      user:
-        name: green
-      group:
-        name: green
-    - path: /var/home/green/.ssh/authorized_keys.d
-      mode: 0700
-      user:
-        name: green
-      group:
-        name: green
+        name: partisipa
     # edge's quadlets: root's, readable by edge only.
     - path: /etc/containers/systemd/users/1031
       mode: 0750
@@ -455,26 +285,12 @@ storage:
       group:
         name: deploy
     # Docker-compatible API for dk.
-    - path: /var/home/site/.config/systemd/user/sockets.target.wants/podman.socket
+    - path: /var/home/partisipa/.config/systemd/user/sockets.target.wants/podman.socket
       target: /usr/lib/systemd/user/podman.socket
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-    # Docker-compatible API for dk.
-    - path: /var/home/blue/.config/systemd/user/sockets.target.wants/podman.socket
-      target: /usr/lib/systemd/user/podman.socket
-      user:
-        name: blue
-      group:
-        name: blue
-    # Docker-compatible API for dk.
-    - path: /var/home/green/.config/systemd/user/sockets.target.wants/podman.socket
-      target: /usr/lib/systemd/user/podman.socket
-      user:
-        name: green
-      group:
-        name: green
+        name: partisipa
     - path: /var/home/edge/.config/systemd/user/sockets.target.wants/edge.socket
       target: ../edge.socket
       user:
@@ -491,9 +307,7 @@ storage:
         inline: |
           core:524288:65536
           deploy:589824:65536
-          site:655360:65536
-          blue:720896:65536
-          green:786432:65536
+          partisipa:655360:65536
           edge:2555904:65536
     - path: /etc/subgid
       mode: 0644
@@ -502,9 +316,7 @@ storage:
         inline: |
           core:524288:65536
           deploy:589824:65536
-          site:655360:65536
-          blue:720896:65536
-          green:786432:65536
+          partisipa:655360:65536
           edge:2555904:65536
     - path: /etc/hostname
       mode: 0644
@@ -543,7 +355,7 @@ storage:
           PermitRootLogin no
           MaxAuthTries 3
           X11Forwarding no
-          AllowUsers core deploy site blue green
+          AllowUsers core deploy partisipa
     # Hardening: no LLMNR or mDNS.
     - path: /etc/systemd/resolved.conf.d/10-no-llmnr.conf
       mode: 0644
@@ -566,7 +378,7 @@ storage:
       mode: 0644
       contents:
         inline: |
-          # Loopback ports per account: only the account's own env and the edge may connect.
+          # Loopback ports per account: only the account itself and the edge may connect.
           table inet dk_loopback
           delete table inet dk_loopback
           table inet dk_loopback {
@@ -574,12 +386,8 @@ storage:
           		type filter hook output priority 0; policy accept;
           		oif "lo" ip daddr 127.0.0.0/8 tcp dport 20010-20019 meta skuid != { 1001, 1031 } counter reject with tcp reset  # deploy
           		oif "lo" ip6 daddr ::1 tcp dport 20010-20019 meta skuid != { 1001, 1031 } counter reject with tcp reset  # deploy
-          		oif "lo" ip daddr 127.0.0.0/8 tcp dport 20020-20029 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # site
-          		oif "lo" ip6 daddr ::1 tcp dport 20020-20029 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # site
-          		oif "lo" ip daddr 127.0.0.0/8 tcp dport 20030-20039 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # blue
-          		oif "lo" ip6 daddr ::1 tcp dport 20030-20039 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # blue
-          		oif "lo" ip daddr 127.0.0.0/8 tcp dport 20040-20049 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # green
-          		oif "lo" ip6 daddr ::1 tcp dport 20040-20049 meta skuid != { 1002, 1003, 1004, 1031 } counter reject with tcp reset  # green
+          		oif "lo" ip daddr 127.0.0.0/8 tcp dport 20020-20029 meta skuid != { 1002, 1031 } counter reject with tcp reset  # partisipa
+          		oif "lo" ip6 daddr ::1 tcp dport 20020-20029 meta skuid != { 1002, 1031 } counter reject with tcp reset  # partisipa
           	}
           }
     # insecure_registries: plain-HTTP test registries.
@@ -602,42 +410,18 @@ storage:
       contents:
         inline: |
           REGISTRY_AUTH_FILE=/var/home/deploy/.config/containers/auth.json
-    # site's systemd starts at boot with nobody logged in.
-    - path: /var/lib/systemd/linger/site
+    # partisipa's systemd starts at boot with nobody logged in.
+    - path: /var/lib/systemd/linger/partisipa
       mode: 0644
-    - path: /var/home/site/.config/environment.d/10-registry-auth.conf
-      mode: 0644
-      user:
-        name: site
-      group:
-        name: site
-      contents:
-        inline: |
-          REGISTRY_AUTH_FILE=/var/home/site/.config/containers/auth.json
-    # blue's systemd starts at boot with nobody logged in.
-    - path: /var/lib/systemd/linger/blue
-      mode: 0644
-    - path: /var/home/blue/.config/environment.d/10-registry-auth.conf
+    - path: /var/home/partisipa/.config/environment.d/10-registry-auth.conf
       mode: 0644
       user:
-        name: blue
+        name: partisipa
       group:
-        name: blue
+        name: partisipa
       contents:
         inline: |
-          REGISTRY_AUTH_FILE=/var/home/blue/.config/containers/auth.json
-    # green's systemd starts at boot with nobody logged in.
-    - path: /var/lib/systemd/linger/green
-      mode: 0644
-    - path: /var/home/green/.config/environment.d/10-registry-auth.conf
-      mode: 0644
-      user:
-        name: green
-      group:
-        name: green
-      contents:
-        inline: |
-          REGISTRY_AUTH_FILE=/var/home/green/.config/containers/auth.json
+          REGISTRY_AUTH_FILE=/var/home/partisipa/.config/containers/auth.json
     # edge's systemd starts at boot with nobody logged in.
     - path: /var/lib/systemd/linger/edge
       mode: 0644
@@ -661,32 +445,12 @@ storage:
         inline: |
           ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
     # ssh_authorized_keys: dk and CI, no sudo.
-    - path: /var/home/site/.ssh/authorized_keys.d/dk
+    - path: /var/home/partisipa/.ssh/authorized_keys.d/dk
       mode: 0600
       user:
-        name: site
+        name: partisipa
       group:
-        name: site
-      contents:
-        inline: |
-          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
-    # ssh_authorized_keys: dk and CI, no sudo.
-    - path: /var/home/blue/.ssh/authorized_keys.d/dk
-      mode: 0600
-      user:
-        name: blue
-      group:
-        name: blue
-      contents:
-        inline: |
-          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
-    # ssh_authorized_keys: dk and CI, no sudo.
-    - path: /var/home/green/.ssh/authorized_keys.d/dk
-      mode: 0600
-      user:
-        name: green
-      group:
-        name: green
+        name: partisipa
       contents:
         inline: |
           ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8Ao5k/cvLSXdOdbJ3YF3J8M1wKPUdp6eptUEpAv8cW spike-multienv
@@ -756,7 +520,7 @@ systemd:
       enabled: true
       contents: |
         [Unit]
-        Description=dk: each account's loopback ports for its own env only
+        Description=dk: each account's loopback ports for itself and the edge only
         Before=network-pre.target
         Wants=network-pre.target
 

@@ -18,7 +18,7 @@
       "env": "staging",
       "role": "env"
     },
-    "site": {
+    "partisipa": {
       "slot": 2,
       "uid": 1002,
       "subuid_start": 655360,
@@ -28,31 +28,7 @@
       ],
       "project": "partisipa",
       "env": "staging",
-      "role": "site"
-    },
-    "blue": {
-      "slot": 3,
-      "uid": 1003,
-      "subuid_start": 720896,
-      "ports": [
-        20030,
-        20039
-      ],
-      "project": "partisipa",
-      "env": "staging",
-      "role": "blue"
-    },
-    "green": {
-      "slot": 4,
-      "uid": 1004,
-      "subuid_start": 786432,
-      "ports": [
-        20040,
-        20049
-      ],
-      "project": "partisipa",
-      "env": "staging",
-      "role": "green"
+      "role": "env"
     }
   },
   "routes": {

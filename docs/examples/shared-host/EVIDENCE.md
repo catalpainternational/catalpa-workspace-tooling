@@ -1,16 +1,21 @@
-# Evidence: Nextgen and Partisipa on one server (VM, 28 Nov 2026)
+# Evidence: two projects on one server (VM, 28 Nov 2026)
 
 These are stand-ins, with made-up data and public or test-registry images:
 
-- **`nextgen/`**: a plain env, a compose stack (Postgres, whoami, a Caddy front), in account
-  `deploy`;
-- **`partisipa/`**: a blue/green site running the Partisipa-shaped test app
-  (`tests/fixtures/fcos/bluegreen-app`), in accounts `site`, `blue` and `green`;
-- **`shared-1/`**: the server both name in their `host:`.
+- **`nextgen/`**: a compose stack (Postgres, whoami, a Caddy front), in account `deploy`;
+- **a second project**, a Partisipa-shaped test app with its own database and front.
+
+**The second project had three accounts in this run, not one**: `site`, `blue` and `green`,
+for a way of releasing that this version of dk doesn't have. So the account names below
+aren't the ones in `shared-1/host.yaml`, and the firewall let those three reach each other.
+Its releases are left out. What is kept is what the run shows about accounts, which are still
+made the same way. The firewall and the data folders have been tightened since: the rules now
+cover every loopback address, and an account's data folder is closed to the others. The server
+in `shared-1/` as it stands has not been booted.
 
 **Where it ran:** a local QEMU VM, Fedora CoreOS 45.20260913.1.1, Podman 6.1.1, 2.5 GB. New
-servers boot stable 45.20261030.3.1 with Podman 6.1.3; the final Ignition
-hasn't been booted on stable. It was booted from `dk host shared-1 ignition` and reached as `shared-vm`. Images came from a
+servers boot stable 45.20261030.3.1 with Podman 6.1.3; that hasn't been tried. The VM was
+booted from `dk host shared-1 ignition` and reached as `shared-vm`. Images came from a
 registry on the laptop. A probe asked both sites through the shared edge every 0.2 s.
 
 Output is trimmed to the lines that matter. Everything is "(measured)".
@@ -37,18 +42,12 @@ $ sudo nft list table inet dk_loopback | grep -c reject
 AllowUsers core deploy site blue green
 ```
 
-## Both projects arrive with dk
+## An env arrives with dk
 
 ```console
 $ (nextgen) dk staging secrets push && dk staging
 dk staging: up to date.          caddy.service active, db.service active, web.service active
-$ (partisipa) dk staging secrets push
-  secret notes-staging-postgres-password: pushed        (site)
-  secret notes-staging-blue-dotenv: pushed              (blue)
-  secret notes-staging-green-dotenv: pushed             (green)
-$ (partisipa) dk staging deploy
-blue is live (the first deploy: nothing was stopped).
-nextgen: 200   partisipa: 200
+nextgen: 200
 ```
 
 ## The same unit names at different versions, in two accounts
@@ -60,68 +59,13 @@ nextgen: 200   partisipa: 200
 1004/notes-migrate@.container  eb27d89bb19c UNITS_VERSION=2
 ```
 
-## A blue/green switch while Nextgen keeps serving
-
-```console
-$ dk staging deploy                       # blue (v1) is live; green gets v2
-Stopping blue: the site is down until green answers.
-  site: bin/snapshot-db staging freeze
-  site: bin/switch-site staging green 20040
-green is live; the site was down 4 s.
-{"colour": "green", "units": "2", "notes": ["first-note"], …}
-probe: 24× p=200 blue n=200 · 1× p=503 n=200 · 12× p=200 blue n=200 · 5× p=200 green n=200
-nextgen: unchanged (its containers' start times and a hash of every file dk installed)
-```
-
-That run found a bug, since fixed. The 12 blue answers after the 503 came from a blue that
-was still stopping: `systemctl --user stop <target>` returns before the units it wants have
-stopped, and the test app's web takes 10 s to die. dk now stops the target and every unit it
-wants in one call, which waits for them.
-
-A later deploy after the fix:
-
-```console
-$ dk staging deploy
-blue is live; the site was down 18 s.          (10 s of it: the test app ignoring SIGTERM)
-probe: 52× p=200 green n=200 · 26× p=503 n=200 · 6× p=200 blue n=200
-nextgen: unchanged
-```
-
-## Rollback
-
-```console
-$ curl -X PUT …/written-on-green
-$ dk staging rollback --yes
-  site: bin/snapshot-db staging restore …/snapshots/20261127T162147Z.dump
-  site: bin/switch-site staging blue 20030
-blue is live again.
-{"colour": "blue", "units": "1", "notes": ["first-note"], …}      (the note written on green is gone)
-probe: 40× p=200 green · 21× p=503 · 2× p=200 blue; nextgen 200 throughout, unchanged
-```
-
-## A release whose migration breaks the database puts everything back
-
-`v2-broken`'s migration drops `notes` and then fails:
-
-```console
-$ dk staging deploy                       # green live; blue gets v2-broken
-  site: bin/snapshot-db staging freeze
-blue didn't start (failed: notes-migrate@staging-blue.service).
-    migration failed after dropping notes
-  site: bin/snapshot-db staging thaw
-  site: bin/switch-site staging green 20040
-Put back: green is live again, with the database as it was.
-{"colour": "green", "notes": ["first-note", "second-note"], …}
-probe: 48× p=200 green · 34× p=503 · 3× p=200 green; nextgen 200 throughout, unchanged
-```
-
 ## Working on Nextgen touches nothing of Partisipa
 
 ```console
 $ (nextgen) dk staging db restore --file nextgen.dump --yes
 db restore: done.
 probe: partisipa 200 throughout (nextgen 502 while it restored)
-partisipa: unchanged (every container's start time, in site, blue and green)
+partisipa: unchanged (every container's start time, in its three accounts)
 
 $ (nextgen) dk staging stop      →  nextgen: 502, partisipa: 200, partisipa unchanged
 $ (nextgen) dk staging start     →  nextgen: 200
@@ -147,13 +91,13 @@ no account training on the server
 ## The firewall between projects
 
 ```console
-green → 169.254.1.3:20021 (the site's database): connected
+green → 169.254.1.3:20021 (the database of its own project): connected
 deploy (nextgen) → the same port: refused
 ```
 
 The first server also had the edge's Caddy admin API listening on `127.0.0.1:2019`, reachable
 from any account given the host's loopback. The edge now runs with its admin API off. The
-final server, built from the final Ignition:
+final server of this run, built from its final Ignition:
 
 ```console
 == loopback listeners
@@ -162,29 +106,21 @@ final server, built from the final Ignition:
 
 ## A reboot
 
-The first reboot found a gap, since fixed. dk had not enabled the site's units at boot, and a
-colour started before the site's database existed. Now the site's target is enabled, and the
-live colour starts through `dk-colour-boot.service`, which waits until the site's ports
-answer:
-
 ```console
 $ sudo systemctl reboot
 deploy: db web caddy
-site: notes-staging-site-infra notes-staging-db notes-staging-front
-blue: notes-staging-blue-infra notes-staging-blue-web          (live)
-green:                                                         (idle: not started)
-partisipa: 200   nextgen: 200   notes: ["first-note", "second-note"]
+partisipa: 200   nextgen: 200
 ```
 
 ## Memory, all processes per account
 
 ```console
-deploy 59 MB   site 98 MB   blue 26 MB (idle)   green 81 MB (live)   edge 69 MB
+deploy 59 MB   site 98 MB   blue 26 MB   green 81 MB   edge 69 MB
 ```
 
 ## Not tested here
 
+- An env of the second project with one account, as `shared-1/host.yaml` now has it.
 - Backups and Zabbix on a shared server.
 - `dk host` creating a DigitalOcean droplet.
 - Partisipa's real units and images.
-- A server holding two blue/green sites.
