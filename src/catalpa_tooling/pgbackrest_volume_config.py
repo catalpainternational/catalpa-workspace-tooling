@@ -279,9 +279,10 @@ def _compose_f_args(
 
 def _compose_service_image(f_args: list[str], service: str, run_env: dict[str, str]) -> str:
     """The image ``compose run SERVICE`` uses: its ``image:``, else the name compose gives a
-    ``build:``. Empty when the config does not say. No container needs to exist."""
+    ``build:``. Empty when the config does not say. No container needs to exist. Naming the service
+    keeps one behind an inactive profile in the output, as ``compose run`` activates it."""
     r = run_cmd(
-        ["docker", "compose", *f_args, "config", "--format", "json"],
+        ["docker", "compose", *f_args, "config", "--format", "json", service],
         env=run_env,
         capture_output=True,
         text=True,

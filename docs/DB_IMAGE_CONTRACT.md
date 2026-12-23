@@ -36,8 +36,8 @@ stock entrypoint's file.
 
 ## Supported majors
 
-PG17 and PG18. An image carries exactly one major, named in its tag and in the proposed label
-`io.catalpa.db.pg-major` (see "Versioning and labels"; the label does not exist yet).
+PG17 and PG18. An image carries exactly one major, named in its tag and in the label
+`io.catalpa.db.pg-major` (see "Versioning and labels").
 The two layouts differ (row 7), and a data volume cannot move between majors without a dump/restore or
 `pg_upgrade`, so projects upgrade when they choose, not when tooling does. A new major is added by a new
 image tag, not by changing an old one.
@@ -80,9 +80,15 @@ The "Not part of the contract" line above stays true: init scripts are project-s
 - Bump the contract integer on any change that breaks a row of the table above.
 
 dk reads `io.catalpa.db.contract` with `docker image inspect` (`podman` on a quadlet host), right after the
-`pgbackrest-secret-conf --version` probe and only where that probe runs: for a project that declares the
-pgBackRest S3 key and secret as compose secrets, in write mode, before `db configure verify`,
-`db configure stanza-create` and a restore. No other project or command reads it.
+`pgbackrest-secret-conf --version` probe and only where that probe runs: in an env whose project declares the
+pgBackRest S3 key and secret as compose secrets, in write mode (not `restore_from` or `PGBR_S3_READ_*`), and
+never in a dry run.
+
+- Compose envs: `dk <env> db configure verify`, `db configure stanza-create`, `db init` (refused on a
+  `render: true` env), `db restore` and `restore`; and, on a `render: true` env, a deploy or `dk <env> up` that
+  brings up `db`, whose stanza check runs after `up`.
+- Quadlet envs: `dk <env> db restore`, `restore` and `host create`'s restore check. `db configure verify` and
+  `db configure stanza-create` run in the running `db` container and read no label.
 
 | Label | What dk does |
 |---|---|
@@ -91,6 +97,11 @@ pgBackRest S3 key and secret as compose secrets, in write mode, before `db confi
 | older than `1` | refuses, saying what it found and what it needs |
 | newer than `1`, or not an integer | warns once and carries on |
 | image cannot be inspected | says nothing about the image |
+
+To clear the "no label" warning, build the `db` image from
+`ghcr.io/catalpainternational/catalpa-postgres` (it carries the label; see [`images/db/`](../images/db/README.md)),
+or, once your own image meets every row of the table above, add `LABEL io.catalpa.db.contract=1` to its
+Dockerfile.
 
 ## Changing the contract
 

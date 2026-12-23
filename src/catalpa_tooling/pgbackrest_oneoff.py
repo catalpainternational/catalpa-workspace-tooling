@@ -143,7 +143,7 @@ def check_contract_label(where: str, returncode: int, stdout: str | bytes | None
     else:
         found = f"has {CONTRACT_LABEL}={value!r}, which this dk does not know (try a newer dk)"
     print(
-        f"dk: warning: {where} {found}; only {HELPER_PATH} --version was checked. See {CONTRACT_DOC}.",
+        f"dk: warning: {where} {found}. See {CONTRACT_DOC}.",
         file=sys.stderr,
     )
 

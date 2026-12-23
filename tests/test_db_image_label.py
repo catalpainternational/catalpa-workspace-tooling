@@ -45,7 +45,9 @@ def labels(value: str | None) -> str:
 class Compose:
     """Fake ``run_cmd``: the --version probe, ``compose config`` and ``image inspect``."""
 
-    def __init__(self, inspect=(0, labels("1")), service=None, version=(0, "1\n")) -> None:
+    def __init__(self, inspect=(0, labels("1")), service=None, version=(0, "1\n"), profiled=False) -> None:
+        self.profiled = profiled
+        self.envs: list[dict[str, str]] = []
         self.inspect = inspect
         self.service = {"image": IMAGE} if service is None else service
         self.version = version
@@ -54,10 +56,13 @@ class Compose:
     def __call__(self, argv, **kwargs):
         argv = list(argv)
         self.calls.append(argv)
+        self.envs.append(kwargs.get("env") or {})
         if argv[-1] == "--version":
             rc, out = self.version
         elif "config" in argv:
-            rc, out = 0, json.dumps({"name": "proj", "services": {"db": self.service}})
+            # Compose leaves a service behind an inactive profile out, unless it is named.
+            hidden = self.profiled and argv[-1] != "db"
+            rc, out = 0, json.dumps({"name": "proj", "services": {} if hidden else {"db": self.service}})
         elif argv[1:3] == ["image", "inspect"]:
             rc, out = self.inspect
         else:
@@ -85,6 +90,22 @@ def test_a_current_image_passes_silently(monkeypatch, capsys) -> None:
     assert capsys.readouterr().err == ""
 
 
+def test_the_lookup_uses_the_one_offs_host_and_files(monkeypatch) -> None:
+    fake = Compose()
+    require(monkeypatch, fake, DOCKER_HOST="ssh://deploy@h.example")
+    probe, config, inspect = fake.calls
+    assert config == ["docker", "compose", "-f", "compose.yaml", "config", "--format", "json", "db"]
+    assert inspect == ["docker", "image", "inspect", IMAGE, "--format", "{{json .Config.Labels}}"]
+    assert probe[:4] == config[:4]
+    assert [e.get("DOCKER_HOST") for e in fake.envs] == ["ssh://deploy@h.example"] * 3
+
+
+def test_a_service_behind_an_inactive_profile_is_still_inspected(monkeypatch) -> None:
+    fake = Compose(profiled=True)
+    require(monkeypatch, fake)
+    assert fake.inspected == [IMAGE]
+
+
 def test_a_built_service_without_image_is_inspected_under_composes_name(monkeypatch) -> None:
     fake = Compose(service={"build": {"context": "."}})
     require(monkeypatch, fake)
@@ -96,7 +117,7 @@ def test_an_unlabelled_image_warns_once_per_process_and_passes(monkeypatch, caps
     require(monkeypatch, Compose(inspect=(0, out)))
     require(monkeypatch, Compose(inspect=(0, out)), DOCKER_HOST="ssh://other")
     err = capsys.readouterr().err
-    assert err.count(LABEL) == 1 and "warning" in err and "--version" in err
+    assert err.count("warning") == 1 and LABEL in err and "docs/DB_IMAGE_CONTRACT.md" in err
 
 
 def test_a_too_old_image_is_refused_every_time(monkeypatch) -> None:
@@ -134,6 +155,7 @@ def require_on_host(monkeypatch, inspect=(0, labels("1")), version=(0, b"1\n")) 
     calls: list[list[str]] = []
 
     def ssh(login, command, **kwargs):
+        assert login == "deploy"  # the user that owns the Podman storage
         argv = shlex.split(command)
         calls.append(argv)
         rc, out = version if argv[-1] == "--version" else inspect
@@ -150,7 +172,7 @@ def require_on_host(monkeypatch, inspect=(0, labels("1")), version=(0, b"1\n")) 
 
 def test_quadlet_current_image_passes_silently(monkeypatch, capsys) -> None:
     calls = require_on_host(monkeypatch)
-    assert calls[-1][:3] == ["podman", "image", "inspect"] and calls[-1][3] == IMAGE
+    assert calls[-1] == ["podman", "image", "inspect", IMAGE, "--format", "{{json .Config.Labels}}"]
     assert calls[0][-1] == "--version"
     assert capsys.readouterr().err == ""
 
