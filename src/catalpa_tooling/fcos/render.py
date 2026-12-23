@@ -537,6 +537,11 @@ def on_shared_host(config: ProjectConfig, env_name: str, info: dict, settings: F
             f"{env_name}: {where} has no account for {project} {env_name}. Accounts are made "
             "only at a server's first boot: add it there and build a new server"
         )
+    if "env" not in roles:
+        raise RenderError(
+            f"{env_name}: {where} gives {project} {env_name} site, blue and green accounts: a "
+            "blue/green site is rendered from info.yaml `bluegreen:`, not from compose"
+        )
     a = roles["env"]
     return replace(
         settings,

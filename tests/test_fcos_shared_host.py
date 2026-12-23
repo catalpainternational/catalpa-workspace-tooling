@@ -35,10 +35,10 @@ def _host(tmp_path: Path, **overrides) -> Path:
         "accounts": [
             {"name": "deploy", "slot": 1, "project": "nextgen", "env": "staging",
              "names": ["nextgen.example.test"]},
-            {"name": "partisipa", "slot": 2, "project": "partisipa", "env": "staging",
+            {"name": "site", "slot": 2, "project": "partisipa", "env": "staging", "role": "site",
              "names": ["partisipa.example.test", "metabase.partisipa.example.test"]},
-            {"name": "training", "slot": 3, "project": "partisipa", "env": "training"},
-            {"name": "qa", "slot": 4, "project": "nextgen", "env": "qa", "role": "env"},
+            {"name": "blue", "slot": 3, "project": "partisipa", "env": "staging", "role": "blue"},
+            {"name": "green", "slot": 4, "project": "partisipa", "env": "staging", "role": "green"},
         ],
     }  # fmt: skip
     doc.update(overrides)
@@ -50,17 +50,17 @@ def _host(tmp_path: Path, **overrides) -> Path:
 
 def test_slot_fixes_uid_subuid_and_ports(tmp_path):
     host = load_host(_host(tmp_path))
-    training = host.account("training")
-    assert training.uid == 1003
-    assert training.subuid_start == SUBUID_START + 2 * SUBUID_COUNT
-    assert training.port() == 20030 and training.port(4) == 20034
+    blue = host.account("blue")
+    assert blue.uid == 1003
+    assert blue.subuid_start == SUBUID_START + 2 * SUBUID_COUNT
+    assert blue.port() == 20030 and blue.port(4) == 20034
     assert host.edge.uid == 1000 + EDGE_SLOT
 
 
 def test_accounts_of_an_env(tmp_path):
     host = load_host(_host(tmp_path))
-    assert host.accounts_of("partisipa", "staging") == {"env": host.account("partisipa")}
-    assert host.accounts_of("partisipa", "training") == {"env": host.account("training")}
+    roles = host.accounts_of("partisipa", "staging")
+    assert sorted(roles) == ["blue", "green", "site"]
     assert host.accounts_of("nextgen", "staging")["env"].name == "deploy"
     assert host.accounts_of("nextgen", "production") == {}
 
@@ -75,8 +75,7 @@ def test_accounts_of_an_env(tmp_path):
         ([{"name": "core", "slot": 1, "project": "p", "env": "e"}], "core"),
         ([{"name": "edge", "slot": 1, "project": "p", "env": "e"}], "edge"),
         ([{"name": "a", "slot": EDGE_SLOT, "project": "p", "env": "e"}], "slot"),
-        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "role": "site"}], "role must be"),
-        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "role": "blue"}], "role must be"),
+        ([{"name": "a", "slot": 1, "project": "p", "env": "e", "role": "site"}], "blue"),
         ([{"name": "a", "slot": 1, "project": "p", "env": "e"},
           {"name": "b", "slot": 2, "project": "p", "env": "e"}], "one account"),
         ([{"name": "a", "slot": 5, "project": "p", "env": "e"}], "retired"),
@@ -98,23 +97,31 @@ def test_invalid_hosts_are_refused(tmp_path, accounts, message):
         load_host(d)
 
 
+def test_colour_accounts_take_no_names(tmp_path):
+    doc = yaml.safe_load((_host(tmp_path) / "host.yaml").read_text())
+    doc["accounts"][2]["names"] = ["blue.example.test"]
+    (tmp_path / "shared-1" / "host.yaml").write_text(yaml.safe_dump(doc))
+    with pytest.raises(HostConfigError, match="site account"):
+        load_host(tmp_path / "shared-1")
+
+
 def test_render_makes_every_account_at_first_boot(tmp_path):
     files = render_host(load_host(_host(tmp_path)))
     bu = yaml.safe_load(files["host.bu"])
     users = {u["name"]: u.get("uid") for u in bu["passwd"]["users"]}
-    assert users == {"core": None, "deploy": 1001, "partisipa": 1002, "training": 1003, "qa": 1004,
+    assert users == {"core": None, "deploy": 1001, "site": 1002, "blue": 1003, "green": 1004,
                      "edge": 1000 + EDGE_SLOT}  # fmt: skip
     by_path = {f["path"]: f for f in bu["storage"]["files"]}
     subuid = by_path["/etc/subuid"]["contents"]["inline"]
-    assert f"training:{SUBUID_START + 2 * SUBUID_COUNT}:{SUBUID_COUNT}" in subuid
-    assert "AllowUsers core deploy partisipa training qa\n" in by_path["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
-    for name in ("deploy", "partisipa", "training", "qa", "edge"):
+    assert f"blue:{SUBUID_START + 2 * SUBUID_COUNT}:{SUBUID_COUNT}" in subuid
+    assert "AllowUsers core deploy site blue green\n" in by_path["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
+    for name in ("deploy", "site", "blue", "green", "edge"):
         assert f"/var/lib/systemd/linger/{name}" in by_path
-    assert DK in by_path["/var/home/training/.ssh/authorized_keys.d/dk"]["contents"]["inline"]
+    assert DK in by_path["/var/home/blue/.ssh/authorized_keys.d/dk"]["contents"]["inline"]
     assert ADMIN in by_path["/var/home/core/.ssh/authorized_keys.d/dk"]["contents"]["inline"]
     assert (
-        by_path["/var/home/qa/.config/environment.d/10-registry-auth.conf"]["contents"]["inline"]
-        == "REGISTRY_AUTH_FILE=/var/home/qa/.config/containers/auth.json\n"
+        by_path["/var/home/green/.config/environment.d/10-registry-auth.conf"]["contents"]["inline"]
+        == "REGISTRY_AUTH_FILE=/var/home/green/.config/containers/auth.json\n"
     )
 
 
@@ -122,7 +129,7 @@ def test_quadlet_folders_are_readable_only_by_their_account(tmp_path):
     bu = yaml.safe_load(render_host(load_host(_host(tmp_path)))["host.bu"])
     dirs = {d["path"]: d for d in bu["storage"]["directories"]}
     d = dirs["/etc/containers/systemd/users/1003"]
-    assert d["mode"] == 0o750 and d["group"] == {"name": "training"} and "user" not in d
+    assert d["mode"] == 0o750 and d["group"] == {"name": "blue"} and "user" not in d
 
 
 def test_each_accounts_data_folder_is_closed_to_the_others(tmp_path):
@@ -165,9 +172,8 @@ def test_firewall_keeps_other_envs_off_an_accounts_ports(tmp_path):
     for daddr in ("ip daddr 127.0.0.0/8", "ip6 daddr ::1"):
         rule = f'oif "lo" {daddr} tcp dport {{}} meta skuid != {{{{ {{}} }}}} counter reject with tcp reset'
         assert rule.format("20010-20019", f"1001, {edge}") in nft
-        # partisipa's staging and training: one project, still not each other's
-        assert rule.format("20020-20029", f"1002, {edge}") in nft
-        assert rule.format("20030-20039", f"1003, {edge}") in nft
+        assert rule.format("20020-20029", f"1002, 1003, 1004, {edge}") in nft
+        assert rule.format("20030-20039", f"1002, 1003, 1004, {edge}") in nft
     assert "127.0.0.1 " not in nft
 
 
@@ -185,9 +191,9 @@ def test_render_is_stable_and_names_its_source(tmp_path):
     host = load_host(_host(tmp_path))
     assert render_host(host) == render_host(host)
     manifest = json.loads(render_host(host)["manifest.json"])
-    assert manifest["accounts"]["qa"] == {
+    assert manifest["accounts"]["green"] == {
         "slot": 4, "uid": 1004, "subuid_start": SUBUID_START + 3 * SUBUID_COUNT,
-        "ports": [20040, 20049], "project": "nextgen", "env": "qa", "role": "env",
+        "ports": [20040, 20049], "project": "partisipa", "env": "staging", "role": "green",
     }  # fmt: skip
 
 
