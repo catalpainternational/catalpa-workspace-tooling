@@ -14,7 +14,7 @@ from typing import Literal
 
 from catalpa_tooling import pgbackrest_oneoff as oneoff
 from catalpa_tooling.config import DEFAULT_PGBR_PG1_PATH, ProjectConfig, ops_or_default
-from catalpa_tooling.pgbackrest_oneoff import PgbackrestHelperMissing
+from catalpa_tooling.pgbackrest_oneoff import DbImageContractTooOld, PgbackrestHelperMissing
 from catalpa_tooling.run_cmd import run as run_cmd
 from catalpa_tooling.stack_volumes import (
     _compose_project_name,
@@ -37,8 +37,8 @@ class PgbackrestProbeUnavailable(RuntimeError):
     """A pgBackRest volume probe could not run, so its result says nothing about the volume."""
 
 
-#: What the helper check can raise: the image has none, or the check could not run.
-HELPER_CHECK_ERRORS = (PgbackrestHelperMissing, PgbackrestProbeUnavailable)
+#: What the helper check can raise: the image has none or is too old, or the check could not run.
+HELPER_CHECK_ERRORS = (PgbackrestHelperMissing, DbImageContractTooOld, PgbackrestProbeUnavailable)
 
 
 def _raise_if_probe_unavailable(
@@ -277,6 +277,28 @@ def _compose_f_args(
     )
 
 
+def _compose_service_image(f_args: list[str], service: str, run_env: dict[str, str]) -> str:
+    """The image ``compose run SERVICE`` uses: its ``image:``, else the name compose gives a
+    ``build:``. Empty when the config does not say. No container needs to exist. Naming the service
+    keeps one behind an inactive profile in the output, as ``compose run`` activates it."""
+    r = run_cmd(
+        ["docker", "compose", *f_args, "config", "--format", "json", service],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        print_cmd=False,
+    )
+    if r.returncode != 0:
+        return ""
+    try:
+        resolved = json.loads(r.stdout)
+        definition = resolved["services"][service]
+        return definition.get("image") or f"{resolved['name']}-{service}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
 def require_pgbackrest_helper(
     env: dict[str, str],
     *,
@@ -291,6 +313,9 @@ def require_pgbackrest_helper(
     contract version. ``PgbackrestHelperMissing``: the image has none (exit 126/127, or other
     output). ``PgbackrestProbeUnavailable``: the check could not run (unreachable daemon or ssh host,
     an image that is not there or cannot be pulled, anything else): never reported as missing.
+
+    After the probe (which has built or pulled the image) the image's contract label is read;
+    ``DbImageContractTooOld`` when it is older than this dk requires.
     """
     service = _db_service(config)
     f_args = _compose_f_args(
@@ -300,9 +325,10 @@ def require_pgbackrest_helper(
     key = (str(compose_file), service, host)
     if key in _HELPER_CHECKED:
         return
+    run_env = {**os.environ, **env}
     r = run_cmd(
         oneoff.compose_version_argv(f_args, service),
-        env={**os.environ, **env},
+        env=run_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -317,6 +343,17 @@ def require_pgbackrest_helper(
         raise PgbackrestProbeUnavailable(
             oneoff.check_failed_message(where, r.returncode, r.stderr)
         )
+    image = _compose_service_image(f_args, service, run_env)
+    if image:
+        inspected = run_cmd(
+            oneoff.label_inspect_argv("docker", image),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            print_cmd=False,
+        )
+        oneoff.check_contract_label(where, inspected.returncode, inspected.stdout)
     _HELPER_CHECKED.add(key)
 
 
