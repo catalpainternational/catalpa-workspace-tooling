@@ -5,10 +5,11 @@ What `dk` assumes of a project's Postgres (`db`) image. Each project builds its 
 contract every one of them has to meet, and the basis for moving the common parts into one image tooling
 maintains. The detail of the pgBackRest helper is in [PGBACKREST_ENV.md](PGBACKREST_ENV.md).
 
-Source: the image is built from [`images/db/`](../images/db/README.md) (plain flavour, PG17 and PG18). It is not published yet and no project uses it yet.
+Source: the image is built from [`images/db/`](../images/db/README.md) (plain flavour, PG17 and PG18). It is published as
+`ghcr.io/catalpainternational/catalpa-postgres` (see [RELEASING.md](RELEASING.md#what-gets-pushed)); no project uses it yet.
 
 Status: the table below describes what the code does on `main`. "Image defaults" describes what `images/db/` does
-today (built and tested, not published). "Supported majors" and "Base image" are decisions, and "Versioning and
+today (built, tested and published). "Supported majors" and "Base image" are decisions, and "Versioning and
 labels" is a proposal: the labels are set by the Dockerfile but nothing reads them yet.
 
 ## What dk needs
@@ -50,9 +51,9 @@ image tag, not by changing an old one.
   ownership differs, and musl vs glibc differ in collation, so an Alpine volume has to be dumped and restored.
   Between Debian releases, glibc collation can differ too, so check indexes after a base change.
 
-## Image defaults (decided 2026-12-21, built in `images/db/`, not published)
+## Image defaults (decided 2026-12-21, built in `images/db/`)
 
-Peter's decisions for the image tooling maintains. `images/db/` implements them; nothing publishes it yet.
+Peter's decisions for the image tooling maintains. `images/db/` implements them.
 
 - **User:** the default is root, with no `USER` line; the stock entrypoint drops to `postgres`. The image also
   starts and runs with `user: postgres` (the config directories are owned by `postgres`), but that user cannot run

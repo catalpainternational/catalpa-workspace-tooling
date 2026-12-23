@@ -4,7 +4,9 @@ Postgres 17 or 18 on Debian trixie, plus pgBackRest and the `pgbackrest-secret-c
 entrypoint steps every project's own db image copied from Bero: the `POSTGRES_PASSWORD_FILE` guard, the pgBackRest
 secret-files step, the refusal of a stale conf volume, and the data-layout handling for each major. What dk
 assumes of it is [docs/DB_IMAGE_CONTRACT.md](../../docs/DB_IMAGE_CONTRACT.md); the helper's contract is
-[docs/PGBACKREST_ENV.md](../../docs/PGBACKREST_ENV.md). **Not published yet**, and no project uses it yet.
+[docs/PGBACKREST_ENV.md](../../docs/PGBACKREST_ENV.md). Published as
+`ghcr.io/catalpainternational/catalpa-postgres` (tags and how to pin:
+[docs/RELEASING.md](../../docs/RELEASING.md#what-gets-pushed)); no project uses it yet.
 
 ## Defaults (decided 2026-12-21)
 

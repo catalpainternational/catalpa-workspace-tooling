@@ -252,12 +252,6 @@ Nothing here has been tried against GHCR yet; check each step the first time you
    `docker pull ghcr.io/catalpainternational/catalpa-postgres@sha256:<digest>` for the list, each platform image and
    each attestation digest must fail. Do not reuse the release number; say so in the issue.
 
-### After the first release (docs to update)
-
-These pages say the image is "not published yet"; change them when Peter has published the first release:
-`images/db/README.md` (the **Not published yet** sentence), `docs/DB_IMAGE_CONTRACT.md` (the source paragraph and
-the "built and tested, not published" notes). Give them the image name above and a link to this section.
-
 ## App repo cutovers (`dk cut-release` / `dk next-branch`)
 
 For consumer / platform repos that cut `dev-X.Y[.Z]` → `v*` releases (and staging `v*.beta.W` tags), see [CUT_RELEASE.md](CUT_RELEASE.md). That flow is unrelated to this package’s hatch-vcs versioning.
