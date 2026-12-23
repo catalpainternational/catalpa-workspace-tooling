@@ -1,4 +1,4 @@
-# Stands in for Nextgen on the shared server: one env, in the account `deploy`.
+# Stands in for Nextgen on the shared server: a plain env (one account, `deploy`).
 project:
   name: nextgen
   root_marker: tooling.yaml
