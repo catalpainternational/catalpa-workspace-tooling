@@ -38,6 +38,8 @@ accounts:
 - `edge.image` replaces the edge's Caddy image. It must run as root in its container, as
   Caddy's own image does, or the loopback firewall refuses its connections.
 - A key line may start `cert-authority` (an SSH CA for that login).
+- `swap_gib: 8` gives the server swap: half its memory compressed, then a file of that many
+  GiB. Like the accounts it comes from the first boot, so decide it before building the server.
 - `insecure_registries: [host:port]` only for a test registry (the VM's); dk asks no login to pull from it.
 
 Then:

@@ -60,10 +60,57 @@ Until these land, the design above is what dk does.
   issuing the same certificates again and again, the edge's certificates move to the data disk
   so a rebuilt server can reuse them (inferred, not yet tried), and test servers use internal
   TLS. A central certificate store is for later.
-- **One SSH certificate login per account,** in place of today's one key list for every
-  account, so staging's deploy login can't log in as production. `core` keeps an emergency key.
 - **Backups per account:** each database is backed up by the account that owns it.
 - **Images are built on the server or pulled from GHCR,** chosen per env.
+
+## An app that ships its own units
+
+An app such as Partisipa brings its service files and the script that installs them. Its env
+takes one account on the server (role `env`) and says which copy to run:
+
+```yaml
+# docker/envs/staging/info.yaml
+runtime: quadlet
+host: docker/hosts/shared-1
+docker_host: ssh://pstaging@shared-1.example.org
+app_copy:
+  units: infra/quadlets        # holds bin/install-units and app.toml
+  ref: origin/develop
+  set: partisipa
+  copy: staging
+  flags: [staging, hardened, restore-from-production]
+  follow_images:               # optional: move to new images under these tags without a deploy
+    backend: ghcr.io/example/app/backend:staging
+    frontend: ghcr.io/example/app/frontend:staging
+```
+
+The secrets are `app_copy:` in credentials.yaml, a value per role in the app's `app.toml`. With
+`follow_images`, credentials.yaml also needs `registry_user` and `registry_token`; the login stays
+on the server, so use a token that can only read packages.
+
+- `dk <env> deploy` sends the commit, installs the units, sends the secrets, then starts or
+  restarts the copy and waits for its health page. A running copy keeps serving while its new
+  images are built. If anything stops the deploy before the restart, nothing is restarted and the
+  earlier source and settings are put back, but not the app's units or an image already built:
+  deploy again. A failed unit fails the deploy, unless `may_fail` lists it.
+- A unit of the app that publishes a port of its own must use one of the account's other nine,
+  as `PublishPort=127.0.0.1:20011:5432` (for slot 1), or `deploy` refuses it: the firewall keeps
+  only those to the account. dk reads the `PublishPort=` lines of the app's Quadlet files and
+  drop-ins, so a unit with `Network=host`, a port in `PodmanArgs=`, a systemd socket, a unit
+  that is a symbolic link or that `install-units` writes, or a container a script starts is not checked, and other accounts may reach it.
+- Taking a flag out of `flags` doesn't take it off the server: remove its file from
+  `~/.config/<set>/copies/<copy>/` in the account, then deploy.
+- `dk <env> refresh-data` runs the app's own `bin/refresh-data`, which stops the copy and takes a
+  fresh copy of its source's data, then starts it and waits for its health page.
+- `dk <env> ps` shows the commit, the units and the containers; `dk <env> logs [-f] [backend …]`
+  shows their logs.
+- A first deploy, and one that changes the port, also needs a login as `core`: two files that
+  decide where the copy is published are root's.
+- dk reads `ref` from your checkout and doesn't fetch: run `git fetch` first when it names a branch.
+- A deploy holds the copy at `ref` until the followed tag next moves. A copy that has never
+  followed moves to the tag's images within minutes of its first start.
+
+Not built: rollback to an earlier commit's data, pinning the images by digest, and removing a copy.
 
 ## Not built yet
 
@@ -75,6 +122,8 @@ Until these land, the design above is what dk does.
   `www.<name>` goes to the same account as the site's own name.
 - An env with several accounts, for a site that keeps two versions side by side and switches
   between them. host.yaml keeps the `role` key for it.
-- Every account takes the same `ssh_authorized_keys`, so whoever holds dk's key can log in to
-  any env's account. The loopback firewall separates containers, not people. A certificate
-  login per account is decided.
+- Dropping key logins altogether. An account takes host.yaml's `ssh_authorized_keys` plus its
+  own, from a root-owned file, so an operator key listed on one env can't log in to another's
+  and no account can add a key. It can also take a certificate authority's certificates
+  (`ssh_user_ca`) for the names in its `ssh_ca_principals`, so a person is added by signing a
+  certificate, not by rebuilding the server.

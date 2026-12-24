@@ -110,7 +110,7 @@ def test_render_makes_every_account_at_first_boot(tmp_path):
     assert "AllowUsers core deploy partisipa training qa\n" in by_path["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
     for name in ("deploy", "partisipa", "training", "qa", "edge"):
         assert f"/var/lib/systemd/linger/{name}" in by_path
-    assert DK in by_path["/var/home/training/.ssh/authorized_keys.d/dk"]["contents"]["inline"]
+    assert DK in by_path["/etc/dk/ssh/training.keys"]["contents"]["inline"]
     assert ADMIN in by_path["/var/home/core/.ssh/authorized_keys.d/dk"]["contents"]["inline"]
     assert (
         by_path["/var/home/qa/.config/environment.d/10-registry-auth.conf"]["contents"]["inline"]
@@ -321,6 +321,20 @@ def test_dk_refuses_an_env_whose_account_the_server_lacks():
     assert own.calls == []  # a server of its own: nothing to check
 
 
+def test_a_refused_admin_login_is_not_reported_as_a_missing_account():
+    """An operator with only the account's login was told to build a new server."""
+    from catalpa_tooling.fcos.host import Committed, HostError, check_account
+
+    class Refused(_Host):
+        def ssh(self, login, command, *, input=None, check=True):  # noqa: ARG002
+            return subprocess.CompletedProcess([], 255, b"", b"core@shared-1.example: Permission denied (publickey).")
+
+    shared = Committed(manifest={"user": "training", "uid": 1005, "host": "shared-1", "hostname": "shared-1"}, files={})
+    with pytest.raises(HostError, match="core's login.*Permission denied") as refused:
+        check_account(Refused(exists=True), shared)
+    assert "first boot" not in str(refused.value)
+
+
 def test_dk_refuses_a_production_server_whose_account_has_the_same_uid():
     """Slot 1 is deploy/1001, as on a dedicated server, so a docker_host
     copied from production passed the uid check and staging's units went into production's."""
@@ -403,3 +417,119 @@ def test_the_committed_example_matches_a_fresh_render():
 
     example = Path(__file__).resolve().parent.parent / "docs/examples/shared-host/shared-1"
     assert compare_render(example / "generated", render_host(load_host(example))) == []
+
+
+# --- who may log in to which account ---------------------------------------------------------
+
+OPS = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsOpsO ops"
+
+
+def _with_keys(tmp_path: Path, keys_by_name: dict[str, list[str]], **overrides) -> Path:
+    accounts = yaml.safe_load((_host(tmp_path) / "host.yaml").read_text())["accounts"]
+    for a in accounts:
+        if a["name"] in keys_by_name:
+            a["ssh_authorized_keys"] = keys_by_name[a["name"]]
+    return _host(tmp_path, accounts=accounts, **overrides)
+
+
+def _login_files(host_dir: Path) -> dict[str, dict]:
+    bu = yaml.safe_load(render_host(load_host(host_dir))["host.bu"])
+    return {f["path"]: f for f in bu["storage"]["files"]}
+
+
+def test_an_operator_key_listed_on_one_env_logs_in_to_that_env_only(tmp_path):
+    files = _login_files(_with_keys(tmp_path, {"deploy": [OPS]}))
+    assert OPS in files["/etc/dk/ssh/deploy.keys"]["contents"]["inline"]
+    for other in ("partisipa", "training", "qa"):
+        keys = files[f"/etc/dk/ssh/{other}.keys"]["contents"]["inline"]
+        assert OPS not in keys and DK in keys
+
+
+def test_login_keys_are_roots_so_an_account_cannot_add_one(tmp_path):
+    files = _login_files(_host(tmp_path))
+    f = files["/etc/dk/ssh/training.keys"]
+    assert "user" not in f and f["mode"] == 0o644
+    assert not any(p.startswith("/var/home/training/.ssh/") for p in files)
+    sshd = files["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
+    # A Match block ends the file, and names every account but not core.
+    assert sshd.endswith(
+        "Match User deploy,partisipa,training,qa\n"
+        "    AuthorizedKeysFile /etc/dk/ssh/%u.keys\n"
+        "    AuthorizedKeysCommand none\n"
+    )
+
+
+def test_host_wide_keys_may_be_empty_only_if_every_account_has_its_own(tmp_path):
+    with pytest.raises(HostConfigError, match="ssh_authorized_keys is empty"):
+        load_host(_with_keys(tmp_path, {"deploy": [OPS]}, ssh_authorized_keys=[]))
+    every = {n: [OPS] for n in ("deploy", "partisipa", "training", "qa")}
+    host = load_host(_with_keys(tmp_path, every, ssh_authorized_keys=[]))
+    assert host.login_keys(host.account("deploy")) == (OPS,)
+
+
+# --- certificates: one principal per account ------------------------------------------------
+
+CA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCaCa user-ca"
+
+
+def _with_principals(tmp_path: Path, by_name: dict[str, list[str]], **overrides) -> Path:
+    accounts = yaml.safe_load((_host(tmp_path) / "host.yaml").read_text())["accounts"]
+    for a in accounts:
+        if a["name"] in by_name:
+            a["ssh_ca_principals"] = by_name[a["name"]]
+    return _host(tmp_path, accounts=accounts, **overrides)
+
+
+def test_an_account_accepts_certificates_only_for_its_own_principals(tmp_path):
+    files = _login_files(_with_principals(tmp_path, {"deploy": ["deploy-nextgen-staging", "agent"]}, ssh_user_ca=[CA]))
+    assert files["/etc/dk/ssh/user-ca.pub"]["contents"]["inline"] == CA + "\n"
+    assert files["/etc/dk/ssh/principals/deploy"]["contents"]["inline"] == "deploy-nextgen-staging\nagent\n"
+    assert files["/etc/dk/ssh/principals/partisipa"].get("contents", {}).get("inline", "") == ""  # accepts none
+    for p in ("/etc/dk/ssh/user-ca.pub", "/etc/dk/ssh/principals/deploy"):
+        assert "user" not in files[p]  # root's: an account can't add a principal
+    sshd = files["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
+    match = sshd[sshd.index("Match User"):]
+    # Inside the accounts' Match only: core never takes a certificate.
+    assert "TrustedUserCAKeys /etc/dk/ssh/user-ca.pub\n" in match
+    assert "AuthorizedPrincipalsFile /etc/dk/ssh/principals/%u\n" in match
+    assert "TrustedUserCAKeys" not in sshd[: sshd.index("Match User")]
+
+
+def test_no_ca_means_no_certificate_settings(tmp_path):
+    files = _login_files(_host(tmp_path))
+    assert "/etc/dk/ssh/user-ca.pub" not in files
+    assert "TrustedUserCAKeys" not in files["/etc/ssh/sshd_config.d/10-hardening.conf"]["contents"]["inline"]
+
+
+def test_a_principal_on_two_envs_is_refused(tmp_path):
+    with pytest.raises(HostConfigError, match="principal shared-ops is on nextgen staging and partisipa staging"):
+        load_host(_with_principals(tmp_path, {"deploy": ["shared-ops"], "partisipa": ["shared-ops"]}, ssh_user_ca=[CA]))
+
+
+def test_principals_need_a_ca(tmp_path):
+    with pytest.raises(HostConfigError, match="ssh_user_ca names no CA"):
+        load_host(_with_principals(tmp_path, {"deploy": ["x"]}))
+
+
+# --- swap ---------------------------------------------------------------------------------------
+
+
+def test_swap_is_compressed_memory_first_then_a_file(tmp_path):
+    bu = yaml.safe_load(render_host(load_host(_host(tmp_path, swap_gib=8)))["host.bu"])
+    files = {f["path"]: f["contents"]["inline"] for f in bu["storage"]["files"] if "inline" in f.get("contents", {})}
+    assert "swap-priority = 100" in files["/etc/systemd/zram-generator.conf"]
+    assert "vm.swappiness=180" in files["/etc/sysctl.d/99-zram-swappiness.conf"]
+    (unit,) = [u for u in bu["systemd"]["units"] if u["name"] == "dk-swapfile.service"]
+    assert unit["enabled"] and "fallocate -l 8G" in unit["contents"] and "swapon -p 10 " in unit["contents"]
+    assert "WantedBy=multi-user.target" in unit["contents"]
+
+
+def test_a_server_has_no_swap_unless_asked(tmp_path):
+    bu = render_host(load_host(_host(tmp_path)))["host.bu"]
+    assert "swap" not in bu
+
+
+@pytest.mark.parametrize("value", [0, 65, "8", True, 1.5])
+def test_swap_is_a_whole_number_of_gib(tmp_path, value):
+    with pytest.raises(HostConfigError, match="swap_gib"):
+        load_host(_host(tmp_path, swap_gib=value))

@@ -156,6 +156,9 @@ def route(ns: argparse.Namespace, config: ProjectConfig, env_name: str, runtime:
     ``dk <env> render|check|diff|apply``, ``host ignition|provision`` and ``secrets push``, and
     the deprecated ``dk <env> fcos …`` they replace."""
     cmd = getattr(ns, "env_command", None)
+    rc = route_app_copy(ns, config, env_name)
+    if rc is not None:
+        return rc
     if cmd in RENDER_VERBS:
         fcos_command = cmd
     elif cmd == "host" and getattr(ns, "host_command", None) in HOST_VERBS:
@@ -764,3 +767,149 @@ def main_shared_host(argv: list[str]) -> int:
         return 1
     print(f"{ns.host_dir}/generated: matches a fresh render.", file=sys.stderr)
     return 0
+
+
+# --- a copy of an app that ships its own units (info.yaml app_copy:) ----------------------
+
+#: ``dk <env> <verb>`` that only a copy of an app has.
+APP_COPY_VERBS = ("deploy", "refresh-data")
+
+
+def add_app_copy_verbs(sub: argparse._SubParsersAction) -> None:
+    d = sub.add_parser("deploy", help="An app_copy env: send the commit and (re)start the copy.")
+    d.add_argument(
+        "--wait", type=int, default=60, metavar="MINUTES", help="How long to wait for its health page (default 60).",
+    )  # fmt: skip
+    f = sub.add_parser(
+        "refresh-data",
+        help="An app_copy env: replace its data with a fresh copy of its source, with the app's own "
+        "refresh-data, then start it.",
+    )
+    f.add_argument(
+        "--wait", type=int, default=60, metavar="MINUTES", help="How long to wait for its health page (default 60).",
+    )  # fmt: skip
+    _flag(f, "--yes", "-y", help="Don't ask.")
+
+
+def route_app_copy(ns: argparse.Namespace, config: ProjectConfig, env_name: str) -> int | None:
+    """An app_copy env's commands, or None when ``ns`` isn't one of them. Its own verbs are
+    refused on every other env."""
+    path = config.deploy_envs_dir / env_name / "info.yaml"
+    info = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.is_file() else {}
+    cmd = getattr(ns, "env_command", None)
+    if not isinstance(info, dict) or info.get("app_copy") is None:
+        if cmd not in APP_COPY_VERBS:
+            return None
+        print(f"dk {env_name} {cmd}: only for a copy of an app (info.yaml `app_copy:`).", file=sys.stderr)
+        return 2
+    argv: list[str] = []
+    if cmd in (None, "compose"):
+        argv = list(getattr(ns, "implicit_compose_argv", None) or getattr(ns, "compose_argv", None) or [])
+        cmd, argv = (argv[0], argv[1:]) if argv else (None, [])
+    if cmd in ("info", "secrets") and getattr(ns, "secrets_command", None) != "push":
+        return None  # info.yaml and credentials.yaml themselves: the same on every env
+    if cmd not in ("deploy", "refresh-data", "ps", "logs"):
+        print(
+            f"dk {env_name}: an app_copy env runs `dk {env_name} deploy`, `refresh-data`, `ps` and `logs [unit…]` "
+            "(deploy sends the secrets too).",
+            file=sys.stderr,
+        )
+        return 2
+    return _app_copy_command(ns, config, env_name, info, cmd, argv)
+
+
+def _app_copy_command(
+    ns, config: ProjectConfig, env_name: str, info: dict, cmd: str, argv: list[str]
+) -> int:
+    from catalpa_tooling.fcos import app_copy as ac
+    from catalpa_tooling.fcos import host as h
+    from catalpa_tooling.fcos.shared_host import PORTS_PER_SLOT, HostConfigError, load_host
+    from catalpa_tooling.ssh_known_hosts import ensure_known_host
+
+    label = f"dk {env_name} {cmd}"
+    try:
+        app = ac.parse_app_copy(info)
+        if not info.get("host"):
+            raise ac.AppCopyError("an app_copy env lives on a shared server: info.yaml needs host:")
+        host = load_host((config.repo_root / str(info["host"])).resolve())
+        account = host.accounts_of(config.meta.name, env_name).get("env")
+        if account is None:
+            raise ac.AppCopyError(f"{host.dir}/host.yaml has no account (role env) for {config.meta.name} {env_name}")
+        if not account.names:
+            raise ac.AppCopyError(f"{host.dir}/host.yaml gives account {account.name} no names")
+        target = h.host_from_docker_host(info.get("docker_host"), getattr(ns, "host", None))
+        dry_run = bool(getattr(ns, "dry_run", False))
+        if cmd == "deploy":
+            creds = _credentials(config, env_name)
+            secrets = ac.secret_values(app, creds)
+            registries = _follow_logins(app, creds, open_registries=host.insecure_registries)
+            commit = ac.resolve_commit(config.repo_root, app.ref)
+            declared = ac.read_declaration(config.repo_root, commit, app)
+            app = ac.check_declaration(app, declared, secrets, account.names[0])
+            tree = ac.archive(config.repo_root, commit)
+            ac.check_ports(app, tree, range(account.port(0), account.port(PORTS_PER_SLOT - 1) + 1))
+            if dry_run:
+                print(
+                    f"dry-run: would deploy {app.ref} ({commit[:12]}) as {app.target} to "
+                    f"{account.name}@{target.address}, with secrets {', '.join(n for n, _v in secrets)}",
+                    file=sys.stderr,
+                )
+                return 0
+            command = ""
+        elif cmd == "ps":
+            command, follow = ac.ps_command(app), False
+        elif cmd == "refresh-data":
+            command, follow = ac.refresh_command(app), False
+        else:
+            command, follow = ac.logs_command(app, argv, prog=label)
+        if command and dry_run:
+            print(f"dry-run: would run as {account.name}@{target.address}: {command}", file=sys.stderr)
+            return 0
+        if ensure_known_host(target.address, port=target.port, recovery_env_name=env_name) != 0:
+            return 1
+        wait_s = max(0, int(getattr(ns, "wait", 60))) * 60
+        if cmd == "refresh-data":
+            from catalpa_tooling.cli_confirm import confirm_yes_default_no
+
+            if not getattr(ns, "yes", False) and not confirm_yes_default_no(
+                f"Replace the data of {app.set} copy {app.copy} on {target.address} (it stops meanwhile)? [y/N]: "
+            ):
+                return 1
+            return ac.refresh_data(
+                target, account.name, app, account_port=account.port(), name=account.names[0], wait_s=wait_s
+            )
+        if command:
+            return target.stream(account.name, command, tty=follow and sys.stdin.isatty() and sys.stdout.isatty())
+        return ac.deploy(
+            target, account.name, app,
+            account_uid=account.uid, account_port=account.port(), name=account.names[0],
+            tree=tree, commit=commit,
+            secrets=secrets, registries=registries, wait_s=wait_s,
+        )  # fmt: skip
+    except (ac.AppCopyError, HostConfigError, h.HostError) as exc:
+        print(f"{label}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _follow_logins(app, creds: dict, *, open_registries: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """{registry: (user, token)} for the images the copy follows. Docker Hub's public images and
+    a test registry host.yaml lists under insecure_registries need none, but a login that is
+    given is used there too."""
+    from catalpa_tooling.fcos.app_copy import AppCopyError
+    from catalpa_tooling.project_credentials import registry_login
+
+    private = [r for r in app.follow_registries if r != "docker.io"]
+    need = [r for r in private if r not in open_registries]
+    login = registry_login(creds)
+    if not need and login is not None:
+        need = private
+    if not need:
+        return {}
+    if login is None:
+        raise AppCopyError(
+            f"follow_images pulls from {', '.join(need)}: credentials.yaml needs registry_user and "
+            "registry_token (one that can only read packages: it stays on the server)"
+        )
+    if len(need) > 1:
+        raise AppCopyError(f"follow_images names {len(need)} registries ({', '.join(need)}), and there is one login")
+    return {need[0]: login}

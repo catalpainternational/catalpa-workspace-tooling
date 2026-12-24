@@ -1,0 +1,1 @@
+- A deploy to a shared server without `core`'s login says that login was refused; it used to say the account did not exist.
