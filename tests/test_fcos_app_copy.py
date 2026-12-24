@@ -489,6 +489,53 @@ def test_settings_for_another_address_reach_no_server(project, capsys):
     assert project.server.calls == [] and "live.example" in capsys.readouterr().err
 
 
+def _publish(project, rel: str, line: str) -> None:
+    repo = project.host.parents[3]
+    unit = repo / "infra/quadlets" / rel
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(f"[Pod]\n{line}\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+    for args in (["add", "-A"], ["commit", "-qm", "unit"]):
+        subprocess.run([*git, *args], check=True)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "127.0.0.1:20021:5432", "127.0.0.1:20020:5432", "127.0.0.1:20010:80", "0.0.0.0:20011:5432", "20011:5432",
+        "5432", "127.0.0.1::5432", "127.0.0.1:20011:5432/udp", "127.0.0.1:20011-20025:11-25", "127.0.0.1:%i:5432",
+    ],
+    ids=["another-accounts", "just-past-the-last", "dks-own", "every-address", "no-address", "any-port",
+         "loopback-any-port", "udp", "range", "specifier"],
+)  # fmt: skip
+def test_a_port_the_firewall_does_not_keep_to_the_account_is_refused(project, capsys, value):
+    _publish(project, "units/partisipa-db@.pod", f"PublishPort={value}")
+    assert project.run("deploy", wait=0) == 1
+    err = capsys.readouterr().err
+    assert project.server.calls == [] and f"units/partisipa-db@.pod: PublishPort={value} " in err
+    assert "from 20011 to 20019" in err
+
+
+@pytest.mark.parametrize("rel", ["a.container", "a.kube", "deep/a@.pod.d/10-port.conf"])
+def test_every_kind_of_quadlet_file_is_checked_for_ports(project, rel):
+    _publish(project, rel, " PublishPort = 8080:80")
+    assert project.run("deploy", dry_run=True) == 1
+
+
+@pytest.mark.parametrize(
+    "rel, line",
+    [
+        ("a.pod", "PublishPort=127.0.0.1:20011:5432"), ("a.pod", "PublishPort=[::1]:20019:5432/tcp"),
+        ("a.pod", "PublishPort="), ("a.pod", "#PublishPort=8080:80"), ("README.md", "PublishPort=8080:80"),
+        ("../elsewhere/a.pod", "PublishPort=8080:80"),
+    ],
+    ids=["first", "last-ipv6", "cleared", "comment", "not-a-unit", "not-the-apps-units"],
+)  # fmt: skip
+def test_the_accounts_own_ports_and_lines_quadlet_does_not_read_are_let_through(project, rel, line):
+    _publish(project, rel, line)
+    assert project.run("deploy", dry_run=True) == 0
+
+
 def test_ps_and_logs_run_as_the_account(project):
     assert project.run(implicit_compose_argv=["ps"]) == 0
     assert project.run(implicit_compose_argv=["logs", "backend"]) == 0

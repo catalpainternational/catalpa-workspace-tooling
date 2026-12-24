@@ -823,7 +823,7 @@ def _app_copy_command(
 ) -> int:
     from catalpa_tooling.fcos import app_copy as ac
     from catalpa_tooling.fcos import host as h
-    from catalpa_tooling.fcos.shared_host import HostConfigError, load_host
+    from catalpa_tooling.fcos.shared_host import PORTS_PER_SLOT, HostConfigError, load_host
     from catalpa_tooling.ssh_known_hosts import ensure_known_host
 
     label = f"dk {env_name} {cmd}"
@@ -846,6 +846,8 @@ def _app_copy_command(
             commit = ac.resolve_commit(config.repo_root, app.ref)
             declared = ac.read_declaration(config.repo_root, commit, app)
             app = ac.check_declaration(app, declared, secrets, account.names[0])
+            tree = ac.archive(config.repo_root, commit)
+            ac.check_ports(app, tree, range(account.port(0), account.port(PORTS_PER_SLOT - 1) + 1))
             if dry_run:
                 print(
                     f"dry-run: would deploy {app.ref} ({commit[:12]}) as {app.target} to "
@@ -881,7 +883,7 @@ def _app_copy_command(
         return ac.deploy(
             target, account.name, app,
             account_uid=account.uid, account_port=account.port(), name=account.names[0],
-            tree=ac.archive(config.repo_root, commit), commit=commit,
+            tree=tree, commit=commit,
             secrets=secrets, registries=registries, wait_s=wait_s,
         )  # fmt: skip
     except (ac.AppCopyError, HostConfigError, h.HostError) as exc:

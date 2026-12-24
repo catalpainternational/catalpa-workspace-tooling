@@ -93,6 +93,11 @@ on the server, so use a token that can only read packages.
   images are built. If anything stops the deploy before the restart, nothing is restarted and the
   earlier source and settings are put back, but not the app's units or an image already built:
   deploy again. A failed unit fails the deploy, unless `may_fail` lists it.
+- A unit of the app that publishes a port of its own must use one of the account's other nine,
+  as `PublishPort=127.0.0.1:20011:5432` (for slot 1), or `deploy` refuses it: the firewall keeps
+  only those to the account. dk reads the `PublishPort=` lines of the app's Quadlet files and
+  drop-ins, so a unit with `Network=host`, a port in `PodmanArgs=`, a systemd socket, a unit
+  that is a symbolic link or that `install-units` writes, or a container a script starts is not checked, and other accounts may reach it.
 - Taking a flag out of `flags` doesn't take it off the server: remove its file from
   `~/.config/<set>/copies/<copy>/` in the account, then deploy.
 - `dk <env> refresh-data` runs the app's own `bin/refresh-data`, which stops the copy and takes a

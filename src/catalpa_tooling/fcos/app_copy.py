@@ -24,7 +24,8 @@ info.yaml:
 
 credentials.yaml gives the secrets under ``app_copy:`` (role: value), e.g. ``dotenv``,
 ``postgres-password``. ``dk <env> deploy`` first checks, on this machine, what the app declares in
-its ``app.toml`` at that commit (``check_declaration``) and, on the server, Podman's version. Then:
+its ``app.toml`` at that commit (``check_declaration``) and the ports its units publish
+(``check_ports``) and, on the server, Podman's version. Then:
 
 1. as root, only when they differ, it writes two files of dk's into the account's quadlet folder,
    ``/etc/containers/systemd/users/<uid>/``, which the account can read but not change:
@@ -63,10 +64,12 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 from collections.abc import Iterator
@@ -240,6 +243,33 @@ def with_health(app: AppCopy, declared: dict) -> AppCopy:
     if not _HEALTH.fullmatch(health):
         raise AppCopyError(f"{app.units}/app.toml: health must be a path such as /healthz")
     return replace(app, health=health)
+
+
+def published_ports(app: AppCopy, tree: bytes) -> Iterator[tuple[str, str]]:
+    """(file, value) of each ``PublishPort=`` in the Quadlet files and drop-ins the app brings."""
+    with tarfile.open(fileobj=io.BytesIO(tree)) as tar:
+        for member in tar:
+            path = Path(member.name)
+            if not member.isfile() or not path.is_relative_to(app.units):
+                continue
+            if path.suffix not in (".pod", ".container", ".kube", ".conf"):
+                continue
+            for line in tar.extractfile(member).read().decode(errors="replace").splitlines():
+                key, eq, value = line.partition("=")
+                if eq and key.strip() == "PublishPort" and value.strip():
+                    yield member.name, value.strip()
+
+
+def check_ports(app: AppCopy, tree: bytes, ports: range) -> None:
+    """Refuse a unit that publishes a port the server's firewall doesn't keep to this account: it
+    covers TCP on loopback, on the account's own ports, and dk publishes the copy on the first."""
+    for path, value in published_ports(app, tree):
+        m = re.fullmatch(r"(?:127\.0\.0\.1|\[::1\]):([0-9]{1,5}):[0-9]{1,5}(?:/tcp)?", value)
+        if not m or int(m[1]) not in ports[1:]:
+            raise AppCopyError(
+                f"{path}: PublishPort={value} could be reached from the server's other accounts. "
+                f"Publish it as 127.0.0.1:<port>:<container port>, with a port from {ports[1]} to {ports[-1]}"
+            )
 
 
 def check_podman(host: Host, login: str) -> None:
