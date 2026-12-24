@@ -422,7 +422,7 @@ def in_sync_command(files: dict[str, str], uid: int) -> str:
     """Run as the account: says ``same`` when root's folder already holds exactly ``files``."""
     sums = "".join(f"{hashlib.sha256(t.encode()).hexdigest()}  {rel}\n" for rel, t in sorted(files.items()))
     return (
-        f"cd {quadlet_dir(uid)} && printf %s {shlex.quote(sums)} | sha256sum -c --status 2>/dev/null "
+        f"cd {quadlet_dir(uid)} && printf %s {shlex.quote(sums)} | sha256sum -c --status >/dev/null 2>&1 "
         "&& echo same || echo differs"
     )
 
