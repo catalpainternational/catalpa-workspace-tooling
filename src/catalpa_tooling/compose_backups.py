@@ -187,7 +187,7 @@ def stanza_after_up(b: ComposeBackend) -> None:
     if rc != 0:
         print(
             f"dk {n}: the deploy succeeded, but the pgBackRest stanza is not confirmed. Until it exists `db` "
-            f"restarts about every 10 s. Run `dk {n} db configure stanza-create`.",
+            f"restarts about every 10 s. Fix the error above, then run `dk {n} db configure stanza-create`.",
             file=sys.stderr,
         )
 

@@ -1235,8 +1235,9 @@ def test_restorable_runs_the_db_probe_through_the_helper_for_an_opted_in_env(tmp
     b = _opted_in_backend(tmp_path, _helper_runner(calls))
     calls.clear()
     assert b.restorable()["db"] is False
-    probe, one_off = (_flat(c) for c in calls[:2])
+    probe, label, one_off = (_flat(c) for c in calls[:3])
     assert f"--entrypoint {_HELPER} ghcr.io/example/bero_shape-db:v7.4.1 --version" in probe
+    assert "podman image inspect ghcr.io/example/bero_shape-db:v7.4.1" in label
     assert f"--user root --entrypoint {_HELPER} ghcr.io/example/bero_shape-db:v7.4.1 {_FILES} pgbackrest --output=json info" in one_off
     # No conf volume mounted by dk, no secret as a value: only the unit's file mounts.
     assert "--entrypoint pgbackrest" not in one_off
