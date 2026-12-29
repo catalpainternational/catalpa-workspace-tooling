@@ -396,6 +396,19 @@ for start_no in first second; do
 done
 docker rm -f -v "$c" >/dev/null 2>&1
 
+echo "== case 19: a command that starts with -c is a postgres command, as for the stock entrypoint"
+docker run -d --name "${prefix}-19" -e POSTGRES_PASSWORD="$PW" "$image" -c max_connections=57 >/dev/null 2>&1
+c="${prefix}-19"
+ready "$c" || bad "starts"
+expect "the setting reaches the server" "$(q "$c" 'show max_connections')" 57
+expect "the image's config file (and so conf.d) is used" "$(q "$c" 'show config_file')" /etc/postgresql/postgresql.conf
+expect "the first start reads the image's pg_hba.conf" "$(q "$c" 'show hba_file')" /etc/postgresql/pg_hba.conf
+docker rm -f -v "$c" >/dev/null 2>&1
+for flag in --version -V; do
+	expect_has "'$flag' still prints the version" "postgres (PostgreSQL) $PG_MAJOR" "$(docker run --rm "$image" $flag 2>/dev/null)"
+	expect_has "'postgres $flag' prints the version" "postgres (PostgreSQL) $PG_MAJOR" "$(docker run --rm "$image" postgres $flag 2>/dev/null)"
+done
+
 echo
 echo "passed: $pass  failed: $fail"
 [[ $fail -eq 0 ]]

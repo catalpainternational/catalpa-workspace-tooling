@@ -1,0 +1,1 @@
+- The catalpa db init library refuses a password that is not UTF-8 or holds a NUL byte, and an extension list with spaces or line breaks, before creating anything; `catalpa-db` also works when the superuser is named by `POSTGRES_USER_FILE` (#391).

@@ -3,7 +3,7 @@
 # or call a function from a shell: `catalpa-db create-role app --login --secret-file /run/secrets/app_pw`.
 #
 # Rules every function follows:
-#  - It runs psql over the unix socket as ${POSTGRES_USER:-postgres}, as whatever OS user runs it (postgres at
+#  - It runs psql over the unix socket as POSTGRES_USER (or POSTGRES_USER_FILE's content, else postgres), as whatever OS user runs it (postgres at
 #    init time; root or postgres under `docker exec`).
 #  - No value is pasted into SQL. Names reach SQL as psql variables (:"x" identifier, :'x' literal), so a quote or
 #    a space in a name is quoted correctly. No shell variable keeps a password, and it is never in argv or an
@@ -23,14 +23,25 @@ _catalpa_die() { # _catalpa_die CODE FUNCTION MESSAGE
 	exit "$1"
 }
 
+# The superuser's name: POSTGRES_USER, else the file POSTGRES_USER_FILE names (the stock entrypoint exports the
+# variable to init scripts only, so `docker exec` sees the *_FILE form), else postgres.
+_catalpa_superuser() {
+	local su=${POSTGRES_USER:-}
+	if [[ -z "$su" && -n "${POSTGRES_USER_FILE:-}" ]]; then
+		su=$(cat "$POSTGRES_USER_FILE") || _catalpa_die 65 superuser "cannot read POSTGRES_USER_FILE=$POSTGRES_USER_FILE"
+	fi
+	printf '%s' "${su:-postgres}"
+}
+
 # Run psql on database $1 (rest: psql args). SQL arrives on stdin. A session preamble keeps statements out of
 # the server log (statement, duration, sampled logging) and out of pg_stat_statements, whatever the server's
 # settings are (a superuser may set these per session; the last one works whether or not the extension is loaded). The stock
 # entrypoint exports the superuser password (PGPASSWORD, POSTGRES_PASSWORD) to init scripts; psql and the
 # commands it runs get neither.
 _catalpa_psql() {
-	local db=$1 dbarg
+	local db=$1 dbarg su
 	shift
+	su=$(_catalpa_superuser) || exit
 	# a name with `=` (or that looks like a URI) would be read by psql as a connection string: always pass the
 	# database as a quoted dbname=... connection string instead
 	dbarg=${db//\\/\\\\}
@@ -41,7 +52,7 @@ _catalpa_psql() {
 			"SET pg_stat_statements.track_utility = off;"
 		cat
 	} | env -u PGPASSWORD -u POSTGRES_PASSWORD -u PGHOST -u PGHOSTADDR -u PGSERVICE -u PGPASSFILE \
-		psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U "${POSTGRES_USER:-postgres}" -d "$dbarg" "$@"
+		psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -U "$su" -d "$dbarg" "$@"
 }
 
 # Scalar/boolean query: _catalpa_q DB [psql -v args...] with SQL on stdin; prints the single value.
@@ -109,6 +120,10 @@ _catalpa_validate_secret() { # kind arg fn label
 		[[ "$n" -eq 0 ]] || exit 12
 		n=$(_catalpa_secret_stream "$kind" "$arg" | grep -c '')
 		[[ "$n" -le 1 ]] || exit 13
+		n=$(_catalpa_secret_stream "$kind" "$arg" | tr -cd '\000' | wc -c)
+		[[ "$n" -eq 0 ]] || exit 14
+		# psql refuses to send bytes that are not UTF-8, AFTER the role has been created
+		_catalpa_secret_stream "$kind" "$arg" | iconv -f UTF-8 -t UTF-32 >/dev/null 2>&1 || exit 15
 	) || rc=$?
 	case $rc in
 	0) return 0 ;;
@@ -116,6 +131,8 @@ _catalpa_validate_secret() { # kind arg fn label
 	11) _catalpa_die 65 "$fn" "$what contains a carriage return (CR): write the secret without Windows line endings" ;;
 	12) _catalpa_die 65 "$fn" "$what starts with a byte-order mark (BOM)" ;;
 	13) _catalpa_die 65 "$fn" "$what holds more than one line" ;;
+	14) _catalpa_die 65 "$fn" "$what contains a NUL byte" ;;
+	15) _catalpa_die 65 "$fn" "$what is not valid UTF-8" ;;
 	*) _catalpa_die 65 "$fn" "$what could not be checked" ;;
 	esac
 }
@@ -242,6 +259,8 @@ catalpa_create_database() {
 		_catalpa_die 66 "$fn" "database $name exists with owner $cur, not $owner (not changed)"
 	fi
 	if [[ -n "$exts" ]]; then
+		# `read` stops at the first line break and would install only what came before it
+		[[ "$exts" != *[[:space:]]* ]] || _catalpa_die 64 "$fn" "the extension list must not hold spaces or line breaks"
 		IFS=',' read -r -a list <<<"$exts"
 		for e in "${list[@]}"; do
 			[[ -n "$e" ]] || _catalpa_die 64 "$fn" "empty extension name in --extensions $exts"
@@ -402,9 +421,7 @@ _catalpa_setup_load() {
 	esac
 
 	# the superuser and the database the stock entrypoint creates for it, before it has read any *_FILE
-	su=${POSTGRES_USER:-}
-	if [[ -z "$su" && -n "${POSTGRES_USER_FILE:-}" ]]; then su=$(cat "$POSTGRES_USER_FILE"); fi
-	su=${su:-postgres}
+	su=$(_catalpa_superuser) || exit
 	default_db=${POSTGRES_DB:-}
 	if [[ -z "$default_db" && -n "${POSTGRES_DB_FILE:-}" ]]; then default_db=$(cat "$POSTGRES_DB_FILE"); fi
 	default_db=${default_db:-$su}
@@ -435,6 +452,8 @@ _catalpa_setup_check_extensions() {
 	local fn=setup e need dir seen=" plpgsql " list=()
 	[[ -n "${CATALPA_DB_EXTENSIONS:-}" ]] || return 0
 	dir="/usr/share/postgresql/${PG_MAJOR}/extension"
+	[[ "$CATALPA_DB_EXTENSIONS" != *[[:space:]]* ]] ||
+		_catalpa_die 64 "$fn" "CATALPA_DB_EXTENSIONS must be a comma list without spaces or line breaks (a YAML block scalar adds one)"
 	IFS=',' read -r -a list <<<"$CATALPA_DB_EXTENSIONS"
 	for e in "${list[@]}"; do
 		[[ "$e" =~ ^[A-Za-z0-9_-]+$ ]] || _catalpa_die 64 "$fn" "bad extension name '$e' in CATALPA_DB_EXTENSIONS (a comma list without spaces)"

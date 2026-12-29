@@ -135,7 +135,9 @@ put /tmp/s2nl $'\n'
 put /tmp/s2empty ''
 put /tmp/s2ws $'  \t '
 put /tmp/s2multi $'line1\nline2'
-for f in s2cr s2bom s2nl s2empty s2ws s2multi; do
+put /tmp/s2latin1 $'p\xe9ss'
+printf 'pa\0ss' | docker exec -i "$C" sh -c 'cat >/tmp/s2nul && chmod 0644 /tmp/s2nul'
+for f in s2cr s2bom s2nl s2empty s2ws s2multi s2latin1 s2nul; do
 	run lib create-role "rbad_$f" --login --secret-file "/tmp/$f"
 	expect "$f: exit 65" "$rc" 65
 	expect_has "$f: names the file" "/tmp/$f" "$out"
@@ -146,6 +148,10 @@ done
 echo "== 3: missing and unreadable files (65)"
 run lib create-role r3 --login --secret-file /tmp/does-not-exist
 expect "missing: exit 65" "$rc" 65
+put /tmp/utf8 $'p\xc3\xa9ss-\xe2\x82\xac'
+run lib create-role r3u --login --secret-file /tmp/utf8
+expect "a UTF-8 password (non-ASCII) is accepted" "$rc" 0
+expect "... and logs in" "$(login_ok r3u $'p\xc3\xa9ss-\xe2\x82\xac')" yes
 put /tmp/rootonly rootsecret 0400
 run lib create-role r3 --login --secret-file /tmp/rootonly
 expect "root-only 0400 as postgres: exit 65" "$rc" 65
@@ -631,6 +637,8 @@ mkdir -p "$work/s22"
 for n in postgres_password app mb zabbix; do printf '%s' "pw22-$n" >"$work/s22/$n"; done
 : >"$work/s22/empty"
 printf 'crlf\r\n' >"$work/s22/crlf"
+printf 'p\351ss' >"$work/s22/latin1"
+printf boss >"$work/s22/superuser"
 chmod 0644 "$work"/s22/*
 # the settings every case starts from (bero's shape, plus extensions); a later -e of the same name wins
 base22=(-v "$work/s22:/run/secrets:ro" -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password)
@@ -725,6 +733,70 @@ ready "$cx" || { bad "22 seed starts"; docker logs "$cx" 2>&1 | tail -5 | sed 's
 expect "the seed script found the role and database" "$(as dj djdb 'select count(*) from seeded')" 0
 down22
 
+echo "-- metabase WITHOUT cross read: neither app role reads the other's tables"
+up22 nocross -e CATALPA_DB_SETUP=owner "${app22[@]}" -e METABASE_DB=mbdb -e METABASE_DB_USER=mb -e METABASE_DB_PASSWORD_FILE=/run/secrets/mb
+as dj djdb 'create table t_dj(i int)' >/dev/null
+as mb mbdb 'create table t_mb(i int)' >/dev/null
+expect_has "metabase cannot read the app's table" "permission denied" "$(as mb djdb 'select count(*) from t_dj')"
+expect_has "the app cannot read metabase's table" "permission denied" "$(as dj mbdb 'select count(*) from t_mb')"
+run docker exec "$cx" catalpa-db setup-grants
+expect "setup-grants exits 0" "$rc" 0
+expect_has "... and still grants no cross read" "permission denied" "$(as mb djdb 'select count(*) from t_dj')"
+down22
+
+echo "-- grant-all with metabase: both app roles get the grants on their own database"
+up22 grantmb -e CATALPA_DB_SETUP=grant-all "${app22[@]}" -e METABASE_DB=mbdb -e METABASE_DB_USER=mb -e METABASE_DB_PASSWORD_FILE=/run/secrets/mb
+su22 'create table by_su(i int)' djdb >/dev/null
+su22 'create table by_su(i int)' mbdb >/dev/null
+expect "the app may write a superuser's table" "$(as dj djdb 'insert into by_su values (1)')" "INSERT 0 1"
+expect "metabase may write a superuser's table in its own database" "$(as mb mbdb 'insert into by_su values (1)')" "INSERT 0 1"
+down22
+
+echo "-- setup-grants leaves passwords alone"
+up22 pw -e CATALPA_DB_SETUP=owner "${full22[@]}"
+for r in dj mb zabbix; do su22 "alter role $r password 'changed22'" >/dev/null; done
+run docker exec "$cx" catalpa-db setup-grants
+expect "setup-grants exits 0" "$rc" 0
+for r in "dj djdb" "mb mbdb" "zabbix djdb"; do
+	read -r u db <<<"$r"
+	expect "$u keeps the changed password" "$(net_login "$u" changed22 "$db")" 1
+done
+down22
+
+echo "-- zabbix without metabase"
+up22 zbx -e CATALPA_DB_SETUP=owner "${app22[@]}" -e ZABBIX_PASSWORD_FILE=/run/secrets/zabbix
+as dj djdb 'create table t_dj(i int)' >/dev/null
+expect "zabbix logs in" "$(net_login zabbix pw22-zabbix djdb)" 1
+expect "zabbix reads the app's table" "$(as zabbix djdb 'select count(*) from t_dj')" 0
+expect "zabbix is in pg_monitor" "$(su22 "select pg_has_role('zabbix', 'pg_monitor', 'member')")" t
+expect "no second database" "$(su22 "select count(*) from pg_database where datname='mbdb'")" 0
+down22
+
+echo "-- the superuser named by POSTGRES_USER_FILE"
+up22 boss -e POSTGRES_USER_FILE=/run/secrets/superuser -e CATALPA_DB_SETUP=owner "${app22[@]}"
+expect "the app role logs in" "$(net_login dj pw22-app djdb)" 1
+run docker exec "$cx" catalpa-db setup-grants
+expect "setup-grants exits 0" "$rc" 0
+run docker exec "$cx" catalpa-db describe
+expect "describe (the library under docker exec) exits 0" "$rc" 0
+down22
+
+echo "-- a project script that sorts BEFORE the default init is named at first init"
+cx="${prefix}-22-order"
+docker create --name "$cx" "${base22[@]}" -e CATALPA_DB_SETUP=owner "${app22[@]}" "$image" >/dev/null
+printf 'select 1;\n' >"$work/one.sql"
+chmod 644 "$work/one.sql"
+for f in 01-early.sql 100-seed.sql 10_b.sql 20-late.sql 99-late.sql seed.sql; do docker cp "$work/one.sql" "$cx:/docker-entrypoint-initdb.d/$f" >/dev/null; done
+docker start "$cx" >/dev/null
+ready "$cx" || bad "22 order starts"
+logs=$(docker logs "$cx" 2>&1)
+ran=$(sed -n 's|.*running /docker-entrypoint-initdb.d/||p' <<<"$logs" | tr '\n' ' ')
+expect "the order the stock entrypoint runs them in" "$ran" "01-early.sql 100-seed.sql 10_b.sql 10-catalpa-setup.sh 20-late.sql 99-late.sql seed.sql "
+warned=$(grep 'BEFORE the default init' <<<"$logs")
+for f in 01-early.sql 100-seed.sql 10_b.sql; do expect_has "warns about $f" "/$f runs" "$warned"; done
+for f in 20-late.sql 99-late.sql seed.sql; do expect_not "no warning about $f" "/$f runs" "$warned"; done
+down22
+
 echo "-- --user postgres"
 up22 nonroot --user postgres -e CATALPA_DB_SETUP=owner "${app22[@]}"
 expect "the app role logs in" "$(net_login dj pw22-app djdb)" 1
@@ -756,6 +828,9 @@ refused "no password file variable" 65 "DJANGO_DB_PASSWORD_FILE" -e DJANGO_DB_PA
 refused "missing app secret" 65 "does not exist" -e DJANGO_DB_PASSWORD_FILE=/run/secrets/missing
 refused "empty app secret" 65 "holds no value" -e DJANGO_DB_PASSWORD_FILE=/run/secrets/empty
 refused "CR in the metabase secret" 65 "carriage return" -e METABASE_DB_PASSWORD_FILE=/run/secrets/crlf
+refused "a password file that is not UTF-8" 65 "not valid UTF-8" -e METABASE_DB_PASSWORD_FILE=/run/secrets/latin1
+refused "a newline in CATALPA_DB_EXTENSIONS" 64 "CATALPA_DB_EXTENSIONS" -e $'CATALPA_DB_EXTENSIONS=pg_trgm,\ncube'
+refused "a trailing newline in CATALPA_DB_EXTENSIONS" 64 "CATALPA_DB_EXTENSIONS" -e $'CATALPA_DB_EXTENSIONS=pg_trgm\n'
 refused "missing zabbix secret" 65 "does not exist" -e ZABBIX_PASSWORD_FILE=/run/secrets/missing
 refused "root-only secret" 65 "not readable" -v "$rootonly:/rootonly:ro" -e METABASE_DB_PASSWORD_FILE=/rootonly/s
 refused "no metabase role name" 64 "METABASE_DB_USER" -e METABASE_DB_USER=
@@ -773,6 +848,14 @@ refused "CROSS_READ without metabase" 64 "METABASE_DB" -e METABASE_DB=
 refused "unavailable extension" 66 "postgis" -e CATALPA_DB_EXTENSIONS=pg_trgm,postgis
 refused "extension without the one it needs" 66 "cube" -e CATALPA_DB_EXTENSIONS=earthdistance
 refused "a bad extension name" 64 "extension" -e 'CATALPA_DB_EXTENSIONS=../x'
+c="${prefix}-22-rc"
+docker run -d --name "$c" -v "$vol22:$mnt22" "${base22[@]}" -e CATALPA_DB_SETUP=owner "${full22[@]}" \
+	-e DJANGO_DB_PASSWORD_FILE=/run/secrets/missing "$image" -c max_connections=57 >/dev/null 2>&1
+expect "command starting with -c, missing secret: exit 65" "$(exited "$c")" 65
+expect "... the data volume is still empty" "$(docker run --rm -v "$vol22:/v" --entrypoint sh "$image" -c 'find /v -name PG_VERSION | wc -l' | tr -d ' ')" 0
+docker rm -f -v "$c" >/dev/null 2>&1
+# (a failure of that case leaves a cluster behind: start the rest from an empty volume)
+docker volume rm -f "$vol22" >/dev/null && docker volume create "$vol22" >/dev/null
 mkdir -p "$work/empty-initdb"
 refused "the image's script hidden by a mount" 64 "10-catalpa-setup.sh" -v "$work/empty-initdb:/docker-entrypoint-initdb.d:ro"
 echo "-- ... and the same volume starts once the cause is fixed; a bad value then is ignored (not a new cluster)"

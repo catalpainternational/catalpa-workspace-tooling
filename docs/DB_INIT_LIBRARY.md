@@ -46,8 +46,9 @@ db:
   command: ["postgres", "-c", "max_connections=200"]
 ```
 
-(The volume, health check and pgBackRest settings are as for any project.) Keep the leading `"postgres"` in
-`command`: without it the image's `postgresql.conf`, and so `conf.d`, is not used.
+(The volume, health check and pgBackRest settings are as for any project.) A `command` that starts with `-c` is
+read as a `postgres` command, as the stock image does (published `1.0.0` then skips its `postgresql.conf`, and so
+`conf.d`: keep the leading `"postgres"` there).
 
 **Nothing happens unless `CATALPA_DB_SETUP` is set**, and it only happens on a new cluster.
 
@@ -62,7 +63,7 @@ db:
 | `ZABBIX_PASSWORD_FILE` | when set: role `zabbix`, member of `pg_monitor`, may read both databases |
 | `CATALPA_DB_EXTENSIONS` | comma list without spaces, app database; an extension that needs another is listed after it (`cube,earthdistance`) |
 
-Passwords come from files only; there is no `..._PASSWORD` variable form. "Read" means the `public` schema, as in
+Passwords come from files only (one line of UTF-8); there is no `..._PASSWORD` variable form. "Read" means the `public` schema, as in
 `catalpa_grant_readonly`.
 
 **Checked before anything is created.** On a new cluster the entrypoint checks the value, every name, every secret
@@ -80,20 +81,27 @@ among others: the superuser as an app role; `postgres`, `template0`, `template1`
   that fails to install for a reason its control file does not say.
 
 **With your own init scripts.** The default init is `/docker-entrypoint-initdb.d/10-catalpa-setup.sh`. The stock
-entrypoint runs the directory in name order, so a script that needs these roles and databases (seed data, another
-schema) must sort after `10-`, e.g. `20-seed.sh`; `01-...` runs before they exist. Add scripts with `COPY`; mounting
-a directory over it hides the default init.
+entrypoint runs the directory in name order, so give a script that needs these roles and databases (seed data,
+another schema) a **two-digit prefix from `20-` to `99-`**, e.g. `20-seed.sh`. "After `10-`" is not enough: the
+order is the `en_US.utf8` one, in which `100-seed.sh` and `10_b.sh` also run before the default init, as `01-...`
+does. At first init the entrypoint warns about each script that will run before it. Add scripts with `COPY`;
+mounting a directory over it hides the default init.
 
 **After a restore**, `docker exec db catalpa-db setup-grants` re-applies the grants from the same variables. It
 creates no role or database, reads no password and grants nothing if a role or database is missing (66). It does not
-change ownership (it warns) or install extensions. With `owner`, the app role's rights on its own tables come from
-owning them, so restore with the ownership kept, or with `--role`.
+install extensions.
+
+**It fixes grants, not ownership.** With `owner`, the app role's rights on its own tables come from owning them. A
+restore run as the superuser without `--role` (and without the dump's ownership) leaves them owned by the superuser:
+`setup-grants` then **exits 0 and the app still cannot read its tables**. Restore with `--role`, or with the
+ownership kept. It warns only when a whole database has another owner, not a table.
 
 There are no further options. A project that needs something else writes its own init script with the functions below.
 
 ## Conventions
 
-- **Socket only, as the superuser.** psql connects over the unix socket as `${POSTGRES_USER:-postgres}`. (A restore
+- **Socket only, as the superuser.** psql connects over the unix socket as `POSTGRES_USER` (or the content of
+  `POSTGRES_USER_FILE`, else `postgres`). (A restore
   script run with `docker exec` therefore needs the socket to accept the superuser: the image's `pg_hba.conf` does.)
 - **No value is pasted into SQL.** Names reach SQL as psql variables (`:"x"` identifier, `:'x'` literal), so a name with a
   space, a quote or an `=` is handled correctly (the database name is passed to psql as a quoted `dbname=...`
@@ -104,7 +112,7 @@ There are no further options. A project that needs something else writes its own
 - **Failure exits** (it does not `return`: the functions are meant to stop an init script) with a message
   `catalpa-db: <function>: <what>` on stderr and a code: **64** usage (bad flag, empty or invalid name, no password
   source, a `--password-env` name the library cannot read), **65** secret problem (missing, not a regular file,
-  unreadable, empty, CR, BOM, several lines, two sources), **66** database problem (psql refused, role/database/extension
+  unreadable, empty, CR, BOM, several lines, a NUL byte, not UTF-8, two sources), **66** database problem (psql refused, role/database/extension
   not there, owner mismatch). 64 and 65 mean the same as in `pgbackrest-secret-conf`; its 66 is "could not write the
   output", here it is "the database said no". The exit ends the calling script even when the call sits in an `if` or
   after `||` (a function cannot be "tried"), and under `set -e` as well; do not call one inside `$(...)`, where it
