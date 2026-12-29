@@ -21,9 +21,11 @@ assumes of it is [docs/DB_IMAGE_CONTRACT.md](../../docs/DB_IMAGE_CONTRACT.md); t
   `BERO_PGBACKREST_SECRET_FILES=1` is accepted as a deprecated alias, with a warning, for contract 1; when
   `CATALPA_PGBACKREST_SECRET_FILES` is set (non-empty) it decides and the alias is ignored.
 - `pg_hba.conf`: the image's own file (socket and loopback TCP trusted for **all** users, `postgres` included; SCRAM
-  for everything else) replaces `$PGDATA/pg_hba.conf` at every start of an existing cluster. The first start of a
-  new cluster uses the stock entrypoint's file, so the image's rules apply from the second start. It is not
-  project-customisable without changing the image.
+  for everything else) replaces `$PGDATA/pg_hba.conf` at every start of an existing cluster. On the first start of a
+  new cluster the entrypoint passes `-c hba_file=/etc/postgresql/pg_hba.conf`, so the same rules apply from the
+  start, including with `POSTGRES_HOST_AUTH_METHOD=trust` (published `1.0.0` uses the stock file until the second
+  start). It is not project-customisable without changing the image. A project's own
+  `99-sync-pg-hba.sh` is no longer needed once it is on an image with this, and does no harm.
 - No default init script. At first init, if `/docker-entrypoint-initdb.d` has no `*.sh`, `*.sql` or `*.sql.gz` (the
   stock entrypoint runs those), the entrypoint prints one notice line. Projects `COPY` their own init scripts there.
 - Labels: `io.catalpa.db.contract=1`, `io.catalpa.db.flavour=plain`, `io.catalpa.db.pg-major`,

@@ -1,0 +1,1 @@
+- The catalpa db image uses its own `pg_hba.conf` from the first start of a new cluster, not only from the second, so `POSTGRES_HOST_AUTH_METHOD=trust` no longer opens a new database to the network until its first restart (#391).

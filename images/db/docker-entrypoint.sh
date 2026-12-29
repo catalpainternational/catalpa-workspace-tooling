@@ -76,6 +76,7 @@ _write_postgresql_conf
 # Canonical pg_hba is baked at /etc/postgresql/pg_hba.conf. PostgreSQL defaults to
 # $PGDATA/pg_hba.conf, and docker-library/postgres only ever appends to that file — so the
 # server must read our rules from PGDATA. Sync before each postgres start (existing volumes).
+# A NEW cluster has no PGDATA yet: its first start gets hba_file on the command line instead (at the end).
 _sync_pg_hba_to_pgdata() {
 	local pgdata="${_pgdata}"
 	if [[ -f "$pgdata/PG_VERSION" ]]; then
@@ -235,9 +236,15 @@ _notice_no_init_scripts() {
 _notice_no_init_scripts "$@"
 
 # Always use the image postgresql.conf (include_dir + optional host-mounted conf.d).
+# First start of a new cluster: initdb writes its own pg_hba.conf and there is nothing to sync into yet, so
+# point the server at the image's file. The stock entrypoint passes these arguments to both the temporary
+# init server and the server that follows. It does not depend on an init script, which a directory mounted
+# over /docker-entrypoint-initdb.d would hide. Before "$@", so a project's own `-c hba_file=` still wins.
 if [[ "${1:-}" == 'postgres' ]]; then
   shift
-  set -- postgres -c "config_file=/etc/postgresql/postgresql.conf" "$@"
+  _first_start_hba=()
+  [[ -s "${_pgdata}/PG_VERSION" ]] || _first_start_hba=(-c "hba_file=/etc/postgresql/pg_hba.conf")
+  set -- postgres -c "config_file=/etc/postgresql/postgresql.conf" ${_first_start_hba[@]+"${_first_start_hba[@]}"} "$@"
 fi
 
 exec /usr/local/bin/docker-entrypoint.sh "$@"

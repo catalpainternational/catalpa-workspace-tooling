@@ -39,6 +39,7 @@ fail=0
 cleanup() {
 	docker ps -aq --filter "name=${prefix}-" | xargs -r docker rm -f -v >/dev/null 2>&1 || true
 	docker volume ls -q --filter "name=${prefix}-" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
+	docker network rm "${prefix}-net" >/dev/null 2>&1 || true
 	[[ $built_here -eq 0 ]] || docker image rm -f "$image" >/dev/null 2>&1 || true
 	rm -rf "$work"
 }
@@ -347,6 +348,53 @@ else
 	expect "data untouched" "$(docker exec -u postgres "$c" psql -U postgres -Atc 'select i from keep' 2>/dev/null)" 7
 	docker rm -f -v "$c" >/dev/null 2>&1
 fi
+
+echo "== case 16: a new cluster uses the image's pg_hba.conf from its FIRST start, seen from the network"
+net="${prefix}-net"
+docker network create "$net" >/dev/null
+# netlogin SERVER PASSWORD: select 1 as postgres from another container (not loopback); empty PASSWORD = none sent
+netlogin() { docker run --rm --network "$net" -e PGPASSWORD="$2" -e PGCONNECT_TIMEOUT=5 --entrypoint psql "$image" -h "$1" -U postgres -d postgres -w -Atc 'select 1' 2>/dev/null; }
+q() { docker exec -u postgres "$1" psql -Atc "$2" 2>/dev/null; }
+# POSTGRES_HOST_AUTH_METHOD=trust makes the stock entrypoint's own file trust the whole network
+c=$(start 16 --network "$net" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_PASSWORD="$PW")
+ready "$c" || bad "starts"
+expect "first start: network login without a password is refused" "$(netlogin "$c" '')" ""
+expect "first start: network login with a wrong password is refused" "$(netlogin "$c" wrong)" ""
+expect "first start: network login with the password works" "$(netlogin "$c" "$PW")" 1
+expect "first start: the server reads the image's file" "$(q "$c" 'show hba_file')" /etc/postgresql/pg_hba.conf
+docker restart "$c" >/dev/null 2>&1
+ready "$c" || bad "restarts"
+expect "second start: network login without a password is still refused" "$(netlogin "$c" '')" ""
+expect "second start: the server reads PGDATA again (the synced copy)" "$(q "$c" 'show hba_file')" "$(docker exec "$c" sh -c 'echo $PGDATA')/pg_hba.conf"
+docker rm -f -v "$c" >/dev/null 2>&1
+
+echo "== case 17: a project that still ships its own 99-sync-pg-hba.sh keeps working"
+mkdir -p "$work/synchba"
+cat >"$work/synchba/99-sync-pg-hba.sh" <<'EOS'
+#!/usr/bin/env bash
+set -euo pipefail
+cp -f /etc/postgresql/pg_hba.conf "$PGDATA/pg_hba.conf"
+chmod 644 "$PGDATA/pg_hba.conf"
+EOS
+chmod -R 0755 "$work/synchba"
+c=$(start 17 --network "$net" -v "$work/synchba:/docker-entrypoint-initdb.d:ro" -e POSTGRES_PASSWORD="$PW")
+if ready "$c"; then ok "starts"; else bad "starts"; docker logs "$c" 2>&1 | tail -3 | sed 's/^/      /'; fi
+expect "network login with the password works" "$(netlogin "$c" "$PW")" 1
+expect "network login without a password is refused" "$(netlogin "$c" '')" ""
+docker rm -f -v "$c" >/dev/null 2>&1
+
+echo "== case 18: compose's command: [postgres, -c, name=value] reaches the server, on the first start and later"
+# the same argv compose's `command:` gives the entrypoint
+docker run -d --name "${prefix}-18" -e POSTGRES_PASSWORD="$PW" "$image" postgres -c max_connections=57 -c work_mem=9MB >/dev/null 2>&1
+c="${prefix}-18"
+for start_no in first second; do
+	ready "$c" || bad "$start_no start"
+	expect "$start_no start: max_connections" "$(q "$c" 'show max_connections')" 57
+	expect "$start_no start: work_mem" "$(q "$c" 'show work_mem')" 9MB
+	expect "$start_no start: the image's config file (and so conf.d) is still used" "$(q "$c" 'show config_file')" /etc/postgresql/postgresql.conf
+	docker restart "$c" >/dev/null 2>&1
+done
+docker rm -f -v "$c" >/dev/null 2>&1
 
 echo
 echo "passed: $pass  failed: $fail"

@@ -59,6 +59,8 @@ RUN mkdir -p /etc/postgresql/conf.d \
     && chown postgres:postgres /etc/postgresql /etc/postgresql/conf.d
 
 COPY pg_hba.conf /etc/postgresql/pg_hba.conf
+# The server (user postgres) reads this file itself on a new cluster's first start: not the checkout's umask.
+RUN chmod 0644 /etc/postgresql/pg_hba.conf
 COPY pgbackrest.conf /etc/pgbackrest/pgbackrest.conf
 # conf.d is populated by a named volume (deploy tooling) or the entrypoint stub: no image files here.
 RUN mkdir -p /etc/pgbackrest/conf.d \
