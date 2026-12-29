@@ -6,7 +6,8 @@ Library version **1** (`CATALPA_DB_INIT_LIB=1`, label `io.catalpa.db.init-lib=1`
 
 Every project's `01-init.sh` creates roles, databases, extensions and grants, and each does it a little differently
 (some paste values into SQL, one defaults the `zabbix` password). The library is the common part. The image runs
-no init by itself: a project puts its own script in `/docker-entrypoint-initdb.d/` and calls the functions.
+no init unless asked: a project either sets `CATALPA_DB_SETUP` for the [default init](#the-default-init-opt-in), or
+puts its own script in `/docker-entrypoint-initdb.d/` and calls the functions.
 
 ```bash
 #!/usr/bin/env bash
@@ -24,6 +25,71 @@ database (`owner-model.sh`), a grant-ALL app database (`grant-all.sh`), and app 
 cross-database reads (`cross-db.sh`). The same functions run from a shell: `docker exec db catalpa-db create-role ...`
 (dash for underscore, no `catalpa_` prefix). Both work as root (`docker exec` default) and in a container started
 with `user: postgres`.
+
+## The default init (opt-in)
+
+For the common shapes a project needs no script and no Dockerfile: it names the image in compose, gives the `db`
+service the variables below and mounts the password secrets. Images from `1.1.0` on carry the label
+`io.catalpa.db.setup=1`.
+
+```yaml
+db:
+  image: ghcr.io/catalpainternational/catalpa-postgres@sha256:...
+  environment:
+    POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    CATALPA_DB_SETUP: owner
+    DJANGO_DB: app_db
+    DJANGO_DB_USER: app
+    DJANGO_DB_PASSWORD_FILE: /run/secrets/django_db_password
+  secrets: [postgres_password, django_db_password]
+  # server settings, if any:
+  command: ["postgres", "-c", "max_connections=200"]
+```
+
+(The volume, health check and pgBackRest settings are as for any project.) Keep the leading `"postgres"` in
+`command`: without it the image's `postgresql.conf`, and so `conf.d`, is not used.
+
+**Nothing happens unless `CATALPA_DB_SETUP` is set**, and it only happens on a new cluster.
+
+| Variable | Meaning |
+|---|---|
+| `CATALPA_DB_SETUP` | `owner`: each app role owns its database. `grant-all`: the same, plus `catalpa_grant_app_all`, which also covers tables and sequences the superuser creates (a restore as `postgres`). |
+| `DJANGO_APP_DB`, else `DJANGO_DB` | app database (required) |
+| `DJANGO_APP_DB_USER`, else `DJANGO_DB_USER` | app role (required) |
+| `DJANGO_APP_DB_PASSWORD_FILE`, else `DJANGO_DB_PASSWORD_FILE` | its password (required) |
+| `METABASE_DB`, `METABASE_DB_USER`, `METABASE_DB_PASSWORD_FILE` | a second database and role, when `METABASE_DB` is set; `CATALPA_DB_SETUP` applies to it too |
+| `CATALPA_DB_CROSS_READ=1` | each of the two roles may read the other's database |
+| `ZABBIX_PASSWORD_FILE` | when set: role `zabbix`, member of `pg_monitor`, may read both databases |
+| `CATALPA_DB_EXTENSIONS` | comma list without spaces, app database; an extension that needs another is listed after it (`cube,earthdistance`) |
+
+Passwords come from files only; there is no `..._PASSWORD` variable form. "Read" means the `public` schema, as in
+`catalpa_grant_readonly`.
+
+**Checked before anything is created.** On a new cluster the entrypoint checks the value, every name, every secret
+file (readable by `postgres`) and every extension before `initdb`. If one is wrong the container exits (64, 65 or
+66), the data volume stays empty, and the next start works once it is fixed: there is no volume to remove. It refuses,
+among others: the superuser as an app role; `postgres`, `template0`, `template1` or `POSTGRES_DB` as an app database
+(**leave `POSTGRES_DB` unset or `postgres`**); the same role or database twice; something mounted over
+`/docker-entrypoint-initdb.d`.
+
+**What can still fail half way**, leaving a non-empty volume that the next start skips (remove it and start again):
+
+- your own init script, before or after the default one;
+- a database your earlier script already created with another owner;
+- the server during the init: a full disk, running out of memory, the container stopped or killed, an extension
+  that fails to install for a reason its control file does not say.
+
+**With your own init scripts.** The default init is `/docker-entrypoint-initdb.d/10-catalpa-setup.sh`. The stock
+entrypoint runs the directory in name order, so a script that needs these roles and databases (seed data, another
+schema) must sort after `10-`, e.g. `20-seed.sh`; `01-...` runs before they exist. Add scripts with `COPY`; mounting
+a directory over it hides the default init.
+
+**After a restore**, `docker exec db catalpa-db setup-grants` re-applies the grants from the same variables. It
+creates no role or database, reads no password and grants nothing if a role or database is missing (66). It does not
+change ownership (it warns) or install extensions. With `owner`, the app role's rights on its own tables come from
+owning them, so restore with the ownership kept, or with `--role`.
+
+There are no further options. A project that needs something else writes its own init script with the functions below.
 
 ## Conventions
 
@@ -115,10 +181,10 @@ code); the normal checks already catch empty files and variables with 65, so thi
 
 ## What is tested, and what is not
 
-`images/db/tests/test-init-lib.sh` (CI: PG 17 and 18, amd64 and arm64) runs 216 checks on a throwaway container:
+`images/db/tests/test-init-lib.sh` (CI: PG 17 and 18, amd64 and arm64) runs 324 checks on throwaway containers:
 every function; each refusal and its exit code; passwords containing `' " $ \`, a space and a backtick (and a scram login
-with each over TCP); re-runs; the three examples against golden `describe` files; an init-time failure; root and
-`--user postgres`.
+with each over TCP); re-runs; the three examples and the default init against golden `describe` files; the default init's
+refusals (the volume stays empty) and `setup-grants`; an init-time failure; root and `--user postgres`.
 
 The secret checks each have a **planted** run that must see a deliberately placed sentinel, to show the check can
 fail: the environment and argv samplers (each of the two samplers must find its own planted process), a second copy of

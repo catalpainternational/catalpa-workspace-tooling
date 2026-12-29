@@ -14,7 +14,7 @@
 #    The one function meant for `if` is table_exists, which RETURNS 1 for "no" and exits only on a real error.
 #    (Same 64/65 meaning as pgbackrest-secret-conf; 66 there is "could not write the output", here "the database
 #    refused or does not have it".)
-#  - Nothing here touches template1, has a flag for SUPERUSER, or lets a role join a superuser role.
+#  - Nothing here touches template1 (the default init refuses it as a database), has a flag for SUPERUSER, or lets a role join a superuser role.
 # The library sets no shell options: the calling script sets its own.
 CATALPA_DB_INIT_LIB=1
 
@@ -364,4 +364,152 @@ SELECT 'relation ' || n.nspname || '.' || c.relname || ' kind=' || c.relkind::te
 ORDER BY 1;
 SQL
 	done <<<"$dbs"
+}
+
+# --- the opt-in default init (CATALPA_DB_SETUP) ----------------------------------------------------------------
+# /docker-entrypoint-initdb.d/10-catalpa-setup.sh calls _catalpa_setup_run; the entrypoint calls
+# _catalpa_setup_check before initdb, so that a wrong setting or secret leaves the data volume empty;
+# `catalpa-db setup-grants` calls catalpa_setup_grants. The variables are in docs/DB_INIT_LIBRARY.md.
+
+# Read the settings into _cs_* and check the mode and every name. Needs no server and reads no secret.
+_catalpa_setup_load() {
+	local fn=setup r d su default_db
+	_cs_mode=${CATALPA_DB_SETUP:-}
+	case "$_cs_mode" in
+	owner | grant-all) ;;
+	'') _catalpa_die 64 "$fn" "CATALPA_DB_SETUP is not set (owner or grant-all)" ;;
+	*) _catalpa_die 64 "$fn" "CATALPA_DB_SETUP must be owner or grant-all, not '$_cs_mode'" ;;
+	esac
+	_cs_app_db=${DJANGO_APP_DB:-${DJANGO_DB:-}}
+	_cs_app_user=${DJANGO_APP_DB_USER:-${DJANGO_DB_USER:-}}
+	[[ -n "$_cs_app_db" ]] || _catalpa_die 64 "$fn" "no app database name: set DJANGO_APP_DB or DJANGO_DB"
+	[[ -n "$_cs_app_user" ]] || _catalpa_die 64 "$fn" "no app role name: set DJANGO_APP_DB_USER or DJANGO_DB_USER"
+	_cs_mb_db=${METABASE_DB:-} _cs_mb_user=""
+	if [[ -n "$_cs_mb_db" ]]; then
+		_cs_mb_user=${METABASE_DB_USER:-}
+		[[ -n "$_cs_mb_user" ]] || _catalpa_die 64 "$fn" "METABASE_DB is set but METABASE_DB_USER is not"
+	fi
+	_cs_zabbix=""
+	[[ -z "${ZABBIX_PASSWORD_FILE:-}" ]] || _cs_zabbix=zabbix
+	_cs_cross=0
+	case "${CATALPA_DB_CROSS_READ:-}" in
+	'' | 0) ;;
+	1)
+		[[ -n "$_cs_mb_db" ]] || _catalpa_die 64 "$fn" "CATALPA_DB_CROSS_READ=1 needs a second database: METABASE_DB is not set"
+		_cs_cross=1
+		;;
+	*) _catalpa_die 64 "$fn" "CATALPA_DB_CROSS_READ must be 1, 0 or unset, not '$CATALPA_DB_CROSS_READ'" ;;
+	esac
+
+	# the superuser and the database the stock entrypoint creates for it, before it has read any *_FILE
+	su=${POSTGRES_USER:-}
+	if [[ -z "$su" && -n "${POSTGRES_USER_FILE:-}" ]]; then su=$(cat "$POSTGRES_USER_FILE"); fi
+	su=${su:-postgres}
+	default_db=${POSTGRES_DB:-}
+	if [[ -z "$default_db" && -n "${POSTGRES_DB_FILE:-}" ]]; then default_db=$(cat "$POSTGRES_DB_FILE"); fi
+	default_db=${default_db:-$su}
+
+	for r in "$_cs_app_user" ${_cs_mb_user:+"$_cs_mb_user"}; do
+		_catalpa_check_name "$fn" role "$r" role
+		case "$r" in
+		public | none) _catalpa_die 64 "$fn" "role name '$r' is reserved by Postgres" ;;
+		"$su" | postgres) _catalpa_die 64 "$fn" "role '$r' is the superuser: an app needs a role of its own" ;;
+		esac
+	done
+	for d in "$_cs_app_db" ${_cs_mb_db:+"$_cs_mb_db"}; do
+		_catalpa_check_name "$fn" database "$d"
+		case "$d" in
+		postgres | template0 | template1 | "$default_db")
+			_catalpa_die 64 "$fn" "database '$d' cannot be an app database: postgres, template0, template1 and POSTGRES_DB are the server's own (leave POSTGRES_DB unset or set it to postgres)"
+			;;
+		esac
+	done
+	[[ "$_cs_app_db" != "$_cs_mb_db" ]] || _catalpa_die 64 "$fn" "the app and Metabase databases must differ"
+	if [[ "$_cs_app_user" == "$_cs_mb_user" || "$_cs_app_user" == "$_cs_zabbix" || (-n "$_cs_zabbix" && "$_cs_mb_user" == "$_cs_zabbix") ]]; then
+		_catalpa_die 64 "$fn" "the app, Metabase and zabbix roles must differ"
+	fi
+}
+
+# Every extension in CATALPA_DB_EXTENSIONS is in the image, and what it requires is listed before it.
+_catalpa_setup_check_extensions() {
+	local fn=setup e need dir seen=" plpgsql " list=()
+	[[ -n "${CATALPA_DB_EXTENSIONS:-}" ]] || return 0
+	dir="/usr/share/postgresql/${PG_MAJOR}/extension"
+	IFS=',' read -r -a list <<<"$CATALPA_DB_EXTENSIONS"
+	for e in "${list[@]}"; do
+		[[ "$e" =~ ^[A-Za-z0-9_-]+$ ]] || _catalpa_die 64 "$fn" "bad extension name '$e' in CATALPA_DB_EXTENSIONS (a comma list without spaces)"
+		[[ -f "$dir/$e.control" ]] || _catalpa_die 66 "$fn" "extension '$e' is not available in this image (is this the plain flavour?)"
+		for need in $(sed -n "s/^requires[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" "$dir/$e.control" | tr ',' ' '); do
+			[[ "$seen" == *" $need "* ]] || _catalpa_die 66 "$fn" "extension '$e' needs '$need': list '$need' before it in CATALPA_DB_EXTENSIONS"
+		done
+		seen+="$e "
+	done
+}
+
+_catalpa_setup_password_file() { # ROLE PATH VARIABLE-NAMES
+	[[ -n "$2" ]] || _catalpa_die 65 setup "no password file for role $1: set $3 (the default init takes passwords from files only)"
+	_catalpa_validate_secret file "$2" setup "role $1"
+}
+
+# Everything that can be checked without a server: run before anything is created.
+_catalpa_setup_check() {
+	_catalpa_setup_load
+	_cs_app_pw=${DJANGO_APP_DB_PASSWORD_FILE:-${DJANGO_DB_PASSWORD_FILE:-}}
+	_catalpa_setup_password_file "$_cs_app_user" "$_cs_app_pw" "DJANGO_APP_DB_PASSWORD_FILE or DJANGO_DB_PASSWORD_FILE"
+	if [[ -n "$_cs_mb_db" ]]; then
+		_catalpa_setup_password_file "$_cs_mb_user" "${METABASE_DB_PASSWORD_FILE:-}" METABASE_DB_PASSWORD_FILE
+	fi
+	if [[ -n "$_cs_zabbix" ]]; then
+		_catalpa_setup_password_file "$_cs_zabbix" "$ZABBIX_PASSWORD_FILE" ZABBIX_PASSWORD_FILE
+	fi
+	_catalpa_setup_check_extensions
+}
+
+_catalpa_setup_run() {
+	_catalpa_setup_check
+	local exts=()
+	[[ -z "${CATALPA_DB_EXTENSIONS:-}" ]] || exts=(--extensions "$CATALPA_DB_EXTENSIONS")
+	catalpa_create_role "$_cs_app_user" --login --secret-file "$_cs_app_pw"
+	catalpa_create_database "$_cs_app_db" "$_cs_app_user" ${exts[@]+"${exts[@]}"}
+	if [[ -n "$_cs_mb_db" ]]; then
+		catalpa_create_role "$_cs_mb_user" --login --secret-file "$METABASE_DB_PASSWORD_FILE"
+		catalpa_create_database "$_cs_mb_db" "$_cs_mb_user"
+	fi
+	if [[ -n "$_cs_zabbix" ]]; then
+		catalpa_create_role "$_cs_zabbix" --login --member-of pg_monitor --secret-file "$ZABBIX_PASSWORD_FILE"
+	fi
+	catalpa_setup_grants
+}
+
+# catalpa_setup_grants: re-apply the grants of CATALPA_DB_SETUP (after a dump restore). Creates nothing and reads
+# no password. Every role and database must exist; all are checked before the first grant.
+catalpa_setup_grants() {
+	local fn=setup_grants r d owner has
+	[[ $# -eq 0 ]] || _catalpa_die 64 "$fn" "usage: setup_grants   (it reads the CATALPA_DB_SETUP variables)"
+	_catalpa_setup_load
+	for r in "$_cs_app_user" ${_cs_mb_user:+"$_cs_mb_user"} ${_cs_zabbix:+"$_cs_zabbix"}; do
+		has=$(echo "SELECT 1 FROM pg_roles WHERE rolname = :'r';" | _catalpa_q postgres -v "r=$r") || _catalpa_die 66 "$fn" "could not query the database"
+		[[ "$has" == 1 ]] || _catalpa_die 66 "$fn" "role does not exist: $r (nothing was granted)"
+	done
+	local pairs=("$_cs_app_db" "$_cs_app_user")
+	[[ -z "$_cs_mb_db" ]] || pairs+=("$_cs_mb_db" "$_cs_mb_user")
+	local i
+	for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+		d=${pairs[i]}
+		owner=$(echo "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'n';" | _catalpa_q postgres -v "n=$d") || _catalpa_die 66 "$fn" "could not query the database"
+		[[ -n "$owner" ]] || _catalpa_die 66 "$fn" "database does not exist: $d (nothing was granted)"
+		[[ "$owner" == "${pairs[i + 1]}" ]] || echo "catalpa-db: $fn: warning: database $d is owned by $owner, not ${pairs[i + 1]}; ownership is not changed" >&2
+	done
+	if [[ "$_cs_mode" == grant-all ]]; then
+		for ((i = 0; i < ${#pairs[@]}; i += 2)); do catalpa_grant_app_all "${pairs[i]}" "${pairs[i + 1]}"; done
+	fi
+	if [[ "$_cs_cross" == 1 ]]; then
+		catalpa_grant_readonly "$_cs_app_db" --owner "$_cs_app_user" --to "$_cs_mb_user"
+		catalpa_grant_readonly "$_cs_mb_db" --owner "$_cs_mb_user" --to "$_cs_app_user"
+	fi
+	if [[ -n "$_cs_zabbix" ]]; then
+		for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+			catalpa_grant_readonly "${pairs[i]}" --owner "${pairs[i + 1]}" --to "$_cs_zabbix"
+		done
+	fi
 }

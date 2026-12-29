@@ -223,15 +223,41 @@ _check_postgres_password_file() {
 }
 _check_postgres_password_file "$@"
 
-# First init with no init scripts: say so once (the cluster then holds only the superuser). The image ships
-# no default init; a project adds its own under /docker-entrypoint-initdb.d. The stock entrypoint runs
-# *.sh, *.sql, *.sql.gz, *.sql.xz and *.sql.zst, so any of them counts.
+# The opt-in default init (10-catalpa-setup.sh): check its settings and secrets HERE, before initdb. A failure
+# inside an init script leaves a non-empty volume that the next start skips; a failure here creates nothing.
+# As postgres, the user the init runs as, so that a secret only root can read is found now.
+_default_init=/docker-entrypoint-initdb.d/10-catalpa-setup.sh
+_check_db_setup() {
+  [[ "${1:-}" == 'postgres' && -n "${CATALPA_DB_SETUP:-}" ]] || return 0
+  [[ ! -s "${_pgdata}/PG_VERSION" ]] || return 0
+  if [[ ! -f "$_default_init" ]]; then
+    echo "postgres-entrypoint: refusing to start: CATALPA_DB_SETUP is set but $_default_init is not there: something is mounted over /docker-entrypoint-initdb.d. Add your scripts to the directory (COPY them in an image), or unset CATALPA_DB_SETUP." >&2
+    exit 64
+  fi
+  local as=()
+  [[ "$(id -u)" != 0 ]] || as=(gosu postgres)
+  local rc=0
+  ${as[@]+"${as[@]}"} bash -euo pipefail -c '. /usr/local/lib/catalpa-db/init.sh; _catalpa_setup_check' || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    echo "postgres-entrypoint: refusing to start: the CATALPA_DB_SETUP settings above are not usable. Nothing was created: fix them and start again." >&2
+    exit "$rc"
+  fi
+}
+_check_db_setup "$@"
+
+# First init with no init scripts: say so once (the cluster then holds only the superuser). The image's own
+# 10-catalpa-setup.sh counts only when CATALPA_DB_SETUP is set; otherwise it does nothing. A project adds its own
+# under /docker-entrypoint-initdb.d. The stock entrypoint runs *.sh, *.sql, *.sql.gz, *.sql.xz and *.sql.zst,
+# so any of them counts.
 _notice_no_init_scripts() {
   [[ "${1:-}" == 'postgres' ]] || return 0
   [[ ! -s "${_pgdata}/PG_VERSION" ]] || return 0
-  compgen -G '/docker-entrypoint-initdb.d/*.sh' >/dev/null && return 0
-  compgen -G '/docker-entrypoint-initdb.d/*.sql*' >/dev/null && return 0
-  echo "postgres-entrypoint: notice: /docker-entrypoint-initdb.d has no init scripts (*.sh, *.sql, *.sql.gz): the new cluster will hold only the superuser. A project adds its own init scripts there." >&2
+  [[ -z "${CATALPA_DB_SETUP:-}" ]] || return 0
+  local f
+  for f in /docker-entrypoint-initdb.d/*.sh /docker-entrypoint-initdb.d/*.sql*; do
+    [[ -e "$f" && "$f" != "$_default_init" ]] && return 0
+  done
+  echo "postgres-entrypoint: notice: /docker-entrypoint-initdb.d has no init scripts (*.sh, *.sql, *.sql.gz) and CATALPA_DB_SETUP is not set: the new cluster will hold only the superuser. Set CATALPA_DB_SETUP, or add init scripts there." >&2
 }
 _notice_no_init_scripts "$@"
 

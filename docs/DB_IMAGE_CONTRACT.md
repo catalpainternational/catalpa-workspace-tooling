@@ -67,16 +67,20 @@ Peter's decisions for the image tooling maintains. `images/db/` implements them.
   Still unverified: arm64 PostGIS on trixie, and whether bookworm tags exist for new Postgres minors.
 - **Init library (built, version 1):** the image ships `/usr/local/lib/catalpa-db/init.sh` (and the same functions as
   `/usr/local/bin/catalpa-db`); a project's init may rely on it, and the label `io.catalpa.db.init-lib=1` says so. A
-  project's init stays a thin script that calls it ([DB_INIT_LIBRARY.md](DB_INIT_LIBRARY.md)). The image ships no
-  default `01-init.sh`, only a notice when `/docker-entrypoint-initdb.d` has no init script; the library never
+  project's init stays a thin script that calls it ([DB_INIT_LIBRARY.md](DB_INIT_LIBRARY.md)). The library never
   touches `template1`, and a login role with no password source is refused. Nothing in dk calls it yet.
+- **Default init (opt-in, accepted 2026-12-29, reverses "no default init"):** `10-catalpa-setup.sh` does nothing
+  unless `CATALPA_DB_SETUP` is set (`owner` or `grant-all`), and passwords come from files only
+  ([variables](DB_INIT_LIBRARY.md#the-default-init-opt-in)). Label `io.catalpa.db.setup=1`, from image `1.1.0`.
 
-The "Not part of the contract" line above stays true: init scripts are project-side; the library is a tool they may use.
+The "Not part of the contract" line above stays true: dk assumes no init; the library and the default init are tools a
+project may use.
 
 ## Versioning and labels
 
 - OCI labels on the image: `io.catalpa.db.contract` (integer, `1` today), `io.catalpa.db.flavour`
-  (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `io.catalpa.db.init-lib` (library version, `1`),
+  (`plain` or `postgis`), `io.catalpa.db.pg-major` (`17` or `18`), `io.catalpa.db.init-lib` (library version, `1`), `io.catalpa.db.setup`
+  (default init, `1`),
   `org.opencontainers.image.version`.
 - Bump the contract integer on any change that breaks a row of the table above.
 
