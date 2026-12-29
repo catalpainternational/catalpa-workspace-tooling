@@ -31,8 +31,9 @@ labels", dk reads the `io.catalpa.db.contract` label and none of the others.
 Not part of the contract, and project-side: init scripts and `postgresql.conf` tuning (drop-ins in
 `/etc/postgresql/conf.d`). `pg_hba.conf` is the image's: it ships `images/db/pg_hba.conf` (socket and loopback trust
 for every user, SCRAM for everything else) and copies it over `$PGDATA/pg_hba.conf` at every start of an existing
-cluster, so a project cannot customise it without changing the image. The first start of a new cluster uses the
-stock entrypoint's file.
+cluster, so a project cannot customise it without changing the image. On the first start of a new cluster the
+entrypoint passes `-c hba_file=/etc/postgresql/pg_hba.conf`, so the same rules apply from the start, whatever
+`POSTGRES_HOST_AUTH_METHOD` says (published `1.0.0` uses the stock file until the second start).
 
 ## Supported majors
 
