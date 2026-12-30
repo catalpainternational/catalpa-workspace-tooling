@@ -1,0 +1,1 @@
+- The catalpa db image treats a command that starts with a flag (`command: ["-c", "max_connections=200"]`) as a `postgres` command, so it now loads the image's `postgresql.conf` and `conf.d` and gets its password-file checks; before, those were skipped (#391).

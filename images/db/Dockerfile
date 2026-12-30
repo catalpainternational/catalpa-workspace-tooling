@@ -41,7 +41,8 @@ LABEL org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
       io.catalpa.db.contract=1 \
       io.catalpa.db.flavour=plain \
       io.catalpa.db.pg-major=${WANT_PG_MAJOR} \
-      io.catalpa.db.init-lib=1
+      io.catalpa.db.init-lib=1 \
+      io.catalpa.db.setup=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates pgbackrest \
@@ -77,10 +78,13 @@ COPY pgbackrest-secret-conf /usr/local/bin/pgbackrest-secret-conf
 RUN chmod 0755 /usr/local/bin/pgbackrest-secret-conf
 
 # The init library (docs/DB_INIT_LIBRARY.md): functions a project's init script sources, and the same functions
-# on the command line. Root-owned, world-readable; nothing in the image calls them (no default init).
+# on the command line. Root-owned, world-readable. The one caller in the image is the opt-in default init below,
+# which does nothing unless CATALPA_DB_SETUP is set.
 COPY lib/init.sh /usr/local/lib/catalpa-db/init.sh
 COPY bin/catalpa-db /usr/local/bin/catalpa-db
-RUN chmod 0644 /usr/local/lib/catalpa-db/init.sh && chmod 0755 /usr/local/bin/catalpa-db
+COPY initdb/10-catalpa-setup.sh /docker-entrypoint-initdb.d/10-catalpa-setup.sh
+RUN chmod 0644 /usr/local/lib/catalpa-db/init.sh \
+    && chmod 0755 /usr/local/bin/catalpa-db /docker-entrypoint-initdb.d/10-catalpa-setup.sh
 
 ENTRYPOINT ["/usr/local/bin/postgres-entrypoint.sh"]
 # Setting ENTRYPOINT clears the parent CMD; keep the stock postgres server default.

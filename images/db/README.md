@@ -26,10 +26,13 @@ assumes of it is [docs/DB_IMAGE_CONTRACT.md](../../docs/DB_IMAGE_CONTRACT.md); t
   start, including with `POSTGRES_HOST_AUTH_METHOD=trust` (published `1.0.0` uses the stock file until the second
   start). It is not project-customisable without changing the image. A project's own
   `99-sync-pg-hba.sh` is no longer needed once it is on an image with this, and does no harm.
-- No default init script. At first init, if `/docker-entrypoint-initdb.d` has no `*.sh`, `*.sql` or `*.sql.gz` (the
-  stock entrypoint runs those), the entrypoint prints one notice line. Projects `COPY` their own init scripts there.
+- Default init, **opt-in** (accepted 2026-12-29): `/docker-entrypoint-initdb.d/10-catalpa-setup.sh` does nothing unless
+  `CATALPA_DB_SETUP` is `owner` or `grant-all`; the variables are in
+  [DB_INIT_LIBRARY.md](../../docs/DB_INIT_LIBRARY.md#the-default-init-opt-in). Its settings and secrets are checked
+  before `initdb`. At first init with `CATALPA_DB_SETUP` unset and no other `*.sh`, `*.sql` or `*.sql.gz` there, the
+  entrypoint prints one notice line. A project's own init scripts go in the same directory with `COPY`.
 - Labels: `io.catalpa.db.contract=1`, `io.catalpa.db.flavour=plain`, `io.catalpa.db.pg-major`,
-  `org.opencontainers.image.version`.
+  `io.catalpa.db.init-lib=1`, `io.catalpa.db.setup=1`, `org.opencontainers.image.version`.
 
 ## The init library
 
