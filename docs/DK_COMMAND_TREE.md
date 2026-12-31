@@ -48,6 +48,8 @@ dk
 # Global (before subcommand):
 #   dk --worktree <slug> | -W <slug>  …   # target .worktrees/<slug> without cd
 │
+├── host DIR render|check|ignition # a server shared by several envs (DIR/host.yaml; no project
+│                                  # needed): every account from its first boot (docs/SHARED_HOST.md)
 ├── digoc                          # access to doctl (probably removing this for access via dk)
 │   ├── auth                        
 │   │   ├── init

@@ -93,6 +93,14 @@ class FcosSettings:
     admin_keys: tuple[str, ...] = ()
     update_window: UpdateWindow = UpdateWindow()
     zabbix_image: str = DEFAULT_ZABBIX_IMAGE
+    #: On a shared server (info.yaml ``host:``) these come from the account's slot in host.yaml,
+    #: never from info.yaml: its subordinate IDs, its loopback port behind the shared edge, and
+    #: the server's name.
+    subuid_start: int = SUBUID_START
+    local_port: int | None = None
+    shared_host: str | None = None
+    #: host.yaml's plain-HTTP test registries: the server pulls from them without a login.
+    insecure_registries: tuple[str, ...] = ()
 
     @property
     def home(self) -> str:
@@ -237,6 +245,11 @@ def parse_fcos_settings(info: dict) -> FcosSettings:
     except StorageConfigError as exc:
         raise FcosConfigError(str(exc)) from exc
     data_mount = (data_volume.path if data_volume else DEFAULT_DATA_VOLUME_PATH).rstrip("/")
+    if data_mount == "/var/home" or data_mount.startswith(("/var/home/", "/home/")) or data_mount == "/home":
+        # Root makes each volume's folder in it: under a home, the account could point the way
+        # anywhere.
+        raise FcosConfigError(f"storage.data_volume.path {data_mount}: not in a home folder; root makes "
+                              "the data folders there, and an account could link them anywhere")
     if data_volume is None:  # the default: <hostname>-data
         block_volume: str | bool | None = None
         block_volume_size, block_volume_filesystem = DEFAULT_DATA_VOLUME_SIZE_GIB, DEFAULT_DATA_VOLUME_FILESYSTEM
